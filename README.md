@@ -12,6 +12,35 @@ measurements against vLLM and SGLang.
 - Targets: NVIDIA data-center GPUs, on-premises deployment
 - License: to be announced with the source release
 
+## Security compared with vLLM, SGLang and llama.cpp
+
+qml-engine serves from one program: its kernels and executor, KV store, conversation memory, authentication and tool
+gateway work under one access policy, so these features need no external cache layer or gateway.
+
+| | qml-engine | vLLM | SGLang | llama.cpp (llama-server) |
+|---|---|---|---|---|
+| API keys | stored as SHA-256 hashes; expiry and revocation without a restart | key given as an option or environment variable | key given as an option | keys given as an option or a file |
+| User identity | tenants, users, JWT and signed requests | none (one key) | none (one key) | none |
+| Isolation of reused KV | decided by the server from the authenticated user; no KV shared between users | per request: `cache_salt` sent by the client | per request: `cache_salt` sent by the client | none (slots shared by all requests) |
+| Stored KV | sessions encrypted with AES-256-GCM (option) | not stored by the engine (external caches such as LMCache) | host and storage tiers (HiCache), not encrypted by the engine | slot files, not encrypted |
+| Key management | key-encryption key in a file or a PKCS#11 HSM; key rotation of stored sessions | none | none | none |
+| Tool calls | run on the server under a per-tenant policy: allowed tools, argument checks, call budgets, approval before a call runs | parsed; run by the client | parsed; run by the client | parsed; run by the client |
+| Audit | a chained record of session reads and deletions, refused access, administrator reads, key creation and revocation, tool calls and approvals | request logs | request logs | request logs |
+
+The other engines are described from their documentation as of 2026-12-02. External KV caches (LMCache, HiCache
+storage backends) add their own settings.
+
+## Roadmap
+
+Planned, in no fixed order and without dates:
+
+- The OpenAI Responses API, with the engine's features behind its standard fields (`previous_response_id`,
+  `conversation`, `store`, `truncation`, `safety_identifier`, `cache_salt`) instead of engine-specific parameters
+- Conversations of clients that send the whole conversation found without any client-side id
+- Speculative decoding with the model's own next-token prediction layers
+- FP4 computation on NVIDIA Blackwell
+- Release of executables and a container image, then of the source code
+
 ## What is measured
 
 | Item | What it shows | Section |
