@@ -8,9 +8,77 @@ server. A conversation keeps its KV on the server, so a client sends only the ne
 The source code and documentation will be published in this repository. Until then, this page reports the engine's
 measurements against vLLM and SGLang.
 
-- Engine: C++17 and CUDA (own kernels), OpenAI-compatible HTTP API
+- Engine: C++17 and CUDA, OpenAI-compatible HTTP API
 - Targets: NVIDIA data-center GPUs, on-premises deployment
 - License: to be announced with the source release
+
+## Design
+
+```
+                    requests (HTTP API)
+                           |
++--------------------------v---------------------------+
+| Identity gate: tenant, user and session verified     |  Identity
++------------------------------------------------------+
+| Sessions          Conversation memory   Tool gateway |  Isolation
+| KV per owner      TAWT archive,         policy and   |  Continuity
+|                   RIG recall            approval     |
++------------------------------------------------------+
+| Scheduler, executor and GPU kernels                  |  Speed
++------------------------------------------------------+
+| Session store: token log + verified KV per owner,    |  Persistence
+| encryption (option), keys, chained audit record      |  Security
++------------------------------------------------------+
+                 NVIDIA data-center GPUs
+```
+
+The engine is a set of shared libraries in layers; a library uses only the libraries below it (version 1.0):
+
+```
+qml_serve                    the server program
+  libqml_server              HTTP API, streaming, attachments
+    libqml_engine            sessions, scheduling, sampling, KV placement, tools, shared sessions
+      libqml_rig             conversation memory: TAWT, RIG search, knowledge, embeddings
+      libqml_model           model formats (GGUF, safetensors, weight image), tokenizers, vision encoders
+      libqml_runner          executor of a model's layers
+        libqml_device        per-GPU-kind kernels
+        libqml_attention     attention kernels, cuDNN attention
+        libqml_tensor        tensor kernels: matmul, experts, norms, quantized blocks
+      libqml_store           session store; kinds loaded on use: LMDB, SQLite, PostgreSQL
+        libqml_security      keys, AEAD, JWT and signed-request checks, audit chain
+          libqml_common      status, text, JSON, hashes, identity types
+```
+
+| Property | What the engine does |
+|---|---|
+| Identity | Every continuation, restore, export, read and deletion of a session is checked against the authenticated tenant and user. |
+| Persistence | A conversation is kept on the server as its token log and its KV, in a store with one file per session (int8 KV as an option). After a restart a session continues from what was stored. |
+| Continuity | A conversation longer than the model's context continues: the oldest turns are archived (TAWT) and the relevant ones are brought back when a question needs them (RIG). The same input on the same model gives the same next token after a restart, an eviction or a restore (bit-identical on the same GPU kind). |
+| Isolation | One session's KV is never an input, a storage key or a leftover buffer of another session; the server, not the client, decides which stored KV a request may reuse. |
+| Security | Stored sessions can be encrypted with AES-256-GCM; the key-encryption key lives in a file or a PKCS#11 HSM and can be rotated; access, keys and tool calls are written to a chained audit record (table below). |
+| Speed | Throughput, cost and energy against vLLM and SGLang are in sections 2 to 5. |
+
+Conversation memory, measured on the engine: in one conversation of 20,000 turns, far longer than the model's context,
+500 questions about facts stated in earlier turns were all answered correctly (Qwen3-30B-A3B, median response 84 ms).
+
+## Session state is user data
+
+Serving engines now keep KV in host memory and on disk, and sessions survive restarts, so stored KV has become user
+data at rest. Public engines still manage it as a performance cache. Measurements on public engines, prepared for an
+MLSys submission (a 3B model, two tenants sending the same document):
+
+- With the per-request identity field omitted, the second tenant reused 1,216 of its 1,218 prompt tokens from the first
+  tenant's cache on SGLang and on vLLM; with the field set, it reused none. llama.cpp has no such field (1,217 tokens
+  reused).
+- SGLang 0.5.19 computed the same storage keys for two different `extra_key` values; 0.5.20 fixed this.
+- SGLang's file tier stores raw KV tensors, and a llama.cpp slot file is restored for any caller that names it.
+
+qml-engine draws the boundary inside the engine, on three principles:
+
+1. The owner is part of the address of every piece of session state.
+2. The token log is the record of a conversation; KV is a derived copy, verified when it is restored and computed again
+   when the check fails.
+3. State and keys are partitioned per owner, so one owner's state can be deleted on its own.
 
 ## Security compared with vLLM, SGLang and llama.cpp
 
