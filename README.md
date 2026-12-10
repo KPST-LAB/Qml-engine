@@ -5,14 +5,38 @@ server. A conversation keeps its KV on the server, so a client sends only the ne
 
 ## Status
 
-The source code and documentation will be published in this repository. Until then, this page reports the engine's
-measurements against vLLM and SGLang.
+The source code and documentation will be published in this repository. Until then, this page describes the engine and
+reports its measurements against vLLM and SGLang.
 
 - Engine: C++17 and CUDA, OpenAI-compatible HTTP API
-- Targets: NVIDIA data-center GPUs, on-premises deployment
+- Targets: NVIDIA data-center GPUs (Blackwell, Hopper) and workstation / consumer GPUs (Ada, Ampere), on-premises deployment
 - License: to be announced with the source release
 
-## Design
+## Contents
+
+1. [Features](#1-features)
+2. [Design](#2-design)
+3. [Models and devices](#3-models-and-devices)
+4. [Security](#4-security)
+5. [Performance against vLLM and SGLang (2026-11)](#5-performance-against-vllm-and-sglang-2026-11)
+6. [Updates since the measurements](#6-updates-since-the-measurements)
+7. [Roadmap](#7-roadmap)
+
+## 1. Features
+
+| Property | What the engine does |
+|---|---|
+| Identity | Every continuation, restore, export, read and deletion of a session is checked against the authenticated tenant and user. |
+| Persistence | A conversation is kept on the server as its token log and its KV, in a store with one file per session (int8 KV as an option). After a restart a session continues from what was stored. |
+| Continuity | A conversation longer than the model's context continues: the oldest turns are archived (TAWT) and the relevant ones are brought back when a question needs them (RIG). The same input on the same model gives the same next token after a restart, an eviction or a restore (bit-identical on the same GPU kind). |
+| Isolation | One session's KV is never an input, a storage key or a leftover buffer of another session; the server, not the client, decides which stored KV a request may reuse. |
+| Security | Stored sessions can be encrypted with AES-256-GCM; the key-encryption key lives in a file or a PKCS#11 HSM and can be rotated; access, keys and tool calls are written to a chained audit record (section 4.2). |
+| Speed | Throughput, cost and energy against vLLM and SGLang are in section 5. |
+
+Conversation memory, measured on the engine: in one conversation of 20,000 turns, far longer than the model's context,
+500 questions about facts stated in earlier turns were all answered correctly (Qwen3-30B-A3B, median response 84 ms).
+
+## 2. Design
 
 ```
                     requests (HTTP API)
@@ -49,19 +73,49 @@ qml_serve                    the server program
           libqml_common      status, text, JSON, hashes, identity types
 ```
 
-| Property | What the engine does |
-|---|---|
-| Identity | Every continuation, restore, export, read and deletion of a session is checked against the authenticated tenant and user. |
-| Persistence | A conversation is kept on the server as its token log and its KV, in a store with one file per session (int8 KV as an option). After a restart a session continues from what was stored. |
-| Continuity | A conversation longer than the model's context continues: the oldest turns are archived (TAWT) and the relevant ones are brought back when a question needs them (RIG). The same input on the same model gives the same next token after a restart, an eviction or a restore (bit-identical on the same GPU kind). |
-| Isolation | One session's KV is never an input, a storage key or a leftover buffer of another session; the server, not the client, decides which stored KV a request may reuse. |
-| Security | Stored sessions can be encrypted with AES-256-GCM; the key-encryption key lives in a file or a PKCS#11 HSM and can be rotated; access, keys and tool calls are written to a chained audit record (table below). |
-| Speed | Throughput, cost and energy against vLLM and SGLang are in sections 2 to 5. |
+## 3. Models and devices
 
-Conversation memory, measured on the engine: in one conversation of 20,000 turns, far longer than the model's context,
-500 questions about facts stated in earlier turns were all answered correctly (Qwen3-30B-A3B, median response 84 ms).
+The engine runs its own kernels on each GPU kind. Models are read from GGUF files or Hugging Face safetensors folders.
 
-## Session state is user data
+| Device | GPU kind | What was tested |
+|---|---|---|
+| NVIDIA B200 (x 2) | sm_100 | Qwen4-35B-A3B (with its own next-token prediction layers); DeepSeek-V4.1-Flash split over two GPUs, with tensor parallelism and speculative decoding (separate test build) |
+| NVIDIA H200 | sm_90 | Qwen3-30B-A3B, Qwen3-VL-30B-A3B-Instruct, Qwen3-32B, Qwen3-Coder-30B-A3B, Llama-3.1-8B, gpt-oss-20b, Gemma 4 31B (service tests with tools, images and video); SenseNova U1.5 image generation |
+| NVIDIA RTX A6000 (48 GB) | sm_86 | Qwen4-35B-A3B Q8_0 with every weight on the GPU |
+| NVIDIA RTX 4090 (24 GB) | sm_89 | Qwen4-35B-A3B Q8_0 (38 GB) on a 24 GB GPU: experts in host memory with a GPU expert cache, image input; Qwen3.5-35B-A3B (Q3_K_M, Q4_K_M, Q8_0); Qwen3-4B, Qwen3.5-0.8B / 4B, Qwen2.5-0.5B, Llama-3.2-3B, Llama-3.1-8B, Mistral-7B, gpt-oss-20b, Gemma 4 E2B, GLM-4.7-Flash |
+| NVIDIA RTX 4070 Laptop (8 GB) | sm_89 | Qwen4-35B-A3B UD-Q4_K_XL with 31 GB of host memory: experts and the n-gram embedding tables outside the GPU, long conversations with archived turns |
+
+Models larger than the GPU: the experts of a mixture-of-experts model stay in host memory, the GPU keeps the most
+recently used ones, and the routing and the cache run on the GPU without a host round trip. The same input gives the
+same output as with all weights on the GPU.
+
+Weight formats: BF16 / F16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ3_XXS, IQ4_XS, IQ4_NL (token tables), MXFP4, FP8.
+
+### Speed by model
+
+One engine at a time; 1 user = one request at a time, decode time per generated token; concurrent = generated tokens
+per second of all requests together. A reference engine is listed only where it ran on the same device on the same day.
+
+| Device | Model (weights) | 1 user | Prompt | Concurrent requests | Reference, same device |
+|---|---|---|---|---|---|
+| 2 x B200 | DeepSeek-V4.1-Flash, split over two GPUs | 3.92 ms/token (255 tok/s) with tensor parallelism and speculative decoding; 8.87 ms/token (113 tok/s) without speculative decoding | | not measured yet (one user only so far) | vLLM / SGLang could not run in this container |
+| B200 | Qwen4-35B-A3B (BF16) | 227 tok/s | | 32: 3,344-3,402, 64: 4,776-4,833 tok/s | vLLM 4,068 / 5,984, SGLang 3,600 / 5,355 tok/s at 32 / 64 |
+| H200 | Qwen4-35B-A3B (BF16), next-token prediction layers on | 414 tok/s | | 8: 1,584, 32: 3,630 tok/s | vLLM 342 / 1,572 / 3,784 tok/s at 1 / 8 / 32 |
+| H200 | Qwen3-30B-A3B (BF16) | | | 8: 1,045, 32: 2,612, 64: 3,945 tok/s | SGLang 997 / 2,484 / about 3,678 (section 5.2) |
+| H200 | Gemma 4 31B (BF16, dense) | 18.97 ms/token (52.7 tok/s); reading its 61.4 GB of weights takes at least 12.8 ms a token at the GPU's peak bandwidth | | | |
+| RTX A6000 | Qwen4-35B-A3B (Q8_0), all weights on the GPU | 8.50 ms/token (118 tok/s); 7.50 ms with next-token prediction | 14,887 tokens: first token 3.31 s | 8: 289-300, 16: 336 tok/s | |
+| RTX 4090 | Qwen4-35B-A3B (Q8_0, 38 GB) on 24 GB: experts in host memory | 9.74 ms/token (103 tok/s) | 385 tokens: first token 1.19 s | 8: 140.6 tok/s | |
+| RTX 4090 | Qwen3.5-35B-A3B (Q4_K_M), all on the GPU | 4.43 ms/token (226 tok/s); 3.23 ms with next-token prediction | 497 tokens: first token 89 ms | | |
+| RTX 4090 | Qwen3.5-35B-A3B (Q3_K_M), all on the GPU | 4.72 ms/token (212 tok/s) | 2,589 tokens: 264 ms | 8: 536.7 tok/s | llama.cpp 5.79 ms/token, 2,589 tokens 376 ms, 8: 311.0 tok/s |
+| RTX 4090 | Qwen3-4B (BF16) | 9.52 ms/token (105 tok/s) | | 8: 621, 32: 1,401 tok/s | SGLang 0.5.20: 9.15 ms/token, 648 / 1,532 tok/s |
+| RTX 4070 Laptop (8 GB) | Qwen4-35B-A3B (UD-Q4_K_XL, 22 GB experts) with 31 GB of host memory | 29.2 tok/s (English), 36.1 tok/s (Korean) | 3,643 tokens: first token 8.3 s | | |
+
+The numbers come from different days and engine versions (2026-11-17 to 2026-12-10); the newest engine has not been
+measured again on every row.
+
+## 4. Security
+
+### 4.1 Session state is user data
 
 Serving engines now keep KV in host memory and on disk, and sessions survive restarts, so stored KV has become user
 data at rest. Public engines still manage it as a performance cache. Measurements on public engines, prepared for an
@@ -80,7 +134,7 @@ qml-engine draws the boundary inside the engine, on three principles:
    when the check fails.
 3. State and keys are partitioned per owner, so one owner's state can be deleted on its own.
 
-## Security compared with vLLM, SGLang and llama.cpp
+### 4.2 Compared with vLLM, SGLang and llama.cpp
 
 qml-engine serves from one program: its kernels and executor, KV store, conversation memory, authentication and tool
 gateway work under one access policy, so these features need no external cache layer or gateway.
@@ -98,42 +152,31 @@ gateway work under one access policy, so these features need no external cache l
 The other engines are described from their documentation as of 2026-12-02. External KV caches (LMCache, HiCache
 storage backends) add their own settings.
 
-## Roadmap
+## 5. Performance against vLLM and SGLang (2026-11)
 
-Planned, in no fixed order and without dates:
-
-- The OpenAI Responses API, with the engine's features behind its standard fields (`previous_response_id`,
-  `conversation`, `store`, `truncation`, `safety_identifier`, `cache_salt`) instead of engine-specific parameters
-- Conversations of clients that send the whole conversation found without any client-side id
-- Speculative decoding with the model's own next-token prediction layers
-- FP4 computation on NVIDIA Blackwell
-- Release of executables and a container image, then of the source code
-
-## What is measured
+Measured from 2026-11-13 to 2026-11-17 with the engine of that time (before version 1.0) on Qwen3 models. The changes
+since then are in section 6; the newest numbers by model are in section 3.
 
 | Item | What it shows | Section |
 |---|---|---|
-| Token throughput at a fixed load | generated tokens per second at 8, 32 and 64 concurrent requests | 2 |
-| Multi-user workloads | requests per second and time to the first token while the number of users grows: text, image, video, tool calls, slide generation | 3 |
-| Tokens sent per request | what a client sends with a server-side session and without one | 4 |
-| Cost and energy | $ per 1,000 requests, $ per 1M tokens, GPU Wh per 1,000 requests, output tokens per joule | 5 |
-| Billing by tokens sent | the price of the same work when input tokens are billed | 6 |
+| Token throughput at a fixed load | generated tokens per second at 8, 32 and 64 concurrent requests | 5.2 |
+| Multi-user workloads | requests per second and time to the first token while the number of users grows: text, image, video, tool calls, slide generation | 5.3 |
+| Tokens sent per request | what a client sends with a server-side session and without one | 5.4 |
+| Cost and energy | $ per 1,000 requests, $ per 1M tokens, GPU Wh per 1,000 requests, output tokens per joule | 5.5 |
+| Billing by tokens sent | the price of the same work when input tokens are billed | 5.6 |
 
 Every number is one run on one NVIDIA H200, one engine at a time, measured from 2026-11-13 to 2026-11-17. The numbers
 of vLLM and SGLang were recorded once and not measured again when qml-engine changed; where a qml-engine row comes from
 a later run, the text says so.
 
-## 1. Setup
+### 5.1 Test conditions
 
-| | |
-|---|---|
-| GPU | one NVIDIA H200 (141 GB) |
-| Engines | qml-engine, vLLM 0.32.0 (with LMCache), SGLang 0.5.22 (with HiCache and Mooncake) |
-| Models | Qwen3-30B-A3B, BF16 (section 2); Qwen3-VL-30B-A3B-Instruct, BF16, the same folder for the three engines (sections 3 to 6) |
-| Requests | the OpenAI chat API, streamed, the same requests to every engine |
-| Context | 32,768 tokens |
+All three engines served the same models from the same folders on one NVIDIA H200 (141 GB) and received the same
+streamed requests through the OpenAI chat API, with a context of 32,768 tokens: Qwen3-30B-A3B (BF16) in section 5.2 and
+Qwen3-VL-30B-A3B-Instruct (BF16) in sections 5.3 to 5.6, against vLLM 0.32.0 with LMCache and SGLang 0.5.22 with
+HiCache and Mooncake.
 
-Differences between the engines (read these before the results):
+Where the engines differ (read these before the results):
 
 | | qml-engine | vLLM | SGLang |
 |---|---|---|---|
@@ -141,12 +184,12 @@ Differences between the engines (read these before the results):
 | Reuse of earlier work | the session's KV stays on the server (and in an int8 store on disk) | prefix KV cache, LMCache (60 GB memory, 100 GB disk) | prefix KV cache, HiCache and Mooncake (100 GB) |
 | Vision encoder weights | F16 | BF16 | BF16 |
 | Limit of requests at once | 256 (64 where noted) | 256 | 256 |
-| Other | conversation memory on (retrieval of archived turns, bge-m3) in sections 3 to 6 | `--gpu-memory-utilization 0.85` | `--mem-fraction-static 0.85` |
+| Other | conversation memory on (retrieval of archived turns, bge-m3) in sections 5.3 to 5.6 | `--gpu-memory-utilization 0.85` | `--mem-fraction-static 0.85` |
 
 qml-engine ran in the mode that does not keep a result independent of the batch a request runs in (its default keeps
 it); vLLM and SGLang have no such guarantee either.
 
-## 2. Token throughput at a fixed load
+### 5.2 Token throughput at a fixed load
 
 Qwen3-30B-A3B, BF16. Every request is a new conversation: a prompt of about 785 tokens, an answer of 256 tokens,
 temperature 0. Eight requests warm up for 20 s, then 60 s are measured. Generated tokens per second:
@@ -160,13 +203,13 @@ temperature 0. Eight requests warm up for 20 s, then 60 s are measured. Generate
 The SGLang numbers are from 2026-11-13 with its default settings. The difference between two runs of qml-engine at 8
 requests is about 1.7%. Conversation memory was off in this test.
 
-## 3. Multi-user workloads
+### 5.3 Multi-user workloads
 
 A closed loop: every user sends a request, reads the answer, waits 3 s and sends the next one. The number of users
 grows in stages of 100 s; the last 80 s of a stage are counted. A stage passes with no error and a time to the first
 token of at most 2.0 s at the 95th percentile.
 
-### Text (conversations of several turns)
+#### Text (conversations of several turns)
 
 | Users | qml-engine req/s | first token p50 / p95 (s) | vLLM req/s | p50 / p95 | SGLang req/s | p50 / p95 |
 |---|---|---|---|---|---|---|
@@ -184,7 +227,7 @@ run alone gave 18.78 and 21.04 req/s (1.07 and 1.02 times SGLang; first token p9
 alone and a stage of a growing run are not the same condition. Largest number of users that passes: qml-engine 256,
 SGLang 192, vLLM 96.
 
-### Image (one image and a question)
+#### Image (one image and a question)
 
 | Users | qml-engine req/s | first token p50 / p95 (s) | vLLM req/s | p50 / p95 | SGLang req/s | p50 / p95 |
 |---|---|---|---|---|---|---|
@@ -198,7 +241,7 @@ qml-engine has the highest throughput at every stage (1.03 to 1.10 times SGLang)
 the median; at 128 users SGLang is shorter at the 95th percentile (0.68 against 0.98 s). Stages above 128 users were
 not measured.
 
-### Video (16 frames, 1,951 tokens, and a question)
+#### Video (16 frames, 1,951 tokens, and a question)
 
 | Users | qml-engine req/s | first token p50 / p95 (s) | vLLM req/s | p50 / p95 | SGLang req/s | p50 / p95 |
 |---|---|---|---|---|---|---|
@@ -212,7 +255,7 @@ videos among its users, and vLLM's prefix cache reuses them in the same way). Wi
 4.81, 8.52 and 12.80 req/s (0.86 to 1.01 times vLLM). SGLang did not pass the first stage: its time to the first token
 was 2.80 s at 16 users (0.35 s with one user), with no error.
 
-### Tool calls and slide generation (qml-engine and vLLM)
+#### Tool calls and slide generation (qml-engine and vLLM)
 
 | Workload | | 16 | 32 | 64 | 96 | 128 | 192 | 256 |
 |---|---|---|---|---|---|---|---|---|
@@ -226,7 +269,7 @@ was 2.80 s at 16 users (0.35 s with one user), with no error.
 No request failed. In the slide workload the model's tool arguments were wrong or the tool was not called in 563
 requests on qml-engine and 566 on vLLM over the whole run. SGLang has no load record for these two workloads.
 
-## 4. Tokens sent per request
+### 5.4 Tokens sent per request
 
 Averages at 128 users (text, image) and 64 users (video):
 
@@ -238,7 +281,7 @@ Averages at 128 users (text, image) and 64 users (video):
 
 With a session on the server the client does not send the conversation again, so nothing has to be found in a cache.
 
-## 5. Cost and energy
+### 5.5 Cost and energy
 
 Cost per hour = $6.06 (the GPU) + $0.12 per kWh x the GPU's power. Cost of 1,000 requests = cost per hour / 3600 /
 (requests per second) x 1000. Cost of 1M tokens = the same cost over the tokens of the whole conversation (input) and
@@ -274,9 +317,9 @@ the output. Power is the GPU board's draw read every 2 s (`nvidia-smi`); the hos
 - A low power reading is not always an efficient engine: where a GPU waits for work on the host (vLLM with images:
   46% GPU utilization), the reading is low and so is the throughput.
 - The qml-engine rows text 192 and 256, image 128 and video 64 are stages run alone after later changes; the other
-  rows are stages of the growing runs of section 3.
+  rows are stages of the growing runs of section 5.3.
 
-## 6. Billing by tokens sent
+### 5.6 Billing by tokens sent
 
 The same work priced by tokens, at $0.12 per 1M input tokens and $0.50 per 1M output tokens, in $ per 1,000 requests.
 The discounted columns apply a cached-input price of 0.25 or 0.1 times the input price to the other engines' cache
@@ -292,7 +335,7 @@ hits.
 Video is left out of this table: its test repeats videos between users, and how much of that reuse a price list
 discounts differs by provider.
 
-## Not measured
+### 5.7 Not measured
 
 - Stages above 128 users with images; text at 16 to 96 users with qml-engine's limit of 256 requests at once.
 - Tool calls and slide generation on SGLang.
@@ -300,11 +343,33 @@ discounts differs by provider.
   decision model that picks among the retrieved turns is off by default and did not run in these tests.
 - More than one run per number.
 
-## Models
+## 6. Updates since the measurements
 
-The measurements above use Qwen3-30B-A3B and Qwen3-VL-30B-A3B-Instruct (mixture of experts, BF16). The engine also
-serves Qwen3-32B, Qwen3-Coder-30B-A3B, Llama-3.1-8B, gpt-oss-20b and Gemma 4 31B; a table of the supported models and
-weight formats comes with the source release.
+Current version: 1.0.1. The engine is built as shared libraries in layers (section 2).
+
+| Date | Changes |
+|---|---|
+| 2026-12-10 | Qwen4-35B-A3B from GGUF files (Q8_0, UD-Q4_K_XL) with its next-token prediction layer; next-token prediction for Qwen3.5 MoE GGUF files. RTX 4090: grouped int8 expert kernels, next token chosen on the GPU, hyper-connection weights read as Q8_0. Prefill buffers and the vision encoder share the expert cache's memory (`--expert-host lend`). Answers without Han ideographs or kana decided by the request's language (`--block-char-china auto`). First token sped up by a warm-up at start (`--warm-up`). Qwen4-35B-A3B on an 8 GB RTX 4070 Laptop GPU. |
+| 2026-12-06 - 12-09 | Qwen4 speed on H200 and B200 (recurrent models overlap their decode steps; prefill kernels for B200 with Tensor Memory and TMA). H200 Qwen4 with next-token prediction: 414 / 1,584 / 3,630 tok/s at 1 / 8 / 32 requests (vLLM 342 / 1,572 / 3,784). Experts of a mixture-of-experts model in host memory with a GPU expert cache (`--expert-host`); n-gram embedding tables in host memory (`--ple-host`). Answers without Han ideographs on request. DeepSeek-V4.1-Flash on two B200 (separate test build). |
+| 2026-12-04 - 12-05 | Raon-1 (nano, mini, preview), MXFP8 experts kept as stored. Qwen4-35B-A3B: gated hyper-connections, gated delta net, n-gram per-layer embedding, sparse attention, its own next-token prediction layer. Gemma 4 31B decode on H200 20.83 -> 18.97 ms/token. |
+| 2026-12-01 - 12-02 | Int8 KV on the GPU (`--kv-dtype int8`). Clients that send the whole conversation continue from the stored KV after side calls (`--conv-branch`). Tool-call approval API. API keys stored as hashes with expiry and revocation. Key-encryption key in a PKCS#11 HSM, with rotation of stored sessions. |
+| 2026-11-28 - 11-30 | `qml_convert`: a Hugging Face model folder into the engine's format. A request waits for KV room instead of failing (`--kv-wait-ms`). Decode graphs kept in a bounded cache. Every source free of compiler warnings under 37 more warning options. Batch-invariant mode fixed for two speed shortcuts. |
+| 2026-11-27 | Version 0.5.0 (single program) and version 1.0.0 (shared libraries by layer). Image generation on the model's own layers (SenseNova U1.5). Attention of head width 512 / 576 on GPUs with 99 KB of shared memory (RTX 4090). |
+| 2026-11-24 - 11-26 | Tool servers and other child processes no longer inherit the engine's open session files. Int8 stored KV of models with recurrent and sliding-window states restored correctly. |
+| 2026-11-18 - 11-20 | Two-model service on H200 (Gemma 4 31B, Qwen3-Coder-30B-A3B): tool calls, message pages and usage in the OpenAI forms, session cost records. Image, video and audio inputs declared per model. First RTX 4090 (sm_89) device kind. |
+
+## 7. Roadmap
+
+Planned, in no fixed order and without dates:
+
+- Video generation: Wan2.2 text-to-video (14B experts), with the text encoder, the diffusion transformer, the sampler and
+  the video decoder on the engine's own kernels; the reference run is set up, the engine part is not done yet
+- DeepSeek-V4.1-Flash in the main engine (now a separate test build), on two GPUs
+- The OpenAI Responses API, with the engine's features behind its standard fields (`previous_response_id`,
+  `conversation`, `store`, `truncation`, `safety_identifier`, `cache_salt`) instead of engine-specific parameters
+- Conversations of clients that send the whole conversation found without any client-side id
+- FP4 computation on NVIDIA Blackwell
+- Release of executables and a container image, then of the source code
 
 ## Contact
 
