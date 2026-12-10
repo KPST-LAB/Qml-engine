@@ -1,7 +1,7 @@
 # QML Engine
 
-A stateful inference engine for large language models, built for long-running, multi-user conversations on a single
-server. A conversation keeps its KV on the server, so a client sends only the new message of a turn.
+A stateful inference engine for large language models and vision-language models, built for long-running, multi-user
+conversations on a single server. A conversation keeps its KV on the server, so a client sends only the new message of a turn.
 
 ## Status
 
@@ -90,6 +90,17 @@ recently used ones, and the routing and the cache run on the GPU without a host 
 same output as with all weights on the GPU.
 
 Weight formats: BF16 / F16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ3_XXS, IQ4_XS, IQ4_NL (token tables), MXFP4, FP8.
+
+### Multimodal
+
+Images and video go into the same server-side session as text; the vision encoders run on the engine's own kernels.
+
+| Input or output | Tested models | Also in the engine |
+|---|---|---|
+| Image input | Qwen3-VL-30B-A3B-Instruct, Gemma 4 31B, Qwen3.5-35B-A3B, Qwen4-35B-A3B | encoders of the Qwen2-VL, Qwen2.5-VL and Qwen3-VL families, Gemma 3, Gemma 4, Pixtral, Idefics3, InternVL |
+| Video input | Qwen3-VL-30B-A3B-Instruct (measured in section 5.3), Gemma 4 31B | |
+| Image generation | SenseNova U1.5, on the model's own layers | |
+| Robot actions (vision-language-action) | SmolVLA, in a robot simulation | OpenVLA-OFT |
 
 ### Speed by model
 
