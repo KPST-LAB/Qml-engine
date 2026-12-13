@@ -41,7 +41,7 @@ Recent work (2026-12):
 | Persistence | A conversation is kept on the server as its token log and its KV, in a store with one file per session (int8 KV as an option). After a restart a session continues from what was stored. |
 | Continuity | A conversation longer than the model's context continues: the oldest turns are archived (TAWT) and the relevant ones are brought back when a question needs them (RIG). The same input on the same model gives the same next token after a restart, an eviction or a restore (bit-identical on the same GPU kind). |
 | Isolation | One session's KV is never an input, a storage key or a leftover buffer of another session; the server, not the client, decides which stored KV a request may reuse. |
-| Security | Stored sessions can be encrypted with AES-256-GCM; the key-encryption key lives in a file or a PKCS#11 HSM and can be rotated; access, keys and tool calls are written to a chained audit record (sections 4.2, 4.3). |
+| Security | Stored sessions can be encrypted with AES-256-GCM; the key-encryption key lives in a file or a PKCS#11 HSM and can be rotated; access, keys and tool calls are written to a chained audit record (section 4). |
 | Governance | Per-tenant tool and model policies, tool-call approval, expiring API keys, an audit record of access and tool calls. |
 | Speed | Throughput, cost and energy against vLLM and SGLang are in section 5. |
 
@@ -202,44 +202,20 @@ Layers split over the two GPUs, experts in host memory with a GPU expert cache, 
 
 ### 4.1 Session state is user data
 
-Serving engines now keep KV in host memory and on disk, and sessions survive restarts, so stored KV has become user
-data at rest. Public engines still manage it as a performance cache. Measurements on public engines (a 3B model, two tenants sending the same document):
+Stored KV is user data, not a performance cache. The owner is part of the address of every piece of session state; the
+token log is the record of a conversation and KV is a verified copy derived from it; state and keys are kept per owner.
 
-- With the per-request identity field omitted, the second tenant reused 1,216 of its 1,218 prompt tokens from the first
-  tenant's cache on SGLang and on vLLM; with the field set, it reused none. llama.cpp has no such field (1,217 tokens
-  reused).
-- SGLang 0.5.19 computed the same storage keys for two different `extra_key` values; 0.5.20 fixed this.
-- SGLang's file tier stores raw KV tensors, and a llama.cpp slot file is restored for any caller that names it.
+### 4.2 Security functions
 
-Design and its verification:
-
-| Part | Content |
+| Function | What the engine does |
 |---|---|
-| Claim | With the token log as the root of trust, the confidentiality, integrity, freshness and deletion of the KV derived from it can be guaranteed by one key hierarchy and replay |
-| Boundary | Crypto-erasure and freshness hold only where storage keys are partitioned by identity; a cache that deduplicates by content hash cannot give them by construction |
-| Part I | What persistent KV layers of public engines (vLLM, SGLang, LMCache, llama.cpp) expose today: the findings above; isolation is an option, not the default |
-| Part II | The design (key hierarchy, AEAD bound to version, freshness, replay recovery, crypto-erasure, audit record, database encryption and session sealing) added to llama.cpp, vLLM (KV connector) and SGLang (HiCache backend): encrypted storage, correct answers after restart, tampering detected and repaired by replay, crypto-erasure (Llama-3.2-3B, RTX 4090, 5 runs each). vLLM repairs correctly only with its recompute policy |
-| Cost | Whole-database encryption (SQLCipher) against plain SQLite: save 0.97x, token-log read 1.28x, full-text search 1.20x, vector search 4.36x. Sealing a session of 100 / 1,000 / 5,000 turns: 94 / 151 / 497 ms (CPU, medians of 5) |
-
-qml-engine draws the boundary inside the engine, on three principles:
-
-1. The owner is part of the address of every piece of session state.
-2. The token log is the record of a conversation; KV is a derived copy, verified when it is restored and computed again
-   when the check fails.
-3. State and keys are partitioned per owner, so one owner's state can be deleted on its own.
-
-### 4.2 Keys and stored state
-
-| Part | What the engine does |
-|---|---|
-| Key hierarchy | Each encrypted session has its own data key (DEK), wrapped by a key-encryption key (KEK) kept in a file or inside a PKCS#11 HSM; rotation re-wraps the DEKs only |
-| AEAD | Session data in AES-256-GCM chunks; the owner, session version, segment and chunk are bound as associated data, so a chunk cannot be moved to another owner, session or place |
-| Integrity of plain sessions | Unencrypted sessions carry a keyed MAC (AES-GMAC) per chunk |
-| Freshness | A state anchor outside the store detects a store rolled back to an older copy |
-| Recovery | KV that fails its check is discarded and computed again from the token log |
-| Deletion | Deleting a session deletes its wrapped DEK (crypto-erasure): copies left in database pages or logs can no longer be read |
-| Memory | DEKs locked in memory and left out of core dumps; encrypted sessions are not kept in the host KV cache tier |
-| Audit | Chained records whose head is sealed with a KEK-derived key, so a removed tail is detected |
+| Keys | A data key (DEK) per encrypted session, wrapped by a key-encryption key (KEK) in a file or a PKCS#11 HSM; rotation |
+| Encryption | AES-256-GCM, bound to the owner, session version and position of each chunk |
+| Integrity | A keyed MAC per chunk for unencrypted sessions; a store rolled back to an older copy is detected |
+| Recovery | KV that fails its check is computed again from the token log |
+| Deletion | Deleting a session deletes its key (crypto-erasure) |
+| Memory | Keys locked in memory and kept out of core dumps |
+| Audit | A chained record of access, keys and tool calls; a removed tail is detected |
 
 ### 4.3 Compared with vLLM, SGLang and llama.cpp
 
