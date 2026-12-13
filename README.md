@@ -182,7 +182,7 @@ B200 hold 366 GB, so most experts stay in host memory and the GPUs keep a cache 
 |---|---|---|
 | Model loading | Converted image, layers split over two GPUs (`--gpus 2`) | GPU 0 runs layers 0-27, GPU 1 layers 28-63; the hidden state is handed over NVLink at the boundary |
 | Expert tiers | Experts in host memory (`--expert-host on`) | About 493 GB of experts in pinned host memory; on the GPUs 9 resident layers (82 GB) and an LRU cache (96 / 107 GB) |
-| Two PCIe links | `--expert-peer on` | The GPU that is idle in the layer split reads half of the missing experts over its own PCIe link and writes them into the other GPU's cache over NVLink (103 GB/s against 51.7 GB/s for one link) |
+| Two PCIe links | `--expert-peer on` | Expert copies use the PCIe links of both GPUs (103 GB/s against 51.7 GB/s for one link) |
 | Expert compute | Token-major small-block expert kernels | Each expert's rows read straight by small blocks with the input staged once; the per-expert output norm and the weighted sum as separate steps |
 | MXFP4 decoding | Table lookup and aligned word reads | FP4 values converted by two byte-permute tables; each 17-byte block read as five aligned 4-byte words |
 | Dense layers | Read-ahead in the matrix-vector kernel | Each thread loads four weight slices before their sums |
@@ -201,8 +201,7 @@ Decode speed of one user (median time between tokens, batch invariance off):
 | + smaller copy pieces, dense read-ahead | **34.0 ms (29.4 tok/s)** | **16.6 tok/s** | **23.2 tok/s** |
 | Target | 20 ms (50 tok/s) | | |
 
-The first token takes about 6.1 s and is included in the 256-token numbers. Next: copying the next layer's experts while
-the current layer runs (about 71% of them can be guessed after the attention of the layer before), and speculative
+The first token takes about 6.1 s and is included in the 256-token numbers. Next: expert prefetching and speculative
 decoding.
 
 ## 4. Security
@@ -441,7 +440,7 @@ Current version: 1.0.1. The engine is built as shared libraries in layers (secti
 
 | Date | Changes |
 |---|---|
-| 2026-12-12 - 12-13 | Amazon Ergo 1.1T on two B200 with its experts in host memory: layers split over GPUs (`--gpus N`), the idle GPU's PCIe link for the other GPU's expert copies (`--expert-peer`), faster expert and dense kernels with the same answers: 86 -> 34.0 ms/token for one user (section 3). |
+| 2026-12-12 - 12-13 | Amazon Ergo 1.1T on two B200 with its experts in host memory: layers split over GPUs (`--gpus N`), expert copies over both GPUs' PCIe links (`--expert-peer`), faster expert and dense kernels with the same answers: 86 -> 34.0 ms/token for one user (section 3). |
 | 2026-12-11 - 12-12 | Generation models on the engine's kernels: MiniMax-H3 (video with sound; first / last frame, reference images), Wan2.2 T2V-A14B, Qwen-Image-2512 (pictures), ACE-Step 1.5 (music). One server for the three kinds (`--image-model`, `--music-model`), video jobs with stage, step and cancel, request limits in the model list. MP4 on GPUs without a hardware encoder. |
 | 2026-12-10 | Qwen4-35B-A3B from GGUF files (Q8_0, UD-Q4_K_XL) with its next-token prediction layer; next-token prediction for Qwen3.5 MoE GGUF files. RTX 4090: grouped int8 expert kernels, next token chosen on the GPU, hyper-connection weights read as Q8_0. Prefill buffers and the vision encoder share the expert cache's memory (`--expert-host lend`). Answers without Han ideographs or kana decided by the request's language (`--block-char-china auto`). First token sped up by a warm-up at start (`--warm-up`). Qwen4-35B-A3B on an 8 GB RTX 4070 Laptop GPU. |
 | 2026-12-06 - 12-09 | Qwen4 speed on H200 and B200 (recurrent models overlap their decode steps; prefill kernels for B200 with Tensor Memory and TMA). H200 Qwen4 with next-token prediction: 414 / 1,584 / 3,630 tok/s at 1 / 8 / 32 requests (vLLM 342 / 1,572 / 3,784). Experts of a mixture-of-experts model in host memory with a GPU expert cache (`--expert-host`); n-gram embedding tables in host memory (`--ple-host`). Answers without Han ideographs on request. DeepSeek-V4.1-Flash on two B200 (separate test build). |
