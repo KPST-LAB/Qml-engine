@@ -134,6 +134,22 @@ Samples made by the engine on H200 (MiniMax-H3 video frames; Qwen-Image-2512 pic
 |---|---|
 | ![Qwen-Image picture](media/qml-gen-image-qwen-image.jpg) | ![Qwen-Image character sheet](media/qml-gen-image-character-sheet.jpg) |
 
+A production tool on these APIs: QMLV-STUDIO (a separate project) takes a script to a finished video in steps — script, scenes,
+elements (characters, places, props), videos, review, export — with a language model on an RTX 4090 as the director and the
+H200 server above for videos, pictures and music.
+
+| Projects | Script and story settings |
+|---|---|
+| ![QMLV-STUDIO projects](media/qmlv-studio-projects.jpg) | ![QMLV-STUDIO script](media/qmlv-studio-script.jpg) |
+
+| Elements (characters with fixed descriptions) | Editing (scenes, the director, the render queue) |
+|---|---|
+| ![QMLV-STUDIO elements](media/qmlv-studio-elements.jpg) | ![QMLV-STUDIO editing](media/qmlv-studio-edit.jpg) |
+
+| Review (narration match and frame checks per scene) |
+|---|
+| ![QMLV-STUDIO review](media/qmlv-studio-review.jpg) |
+
 ### Speed by model
 
 One engine at a time; 1 user = one request at a time, decode time per generated token; concurrent = generated tokens
