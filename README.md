@@ -79,7 +79,7 @@ The engine runs its own kernels on each GPU kind. Models are read from GGUF file
 
 | Device | GPU kind | What was tested |
 |---|---|---|
-| NVIDIA B200 (x 2) | sm_100 | Qwen4-35B-A3B (with its own next-token prediction layers); DeepSeek-V4.1-Flash split over two GPUs, with tensor parallelism and speculative decoding (separate test build) |
+| NVIDIA B200 (x 2) | sm_100 | Qwen4-35B-A3B (with its own next-token prediction layers); DeepSeek-V4.1-Flash split over two GPUs, with tensor parallelism and speculative decoding (separate test build); Amazon Ergo 1.1T (575 GB of MXFP4 experts, most of them in host memory) split over two GPUs |
 | NVIDIA H200 | sm_90 | Qwen3-30B-A3B, Qwen3-VL-30B-A3B-Instruct, Qwen3-32B, Qwen3-Coder-30B-A3B, Llama-3.1-8B, gpt-oss-20b, Gemma 4 31B (service tests with tools, images and video); SenseNova U1.5 image generation; MiniMax-H3 video, Qwen-Image-2512 pictures and ACE-Step 1.5 music on one GPU |
 | NVIDIA RTX A6000 (48 GB) | sm_86 | Qwen4-35B-A3B Q8_0 with every weight on the GPU; Wan2.2 T2V-A14B and MiniMax-H3 video on two GPUs |
 | NVIDIA RTX 4090 (24 GB) | sm_89 | Qwen4-35B-A3B Q8_0 (38 GB) on a 24 GB GPU: experts in host memory with a GPU expert cache, image input; Qwen3.5-35B-A3B (Q3_K_M, Q4_K_M, Q8_0); Qwen3-4B, Qwen3.5-0.8B / 4B, Qwen2.5-0.5B, Llama-3.2-3B, Llama-3.1-8B, Mistral-7B, gpt-oss-20b, Gemma 4 E2B, GLM-4.7-Flash |
@@ -157,6 +157,7 @@ per second of all requests together. A reference engine is listed only where it 
 
 | Device | Model (weights) | 1 user | Prompt | Concurrent requests | Reference, same device |
 |---|---|---|---|---|---|
+| 2 x B200 | Amazon Ergo 1.1T (55B active; MXFP4 experts in host memory, layers split over two GPUs) | 34.0 ms/token (29.4 tok/s); 16.6 tok/s over 256 tokens with the first token | 80 tokens: first token about 6.1 s | 4: 23.2 tok/s | not measured |
 | 2 x B200 | DeepSeek-V4.1-Flash, split over two GPUs | 3.92 ms/token (255 tok/s) with tensor parallelism and speculative decoding; 8.87 ms/token (113 tok/s) without speculative decoding | | not measured yet (one user only so far) | vLLM / SGLang could not run in this container |
 | B200 | Qwen4-35B-A3B (BF16) | 227 tok/s | | 32: 3,344-3,402, 64: 4,776-4,833 tok/s | vLLM 4,068 / 5,984, SGLang 3,600 / 5,355 tok/s at 32 / 64 |
 | H200 | Qwen4-35B-A3B (BF16), next-token prediction layers on | 414 tok/s | | 8: 1,584, 32: 3,630 tok/s | vLLM 342 / 1,572 / 3,784 tok/s at 1 / 8 / 32 |
@@ -169,8 +170,40 @@ per second of all requests together. A reference engine is listed only where it 
 | RTX 4090 | Qwen3-4B (BF16) | 9.52 ms/token (105 tok/s) | | 8: 621, 32: 1,401 tok/s | SGLang 0.5.20: 9.15 ms/token, 648 / 1,532 tok/s |
 | RTX 4070 Laptop (8 GB) | Qwen4-35B-A3B (UD-Q4_K_XL, 22 GB experts) with 31 GB of host memory | 29.2 tok/s (English), 36.1 tok/s (Korean) | 3,643 tokens: first token 8.3 s | | |
 
-The numbers come from different days and engine versions (2026-11-17 to 2026-12-10); the newest engine has not been
+The numbers come from different days and engine versions (2026-11-17 to 2026-12-12); the newest engine has not been
 measured again on every row.
+
+### Amazon Ergo on two B200
+
+Amazon Ergo has 1.1T parameters (55B active): 64 layers, 256 MXFP4 experts a layer (575 GB), dense weights in BF16. Two
+B200 hold 366 GB, so most experts stay in host memory and the GPUs keep a cache of the experts used last.
+
+| Part | Technique | What it does |
+|---|---|---|
+| Model loading | Converted image, layers split over two GPUs (`--gpus 2`) | GPU 0 runs layers 0-27, GPU 1 layers 28-63; the hidden state is handed over NVLink at the boundary |
+| Expert tiers | Experts in host memory (`--expert-host on`) | About 493 GB of experts in pinned host memory; on the GPUs 9 resident layers (82 GB) and an LRU cache (96 / 107 GB) |
+| Two PCIe links | `--expert-peer on` | The GPU that is idle in the layer split reads half of the missing experts over its own PCIe link and writes them into the other GPU's cache over NVLink (103 GB/s against 51.7 GB/s for one link) |
+| Expert compute | Token-major small-block expert kernels | Each expert's rows read straight by small blocks with the input staged once; the per-expert output norm and the weighted sum as separate steps |
+| MXFP4 decoding | Table lookup and aligned word reads | FP4 values converted by two byte-permute tables; each 17-byte block read as five aligned 4-byte words |
+| Dense layers | Read-ahead in the matrix-vector kernel | Each thread loads four weight slices before their sums |
+| Fix | Shared-memory limit per GPU | The kernels' shared-memory setting made on every GPU, not only the first |
+| Accuracy | Same bits | Every step gives the same answers and log-probabilities as before it |
+
+Decode speed of one user (median time between tokens, batch invariance off):
+
+| Step | 1 user | 1 user, 256 tokens with the first token | 4 users |
+|---|---|---|---|
+| First run on two GPUs | 86 ms | 7.9 tok/s | 13.8 tok/s |
+| Smaller prefill buffers (service build) | 53.6 ms | 11.5 tok/s | 17.9 tok/s |
+| Token-major expert calls | 45.8 ms | 12.7 tok/s | 17.9 tok/s |
+| + two PCIe links (`--expert-peer`) | 45.5 ms | 14.3 tok/s | 20.6 tok/s |
+| + small-block expert kernels, table decoding, norm read-ahead | 39.9 ms | 15.4 tok/s | 22.7 tok/s |
+| + smaller copy pieces, dense read-ahead | **34.0 ms (29.4 tok/s)** | **16.6 tok/s** | **23.2 tok/s** |
+| Target | 20 ms (50 tok/s) | | |
+
+The first token takes about 6.1 s and is included in the 256-token numbers. Next: copying the next layer's experts while
+the current layer runs (about 71% of them can be guessed after the attention of the layer before), and speculative
+decoding.
 
 ## 4. Security
 
@@ -408,6 +441,7 @@ Current version: 1.0.1. The engine is built as shared libraries in layers (secti
 
 | Date | Changes |
 |---|---|
+| 2026-12-12 - 12-13 | Amazon Ergo 1.1T on two B200 with its experts in host memory: layers split over GPUs (`--gpus N`), the idle GPU's PCIe link for the other GPU's expert copies (`--expert-peer`), faster expert and dense kernels with the same answers: 86 -> 34.0 ms/token for one user (section 3). |
 | 2026-12-11 - 12-12 | Generation models on the engine's kernels: MiniMax-H3 (video with sound; first / last frame, reference images), Wan2.2 T2V-A14B, Qwen-Image-2512 (pictures), ACE-Step 1.5 (music). One server for the three kinds (`--image-model`, `--music-model`), video jobs with stage, step and cancel, request limits in the model list. MP4 on GPUs without a hardware encoder. |
 | 2026-12-10 | Qwen4-35B-A3B from GGUF files (Q8_0, UD-Q4_K_XL) with its next-token prediction layer; next-token prediction for Qwen3.5 MoE GGUF files. RTX 4090: grouped int8 expert kernels, next token chosen on the GPU, hyper-connection weights read as Q8_0. Prefill buffers and the vision encoder share the expert cache's memory (`--expert-host lend`). Answers without Han ideographs or kana decided by the request's language (`--block-char-china auto`). First token sped up by a warm-up at start (`--warm-up`). Qwen4-35B-A3B on an 8 GB RTX 4070 Laptop GPU. |
 | 2026-12-06 - 12-09 | Qwen4 speed on H200 and B200 (recurrent models overlap their decode steps; prefill kernels for B200 with Tensor Memory and TMA). H200 Qwen4 with next-token prediction: 414 / 1,584 / 3,630 tok/s at 1 / 8 / 32 requests (vLLM 342 / 1,572 / 3,784). Experts of a mixture-of-experts model in host memory with a GPU expert cache (`--expert-host`); n-gram embedding tables in host memory (`--ple-host`). Answers without Han ideographs on request. DeepSeek-V4.1-Flash on two B200 (separate test build). |
