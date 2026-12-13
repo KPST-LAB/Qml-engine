@@ -203,8 +203,7 @@ Layers split over the two GPUs, experts in host memory with a GPU expert cache, 
 ### 4.1 Session state is user data
 
 Serving engines now keep KV in host memory and on disk, and sessions survive restarts, so stored KV has become user
-data at rest. Public engines still manage it as a performance cache. Measurements on public engines, prepared for an
-MLSys submission (a 3B model, two tenants sending the same document):
+data at rest. Public engines still manage it as a performance cache. Measurements on public engines (a 3B model, two tenants sending the same document):
 
 - With the per-request identity field omitted, the second tenant reused 1,216 of its 1,218 prompt tokens from the first
   tenant's cache on SGLang and on vLLM; with the field set, it reused none. llama.cpp has no such field (1,217 tokens
@@ -212,7 +211,7 @@ MLSys submission (a 3B model, two tenants sending the same document):
 - SGLang 0.5.19 computed the same storage keys for two different `extra_key` values; 0.5.20 fixed this.
 - SGLang's file tier stores raw KV tensors, and a llama.cpp slot file is restored for any caller that names it.
 
-Paper in preparation, *Durable, Verifiable, Deletable LLM Session State*:
+Design and its verification:
 
 | Part | Content |
 |---|---|
