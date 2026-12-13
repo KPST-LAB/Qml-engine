@@ -80,8 +80,8 @@ The engine runs its own kernels on each GPU kind. Models are read from GGUF file
 | Device | GPU kind | What was tested |
 |---|---|---|
 | NVIDIA B200 (x 2) | sm_100 | Qwen4-35B-A3B (with its own next-token prediction layers); DeepSeek-V4.1-Flash split over two GPUs, with tensor parallelism and speculative decoding (separate test build) |
-| NVIDIA H200 | sm_90 | Qwen3-30B-A3B, Qwen3-VL-30B-A3B-Instruct, Qwen3-32B, Qwen3-Coder-30B-A3B, Llama-3.1-8B, gpt-oss-20b, Gemma 4 31B (service tests with tools, images and video); SenseNova U1.5 image generation |
-| NVIDIA RTX A6000 (48 GB) | sm_86 | Qwen4-35B-A3B Q8_0 with every weight on the GPU |
+| NVIDIA H200 | sm_90 | Qwen3-30B-A3B, Qwen3-VL-30B-A3B-Instruct, Qwen3-32B, Qwen3-Coder-30B-A3B, Llama-3.1-8B, gpt-oss-20b, Gemma 4 31B (service tests with tools, images and video); SenseNova U1.5 image generation; MiniMax-H3 video, Qwen-Image-2512 pictures and ACE-Step 1.5 music on one GPU |
+| NVIDIA RTX A6000 (48 GB) | sm_86 | Qwen4-35B-A3B Q8_0 with every weight on the GPU; Wan2.2 T2V-A14B and MiniMax-H3 video on two GPUs |
 | NVIDIA RTX 4090 (24 GB) | sm_89 | Qwen4-35B-A3B Q8_0 (38 GB) on a 24 GB GPU: experts in host memory with a GPU expert cache, image input; Qwen3.5-35B-A3B (Q3_K_M, Q4_K_M, Q8_0); Qwen3-4B, Qwen3.5-0.8B / 4B, Qwen2.5-0.5B, Llama-3.2-3B, Llama-3.1-8B, Mistral-7B, gpt-oss-20b, Gemma 4 E2B, GLM-4.7-Flash |
 | NVIDIA RTX 4070 Laptop (8 GB) | sm_89 | Qwen4-35B-A3B UD-Q4_K_XL with 31 GB of host memory: experts and the n-gram embedding tables outside the GPU, long conversations with archived turns |
 
@@ -99,8 +99,40 @@ Images and video go into the same server-side session as text; the vision encode
 |---|---|---|
 | Image input | Qwen3-VL-30B-A3B-Instruct, Gemma 4 31B, Qwen3.5-35B-A3B, Qwen4-35B-A3B | encoders of the Qwen2-VL, Qwen2.5-VL and Qwen3-VL families, Gemma 3, Gemma 4, Pixtral, Idefics3, InternVL |
 | Video input | Qwen3-VL-30B-A3B-Instruct (measured in section 5.3), Gemma 4 31B | |
-| Image generation | SenseNova U1.5, on the model's own layers | |
+| Image generation | SenseNova U1.5, on the model's own layers; Qwen-Image-2512 (below) | |
+| Video generation with sound | MiniMax-H3, Wan2.2 T2V-A14B (below) | |
+| Music generation | ACE-Step 1.5 (below) | |
 | Robot actions (vision-language-action) | SmolVLA, in a robot simulation | OpenVLA-OFT |
+
+### Video, image and music generation
+
+One server takes a video model folder and, beside it, an image model folder and a music model folder
+(`qml_serve --model`, `--image-model`, `--music-model`). Videos and pictures are requested in the forms of OpenAI's Videos and
+Images APIs; music uses jobs of the same form as videos. A video job reports its stage and sampling step, can be cancelled
+while it is being made, and the model list names each model's request limits. The transformers, text encoders, VAEs and
+samplers of these models run on the engine's kernels; each part was compared with the model's official implementation on
+the same inputs before the whole pipeline was.
+
+| Model | Request | Against the official implementation | Time |
+|---|---|---|---|
+| MiniMax-H3 (video with sound from text, from a first / last frame, or from reference images) | 960 x 544, 5 s at 24 fps, 50 steps | transformer call: relative error 1.0% | H200: 112 s (1344 x 768: 320 s; up to 1344 x 768 at 10 s). 2 x RTX A6000: 353 s, 62 s with the 8-step LoRA |
+| Wan2.2 T2V-A14B (video from text) | 832 x 480, 81 frames | | 2 x RTX A6000: 1,258 s at 40 steps, 45 s with the 4-step LoRA |
+| Qwen-Image-2512 (picture from text) | 1024 x 1024, 50 steps | transformer call 0.4%; the picture from the same noise: PSNR 30.8 dB | H200: 20 s (sampling 19.5 s; official pipeline 17.7 s) |
+| ACE-Step 1.5 base (instrumental music from text) | 30 s, 48 kHz stereo, 50 steps | transformer call 1.0%; latent after the first step 0.2% | H200: 5.1 s (official 3.2 s) |
+
+Tested on one H200 with the three models open together (101 GB of GPU memory idle, 111 GB at most during a
+1344 x 768 video of 10 s): 27 API checks (keys, model list and limits, pictures, music jobs, video stage and cancel) and the
+engine's unit tests passed. Not there yet: picture editing, songs with lyrics.
+
+Samples made by the engine on H200 (MiniMax-H3 video frames; Qwen-Image-2512 pictures):
+
+| Video from text ([MP4 with sound](media/qml-gen-video-minimax-h3.mp4)) | Video from a reference image (the person of the left frame in a new shot) |
+|---|---|
+| ![MiniMax-H3 video frame](media/qml-gen-video-minimax-h3.jpg) | ![MiniMax-H3 reference video frame](media/qml-gen-video-reference.jpg) |
+
+| Picture from text (1344 x 768) | Character sheet (1024 x 1024) |
+|---|---|
+| ![Qwen-Image picture](media/qml-gen-image-qwen-image.jpg) | ![Qwen-Image character sheet](media/qml-gen-image-character-sheet.jpg) |
 
 ### Speed by model
 
@@ -360,6 +392,7 @@ Current version: 1.0.1. The engine is built as shared libraries in layers (secti
 
 | Date | Changes |
 |---|---|
+| 2026-12-11 - 12-12 | Generation models on the engine's kernels: MiniMax-H3 (video with sound; first / last frame, reference images), Wan2.2 T2V-A14B, Qwen-Image-2512 (pictures), ACE-Step 1.5 (music). One server for the three kinds (`--image-model`, `--music-model`), video jobs with stage, step and cancel, request limits in the model list. MP4 on GPUs without a hardware encoder. |
 | 2026-12-10 | Qwen4-35B-A3B from GGUF files (Q8_0, UD-Q4_K_XL) with its next-token prediction layer; next-token prediction for Qwen3.5 MoE GGUF files. RTX 4090: grouped int8 expert kernels, next token chosen on the GPU, hyper-connection weights read as Q8_0. Prefill buffers and the vision encoder share the expert cache's memory (`--expert-host lend`). Answers without Han ideographs or kana decided by the request's language (`--block-char-china auto`). First token sped up by a warm-up at start (`--warm-up`). Qwen4-35B-A3B on an 8 GB RTX 4070 Laptop GPU. |
 | 2026-12-06 - 12-09 | Qwen4 speed on H200 and B200 (recurrent models overlap their decode steps; prefill kernels for B200 with Tensor Memory and TMA). H200 Qwen4 with next-token prediction: 414 / 1,584 / 3,630 tok/s at 1 / 8 / 32 requests (vLLM 342 / 1,572 / 3,784). Experts of a mixture-of-experts model in host memory with a GPU expert cache (`--expert-host`); n-gram embedding tables in host memory (`--ple-host`). Answers without Han ideographs on request. DeepSeek-V4.1-Flash on two B200 (separate test build). |
 | 2026-12-04 - 12-05 | Raon-1 (nano, mini, preview), MXFP8 experts kept as stored. Qwen4-35B-A3B: gated hyper-connections, gated delta net, n-gram per-layer embedding, sparse attention, its own next-token prediction layer. Gemma 4 31B decode on H200 20.83 -> 18.97 ms/token. |
