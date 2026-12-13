@@ -2,6 +2,8 @@
 
 A stateful inference engine for large language models and vision-language models, built for long-running, multi-user
 conversations on a single server. A conversation keeps its KV on the server, so a client sends only the new message of a turn.
+Each conversation is tied to its owner, survives restarts, continues past the context window (TAWT, RIG), and stays
+isolated and encrypted.
 
 ## Status
 
@@ -40,6 +42,7 @@ Recent work (2026-12):
 | Continuity | A conversation longer than the model's context continues: the oldest turns are archived (TAWT) and the relevant ones are brought back when a question needs them (RIG). The same input on the same model gives the same next token after a restart, an eviction or a restore (bit-identical on the same GPU kind). |
 | Isolation | One session's KV is never an input, a storage key or a leftover buffer of another session; the server, not the client, decides which stored KV a request may reuse. |
 | Security | Stored sessions can be encrypted with AES-256-GCM; the key-encryption key lives in a file or a PKCS#11 HSM and can be rotated; access, keys and tool calls are written to a chained audit record (section 4.2). |
+| Governance | Per-tenant tool and model policies, tool-call approval, expiring API keys, an audit record of access and tool calls. |
 | Speed | Throughput, cost and energy against vLLM and SGLang are in section 5. |
 
 Conversation memory, measured on the engine: in one conversation of 20,000 turns, far longer than the model's context,
