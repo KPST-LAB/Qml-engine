@@ -142,13 +142,13 @@ H200 server above for videos, pictures and music.
 |---|---|
 | ![QMLV-STUDIO projects](media/qmlv-studio-projects.jpg) | ![QMLV-STUDIO script](media/qmlv-studio-script.jpg) |
 
-| Elements (characters with fixed descriptions) | Editing (scenes, the director, the render queue) |
+| Elements (characters with fixed descriptions) | Editing (a scene playing in the preview, the render queue) |
 |---|---|
 | ![QMLV-STUDIO elements](media/qmlv-studio-elements.jpg) | ![QMLV-STUDIO editing](media/qmlv-studio-edit.jpg) |
 
-| Review (narration match and frame checks per scene) |
-|---|
-| ![QMLV-STUDIO review](media/qmlv-studio-review.jpg) |
+| Flow (the project as nodes: inputs, the director, generation, review, output) | Review (narration match and frame checks per scene) |
+|---|---|
+| ![QMLV-STUDIO flow](media/qmlv-studio-flow.jpg) | ![QMLV-STUDIO review](media/qmlv-studio-review.jpg) |
 
 ### Speed by model
 
