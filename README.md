@@ -12,6 +12,15 @@ reports its measurements against vLLM and SGLang.
 - Targets: NVIDIA data-center GPUs (Blackwell, Hopper) and workstation / consumer GPUs (Ada, Ampere), on-premises deployment
 - License: to be announced with the source release
 
+Recent work (2026-12):
+
+- Amazon Ergo 1.1T on two B200 with most of its 575 GB of experts in host memory: 34.0 ms/token for one user, target 20 ms (section 3)
+- DeepSeek-V4.1-Flash on two B200 with speculative decoding: 1.80 ms/token (554 tok/s) for one user, as fast as vLLM on the same host (1.79 ms)
+- DeepSeek-V4.1-Flash on one H200 with its experts in GPU memory, host memory and an SSD store: 15 ms/token for one user, about 207 tok/s for 8 users
+- One model split over several GPUs (`--gpus N`)
+- Video with sound (MiniMax-H3), video (Wan2.2 T2V-A14B), pictures (Qwen-Image-2512) and music (ACE-Step 1.5) on the engine's kernels, used by QMLV-STUDIO (section 3)
+- Qwen4-35B-A3B with its next-token prediction layers: 414 tok/s for one user on H200 (vLLM 342), and on an 8 GB RTX 4070 Laptop GPU with the experts in host memory
+
 ## Contents
 
 1. [Features](#1-features)
@@ -158,7 +167,7 @@ per second of all requests together. A reference engine is listed only where it 
 | Device | Model (weights) | 1 user | Prompt | Concurrent requests | Reference, same device |
 |---|---|---|---|---|---|
 | 2 x B200 | Amazon Ergo 1.1T (55B active; MXFP4 experts in host memory, layers split over two GPUs) | 34.0 ms/token (29.4 tok/s); 16.6 tok/s over 256 tokens with the first token | 80 tokens: first token about 6.1 s | 4: 23.2 tok/s | not measured |
-| 2 x B200 | DeepSeek-V4.1-Flash, split over two GPUs | 3.92 ms/token (255 tok/s) with tensor parallelism and speculative decoding; 8.87 ms/token (113 tok/s) without speculative decoding | | not measured yet (one user only so far) | vLLM / SGLang could not run in this container |
+| 2 x B200 | DeepSeek-V4.1-Flash, split over two GPUs | 1.80 ms/token (554 tok/s) with tensor parallelism and speculative decoding; 5.70 ms/token (175 tok/s) without speculative decoding | | not measured yet (one user only so far) | vLLM: 1.79 / 5.50 ms/token |
 | B200 | Qwen4-35B-A3B (BF16) | 227 tok/s | | 32: 3,344-3,402, 64: 4,776-4,833 tok/s | vLLM 4,068 / 5,984, SGLang 3,600 / 5,355 tok/s at 32 / 64 |
 | H200 | Qwen4-35B-A3B (BF16), next-token prediction layers on | 414 tok/s | | 8: 1,584, 32: 3,630 tok/s | vLLM 342 / 1,572 / 3,784 tok/s at 1 / 8 / 32 |
 | H200 | Qwen3-30B-A3B (BF16) | | | 8: 1,045, 32: 2,612, 64: 3,945 tok/s | SGLang 997 / 2,484 / about 3,678 (section 5.2) |
