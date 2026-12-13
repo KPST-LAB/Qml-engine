@@ -137,7 +137,7 @@ Samples made by the engine on H200 (MiniMax-H3 video frames; Qwen-Image-2512 pic
 
 | Video from text ([MP4 with sound](media/qml-gen-video-minimax-h3.mp4)) | Video from text in QMLV-STUDIO: a humpback whale breaching in the open Pacific, 10 s ([MP4 with sound](media/qml-gen-video-whale.mp4)) |
 |---|---|
-| ![MiniMax-H3 video frame](media/qml-gen-video-minimax-h3.jpg) | ![MiniMax-H3 whale video frame](media/qml-gen-video-whale.jpg) |
+| ![MiniMax-H3 video frame](media/qml-gen-video-minimax-h3.jpg) | ![MiniMax-H3 whale video](media/qml-gen-video-whale.webp) |
 
 | Picture from text (1344 x 768) | Character sheet (1024 x 1024) |
 |---|---|
