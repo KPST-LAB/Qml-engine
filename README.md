@@ -212,6 +212,16 @@ MLSys submission (a 3B model, two tenants sending the same document):
 - SGLang 0.5.19 computed the same storage keys for two different `extra_key` values; 0.5.20 fixed this.
 - SGLang's file tier stores raw KV tensors, and a llama.cpp slot file is restored for any caller that names it.
 
+Paper in preparation, *Durable, Verifiable, Deletable LLM Session State*:
+
+| Part | Content |
+|---|---|
+| Claim | With the token log as the root of trust, the confidentiality, integrity, freshness and deletion of the KV derived from it can be guaranteed by one key hierarchy and replay |
+| Boundary | Crypto-erasure and freshness hold only where storage keys are partitioned by identity; a cache that deduplicates by content hash cannot give them by construction |
+| Part I | What persistent KV layers of public engines (vLLM, SGLang, LMCache, llama.cpp) expose today: the findings above; isolation is an option, not the default |
+| Part II | The design (key hierarchy, AEAD bound to version, freshness, replay recovery, crypto-erasure, audit record, database encryption and session sealing) added to llama.cpp, vLLM (KV connector) and SGLang (HiCache backend): encrypted storage, correct answers after restart, tampering detected and repaired by replay, crypto-erasure (Llama-3.2-3B, RTX 4090, 5 runs each). vLLM repairs correctly only with its recompute policy |
+| Cost | Whole-database encryption (SQLCipher) against plain SQLite: save 0.97x, token-log read 1.28x, full-text search 1.20x, vector search 4.36x. Sealing a session of 100 / 1,000 / 5,000 turns: 94 / 151 / 497 ms (CPU, medians of 5) |
+
 qml-engine draws the boundary inside the engine, on three principles:
 
 1. The owner is part of the address of every piece of session state.
