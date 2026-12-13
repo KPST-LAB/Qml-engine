@@ -178,16 +178,8 @@ measured again on every row.
 Amazon Ergo has 1.1T parameters (55B active): 64 layers, 256 MXFP4 experts a layer (575 GB), dense weights in BF16. Two
 B200 hold 366 GB, so most experts stay in host memory and the GPUs keep a cache of the experts used last.
 
-| Part | Technique | What it does |
-|---|---|---|
-| Model loading | Converted image, layers split over two GPUs (`--gpus 2`) | GPU 0 runs layers 0-27, GPU 1 layers 28-63; the hidden state is handed over NVLink at the boundary |
-| Expert tiers | Experts in host memory (`--expert-host on`) | About 493 GB of experts in pinned host memory; on the GPUs 9 resident layers (82 GB) and an LRU cache (96 / 107 GB) |
-| Two PCIe links | `--expert-peer on` | Expert copies use the PCIe links of both GPUs (103 GB/s against 51.7 GB/s for one link) |
-| Expert compute | Token-major small-block expert kernels | Each expert's rows read straight by small blocks with the input staged once; the per-expert output norm and the weighted sum as separate steps |
-| MXFP4 decoding | Table lookup and aligned word reads | FP4 values converted by two byte-permute tables; each 17-byte block read as five aligned 4-byte words |
-| Dense layers | Read-ahead in the matrix-vector kernel | Each thread loads four weight slices before their sums |
-| Fix | Shared-memory limit per GPU | The kernels' shared-memory setting made on every GPU, not only the first |
-| Accuracy | Same bits | Every step gives the same answers and log-probabilities as before it |
+Layers split over the two GPUs, experts in host memory with a GPU expert cache, expert copies over both GPUs' PCIe links
+(`--gpus 2 --expert-host on --expert-peer on`).
 
 | Decode speed | Now | Target |
 |---|---|---|
