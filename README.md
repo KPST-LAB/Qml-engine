@@ -41,7 +41,7 @@ Recent work (2026-12):
 | Persistence | A conversation is kept on the server as its token log and its KV, in a store with one file per session (int8 KV as an option). After a restart a session continues from what was stored. |
 | Continuity | A conversation longer than the model's context continues: the oldest turns are archived (TAWT) and the relevant ones are brought back when a question needs them (RIG). The same input on the same model gives the same next token after a restart, an eviction or a restore (bit-identical on the same GPU kind). |
 | Isolation | One session's KV is never an input, a storage key or a leftover buffer of another session; the server, not the client, decides which stored KV a request may reuse. |
-| Security | Stored sessions can be encrypted with AES-256-GCM; the key-encryption key lives in a file or a PKCS#11 HSM and can be rotated; access, keys and tool calls are written to a chained audit record (section 4.2). |
+| Security | Stored sessions can be encrypted with AES-256-GCM; the key-encryption key lives in a file or a PKCS#11 HSM and can be rotated; access, keys and tool calls are written to a chained audit record (sections 4.2, 4.3). |
 | Governance | Per-tenant tool and model policies, tool-call approval, expiring API keys, an audit record of access and tool calls. |
 | Speed | Throughput, cost and energy against vLLM and SGLang are in section 5. |
 
@@ -219,7 +219,20 @@ qml-engine draws the boundary inside the engine, on three principles:
    when the check fails.
 3. State and keys are partitioned per owner, so one owner's state can be deleted on its own.
 
-### 4.2 Compared with vLLM, SGLang and llama.cpp
+### 4.2 Keys and stored state
+
+| Part | What the engine does |
+|---|---|
+| Key hierarchy | Each encrypted session has its own data key (DEK), wrapped by a key-encryption key (KEK) kept in a file or inside a PKCS#11 HSM; rotation re-wraps the DEKs only |
+| AEAD | Session data in AES-256-GCM chunks; the owner, session version, segment and chunk are bound as associated data, so a chunk cannot be moved to another owner, session or place |
+| Integrity of plain sessions | Unencrypted sessions carry a keyed MAC (AES-GMAC) per chunk |
+| Freshness | A state anchor outside the store detects a store rolled back to an older copy |
+| Recovery | KV that fails its check is discarded and computed again from the token log |
+| Deletion | Deleting a session deletes its wrapped DEK (crypto-erasure): copies left in database pages or logs can no longer be read |
+| Memory | DEKs locked in memory and left out of core dumps; encrypted sessions are not kept in the host KV cache tier |
+| Audit | Chained records whose head is sealed with a KEK-derived key, so a removed tail is detected |
+
+### 4.3 Compared with vLLM, SGLang and llama.cpp
 
 qml-engine serves from one program: its kernels and executor, KV store, conversation memory, authentication and tool
 gateway work under one access policy, so these features need no external cache layer or gateway.
