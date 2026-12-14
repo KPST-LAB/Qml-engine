@@ -13,6 +13,8 @@ reports its measurements against vLLM and SGLang.
 - Engine: C++17 and CUDA, OpenAI-compatible HTTP API
 - Targets: NVIDIA data-center GPUs (Blackwell, Hopper) and workstation / consumer GPUs (Ada, Ampere), on-premises deployment
 - License: to be announced with the source release
+- Web UI: default — the engine's own web UI (sign-up with administrator approval, login, personal API keys for OpenAI clients)
+- QMLV-STUDIO: ready — the video production tool on the engine's generation APIs (section 3)
 
 Recent work (2026-12):
 
