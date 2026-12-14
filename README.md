@@ -18,10 +18,10 @@ Recent work (2026-12):
 
 - Amazon Ergo 1.1T on two B200 with most of its 575 GB of experts in host memory: 34.0 ms/token for one user, target 20 ms (section 3)
 - DeepSeek-V4.1-Flash on two B200 with speculative decoding: 1.80 ms/token (554 tok/s) for one user, as fast as vLLM on the same host (1.79 ms)
-- DeepSeek-V4.1-Flash on one H200 with its experts in GPU memory, host memory and an SSD store: 15 ms/token for one user, about 207 tok/s for 8 users
+- DeepSeek-V4.1-Flash on one H200 with its experts in GPU memory, host memory and an SSD store: 12.7 ms/token (78 tok/s) for one user, 11.1 ms (90 tok/s) with CPU threads computing the experts in host memory (section 3); about 207 tok/s for 8 users (2026-12-11)
 - One model split over several GPUs (`--gpus N`)
 - Video with sound (MiniMax-H3), video (Wan2.2 T2V-A14B), pictures (Qwen-Image-2512) and music (ACE-Step 1.5) on the engine's kernels, used by QMLV-STUDIO (section 3)
-- Qwen4-35B-A3B with its next-token prediction layers: 414 tok/s for one user on H200 (vLLM 342), and on an 8 GB RTX 4070 Laptop GPU with the experts in host memory
+- Qwen4-35B-A3B with its next-token prediction layers: 2.64 ms/token (379 tok/s) for one user on H200 (section 3), and on an 8 GB RTX 4070 Laptop GPU with the experts in host memory
 
 ## Contents
 
@@ -92,10 +92,10 @@ The engine runs its own kernels on each GPU kind. Models are read from GGUF file
 | Device | GPU kind | What was tested |
 |---|---|---|
 | NVIDIA B200 (x 2) | sm_100 | Qwen4-35B-A3B (with its own next-token prediction layers); DeepSeek-V4.1-Flash split over two GPUs, with tensor parallelism and speculative decoding (separate test build); Amazon Ergo 1.1T (575 GB of MXFP4 experts, most of them in host memory) split over two GPUs |
-| NVIDIA H200 | sm_90 | Qwen3-30B-A3B, Qwen3-VL-30B-A3B-Instruct, Qwen3-32B, Qwen3-Coder-30B-A3B, Llama-3.1-8B, gpt-oss-20b, Gemma 4 31B (service tests with tools, images and video); SenseNova U1.5 image generation; MiniMax-H3 video, Qwen-Image-2512 pictures and ACE-Step 1.5 music on one GPU |
+| NVIDIA H200 | sm_90 | Qwen3-30B-A3B, Qwen3-VL-30B-A3B-Instruct, Qwen3-32B, Qwen3-Coder-30B-A3B, Llama-3.1-8B, gpt-oss-20b, Gemma 4 31B (service tests with tools, images and video); DeepSeek-V4.1-Flash with its experts in GPU memory, host memory and an SSD store; SenseNova U1.5 image generation; MiniMax-H3 video, Qwen-Image-2512 pictures and ACE-Step 1.5 music on one GPU |
 | NVIDIA RTX A6000 (48 GB) | sm_86 | Qwen4-35B-A3B Q8_0 with every weight on the GPU; Wan2.2 T2V-A14B and MiniMax-H3 video on two GPUs |
 | NVIDIA RTX 4090 (24 GB) | sm_89 | Qwen4-35B-A3B Q8_0 (38 GB) on a 24 GB GPU: experts in host memory with a GPU expert cache, image input; Qwen3.5-35B-A3B (Q3_K_M, Q4_K_M, Q8_0); Qwen3-4B, Qwen3.5-0.8B / 4B, Qwen2.5-0.5B, Llama-3.2-3B, Llama-3.1-8B, Mistral-7B, gpt-oss-20b, Gemma 4 E2B, GLM-4.7-Flash |
-| NVIDIA RTX 4070 Laptop (8 GB) | sm_89 | Qwen4-35B-A3B UD-Q4_K_XL with 31 GB of host memory: experts and the n-gram embedding tables outside the GPU, long conversations with archived turns |
+| NVIDIA RTX 4070 Laptop (8 GB) | sm_89 | Qwen4-35B-A3B UD-Q4_K_XL with 31 GB of host memory: experts and the n-gram embedding tables outside the GPU, long conversations with archived turns; Qwen3-30B-A3B Q4_K_M with its experts in host memory |
 
 Models larger than the GPU: the experts of a mixture-of-experts model stay in host memory, the GPU keeps the most
 recently used ones, and the routing and the cache run on the GPU without a host round trip. The same input gives the
@@ -172,18 +172,22 @@ per second of all requests together. A reference engine is listed only where it 
 | 2 x B200 | Amazon Ergo 1.1T (55B active; MXFP4 experts in host memory, layers split over two GPUs) | 34.0 ms/token (29.4 tok/s); 16.6 tok/s over 256 tokens with the first token | 80 tokens: first token about 6.1 s | 4: 23.2 tok/s | not measured |
 | 2 x B200 | DeepSeek-V4.1-Flash, split over two GPUs | 1.80 ms/token (554 tok/s) with tensor parallelism and speculative decoding; 5.70 ms/token (175 tok/s) without speculative decoding | | not measured yet (one user only so far) | vLLM: 1.79 / 5.50 ms/token |
 | B200 | Qwen4-35B-A3B (BF16) | 227 tok/s | | 32: 3,344-3,402, 64: 4,776-4,833 tok/s | vLLM 4,068 / 5,984, SGLang 3,600 / 5,355 tok/s at 32 / 64 |
-| H200 | Qwen4-35B-A3B (BF16), next-token prediction layers on | 414 tok/s | | 8: 1,584, 32: 3,630 tok/s | vLLM 342 / 1,572 / 3,784 tok/s at 1 / 8 / 32 |
+| H200 | Qwen4-35B-A3B (BF16), next-token prediction layers on | 2.64 ms/token (379 tok/s) English, 2.75 ms/token Korean; 3.80 ms/token (263 tok/s) without next-token prediction | 3,621 tokens: first token 0.13 s | 8: 1,584, 32: 3,630 tok/s (2026-12-09) | vLLM 1,572 / 3,784 tok/s at 8 / 32 (2026-12-09) |
 | H200 | Qwen3-30B-A3B (BF16) | | | 8: 1,045, 32: 2,612, 64: 3,945 tok/s | SGLang 997 / 2,484 / about 3,678 (section 5.2) |
-| H200 | Gemma 4 31B (BF16, dense) | 18.97 ms/token (52.7 tok/s); reading its 61.4 GB of weights takes at least 12.8 ms a token at the GPU's peak bandwidth | | | |
-| RTX A6000 | Qwen4-35B-A3B (Q8_0), all weights on the GPU | 8.50 ms/token (118 tok/s); 7.50 ms with next-token prediction | 14,887 tokens: first token 3.31 s | 8: 289-300, 16: 336 tok/s | |
+| H200 | Gemma 4 31B (BF16, dense) | 16.91 ms/token (59.1 tok/s); reading its 61.4 GB of weights takes at least 12.8 ms a token at the GPU's peak bandwidth | 4,523 tokens: first token 0.66 s | | |
+| H200 | DeepSeek-V4.1-Flash: dense weights on the GPU, experts in GPU memory, host memory and an SSD store (LMDB) | 12.74 ms/token (78.5 tok/s) English; 11.1 ms/token (90 tok/s) with 22 CPU threads computing the uncached experts (`--expert-store-cpu 22`) | 4,968 tokens: first token 18.5 s (16.7 s with `--expert-store-cpu 22`) | | |
+| RTX A6000 | Qwen4-35B-A3B (Q8_0), all weights on the GPU | 8.41 ms/token (119 tok/s); 7.50 ms with next-token prediction (2026-12-10) | 497 tokens: first token 187 ms; 14,887 tokens: 3.31 s (2026-12-10) | 8: 313-316 tok/s; 16: 336 tok/s (2026-12-10) | |
 | RTX 4090 | Qwen4-35B-A3B (Q8_0, 38 GB) on 24 GB: experts in host memory | 9.74 ms/token (103 tok/s) | 385 tokens: first token 1.19 s | 8: 140.6 tok/s | |
 | RTX 4090 | Qwen3.5-35B-A3B (Q4_K_M), all on the GPU | 4.43 ms/token (226 tok/s); 3.23 ms with next-token prediction | 497 tokens: first token 89 ms | | |
 | RTX 4090 | Qwen3.5-35B-A3B (Q3_K_M), all on the GPU | 4.72 ms/token (212 tok/s) | 2,589 tokens: 264 ms | 8: 536.7 tok/s | llama.cpp 5.79 ms/token, 2,589 tokens 376 ms, 8: 311.0 tok/s |
 | RTX 4090 | Qwen3-4B (BF16) | 9.52 ms/token (105 tok/s) | | 8: 621, 32: 1,401 tok/s | SGLang 0.5.20: 9.15 ms/token, 648 / 1,532 tok/s |
-| RTX 4070 Laptop (8 GB) | Qwen4-35B-A3B (UD-Q4_K_XL, 22 GB experts) with 31 GB of host memory | 29.2 tok/s (English), 36.1 tok/s (Korean) | 3,643 tokens: first token 8.3 s | | |
+| RTX 4070 Laptop (8 GB) | Qwen4-35B-A3B (UD-Q4_K_XL, 22 GB experts) with 31 GB of host memory | 29.2 tok/s (English), 36.1 tok/s (Korean) (2026-12-10) | 3,643 tokens: first token 8.3 s (2026-12-10) | | |
+| RTX 4070 Laptop (8 GB) | Qwen3-30B-A3B (Q4_K_M, 18.6 GB) with its experts in host memory (`--expert-host lend`) | 26.9 ms/token (37.2 tok/s) English, 19.8-20.2 ms/token (about 50 tok/s) Korean | 5,425 tokens: first token 4.7 s | | |
 
-The numbers come from different days and engine versions (2026-11-17 to 2026-12-12); the newest engine has not been
-measured again on every row.
+Measured again on 2026-12-14 with this engine version (conversation memory retrieval off, no date line, one untimed answer
+first): the 1-user and prompt numbers of H200 Qwen4-35B-A3B, Gemma 4 31B and DeepSeek-V4.1-Flash, the RTX A6000 numbers
+without a date, and RTX 4070 Laptop Qwen3-30B-A3B. The other numbers come from earlier days and engine versions
+(2026-11-17 to 2026-12-12).
 
 ### Amazon Ergo on two B200
 
