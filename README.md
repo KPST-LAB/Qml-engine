@@ -19,7 +19,7 @@ reports its measurements against vLLM and SGLang.
 
 Recent work (2026-12):
 
-- Amazon Ergo 1.1T on two B200 with most of its 575 GB of experts in host memory: 34.0 ms/token for one user, target 20 ms (section 3)
+- Amazon Ergo 1.1T on two B200 with most of its 575 GB of experts in host memory: 27.2 ms/token (36.8 tok/s) for one user, 61.0 tok/s for 4 users, target 20 ms (section 3)
 - DeepSeek-V4.1-Flash on two B200 with speculative decoding: 1.80 ms/token (554 tok/s) for one user, as fast as vLLM on the same host (1.79 ms)
 - DeepSeek-V4.1-Flash on one H200 with its experts in GPU memory, host memory and an SSD store: 12.7 ms/token (78 tok/s) for one user, 11.1 ms (90 tok/s) with CPU threads computing the experts in host memory (section 3); about 207 tok/s for 8 users (2026-12-11)
 - One model split over several GPUs (`--gpus N`)
@@ -172,7 +172,7 @@ per second of all requests together. A reference engine is listed only where it 
 
 | Device | Model (weights) | 1 user | Prompt | Concurrent requests | Reference, same device |
 |---|---|---|---|---|---|
-| 2 x B200 | Amazon Ergo 1.1T (55B active; MXFP4 experts in host memory, layers split over two GPUs) | 34.0 ms/token (29.4 tok/s); 16.6 tok/s over 256 tokens with the first token | 80 tokens: first token about 6.1 s | 4: 23.2 tok/s | not measured |
+| 2 x B200 | Amazon Ergo 1.1T (55B active; MXFP4 experts in host memory, layers split over two GPUs) | 27.2 ms/token (36.8 tok/s); 27.9 tok/s over 256 tokens with the first token | 465 tokens: first token 1.95 s; 3,180 tokens: 3.3 s | 4: 61.0 tok/s | not measured |
 | 2 x B200 | DeepSeek-V4.1-Flash, split over two GPUs | 1.80 ms/token (554 tok/s) with tensor parallelism and speculative decoding; 5.70 ms/token (175 tok/s) without speculative decoding | | not measured yet (one user only so far) | vLLM: 1.79 / 5.50 ms/token |
 | B200 | Qwen4-35B-A3B (BF16) | 227 tok/s | | 32: 3,344-3,402, 64: 4,776-4,833 tok/s | vLLM 4,068 / 5,984, SGLang 3,600 / 5,355 tok/s at 32 / 64 |
 | H200 | Qwen4-35B-A3B (BF16), next-token prediction layers on | 2.64 ms/token (379 tok/s) English, 2.75 ms/token Korean; 3.80 ms/token (263 tok/s) without next-token prediction | 3,621 tokens: first token 0.13 s | 8: 1,584, 32: 3,630 tok/s (2026-12-09) | vLLM 1,572 / 3,784 tok/s at 8 / 32 (2026-12-09) |
@@ -202,8 +202,9 @@ Layers split over the two GPUs, experts in host memory with a GPU expert cache, 
 
 | Decode speed | Now | Target |
 |---|---|---|
-| 1 user | 34.0 ms/token (29.4 tok/s) | 20 ms/token (50 tok/s) |
-| 4 users | 23.2 tok/s | |
+| 1 user | 27.2 ms/token (36.8 tok/s) | 20 ms/token (50 tok/s) |
+| 4 users | 61.0 tok/s | |
+| First token, 465-token prompt | 1.95 s (4 users: 1.99 / 4.34 s) | |
 
 ## 4. Security
 
@@ -439,6 +440,7 @@ Current version: 1.0.1. The engine is built as shared libraries in layers (secti
 
 | Date | Changes |
 |---|---|
+| 2026-12-15 | Amazon Ergo 1.1T on two B200: 27.2 ms/token (36.8 tok/s) for one user, 61.0 tok/s for 4 users; first token of a 465-token prompt 1.95 s (section 3). |
 | 2026-12-12 - 12-13 | Amazon Ergo 1.1T on two B200 with its experts in host memory: layers split over GPUs (`--gpus N`), expert copies over both GPUs' PCIe links (`--expert-peer`), faster expert and dense kernels with the same answers: 34.0 ms/token for one user, target 20 ms (section 3). |
 | 2026-12-11 - 12-12 | Generation models on the engine's kernels: MiniMax-H3 (video with sound; first / last frame, reference images), Wan2.2 T2V-A14B, Qwen-Image-2512 (pictures), ACE-Step 1.5 (music). One server for the three kinds (`--image-model`, `--music-model`), video jobs with stage, step and cancel, request limits in the model list. MP4 on GPUs without a hardware encoder. |
 | 2026-12-10 | Qwen4-35B-A3B from GGUF files (Q8_0, UD-Q4_K_XL) with its next-token prediction layer; next-token prediction for Qwen3.5 MoE GGUF files. RTX 4090: grouped int8 expert kernels, next token chosen on the GPU, hyper-connection weights read as Q8_0. Prefill buffers and the vision encoder share the expert cache's memory (`--expert-host lend`). Answers without Han ideographs or kana decided by the request's language (`--block-char-china auto`). First token sped up by a warm-up at start (`--warm-up`). Qwen4-35B-A3B on an 8 GB RTX 4070 Laptop GPU. |
