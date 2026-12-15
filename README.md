@@ -1,9 +1,6 @@
 # QML Engine
 
-A stateful inference engine for large language models and vision-language models, built for long-running, multi-user
-conversations on a single server. A conversation keeps its KV on the server, so a client sends only the new message of a turn.
-Each conversation is tied to its owner, survives restarts, continues past the context window (TAWT, RIG), and stays
-isolated and encrypted.
+**Qml-engine is an enterprise-grade, stateful multimodal AI serving engine for long-running, multi-user and multi-tenant workloads.** It supports LLM, VLM, VLA, and generative workloads while providing persistent session state, KV-cache restore, long-context continuity, tenant and user isolation, encryption, governance, and auditable access. Built with C++17 and CUDA, Qml-engine supports NVIDIA data-center, workstation, and consumer GPUs, multi-GPU execution, and GPU/host-memory/SSD model placement, with an OpenAI-compatible HTTP API for deployment across modern AI infrastructure.
 
 ## Status
 
