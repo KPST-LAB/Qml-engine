@@ -32,7 +32,7 @@ one device library `libqml_device_<kind>.so`. An engine refuses a GPU of another
 | H200 | 90 | `sm90` | |
 | RTX A6000 | 86 | `sm89` | |
 | RTX 4090, RTX 4070 Laptop | 89 | `sm89` | |
-| Jetson AGX Orin | 87 | `sm89` | aarch64 host: the CPU tier `armv8` (CRC-32C with CRC32 / PMULL); cuDNN frontend headers given by `-DQML_CUDNN_FE_DIR` |
+| Jetson AGX Orin | 87 | `sm89` | aarch64 host: the CPU tier `armv8` (CRC-32C with CRC32 / PMULL); cuDNN frontend headers given by `-DQML_CUDNN_FE_DIR`; the sm89 GPU table (the next token chosen on the GPU) |
 
 ## 3. Models and options that fit
 
@@ -54,3 +54,15 @@ reclaiming memory).
 
 Safe range on the 32 GB model: `--expert-host on --ple-host file`, `--ctx` 4096 to 8192, `--prefill-batch 512`, no
 `--embed-model`, no `--expert-host hybrid`. Longer contexts need the 64 GB model.
+
+Speed in the safe range (2026-12-16, `--slots 1 --ctx 4096 --batch 256 --prefill-batch 512 --expert-host on --ple-host file`,
+one user, 256-token answers):
+
+| | 1 user |
+|---|---|
+| decode, temperature 0 | 27.0 ms/token (37 tok/s) |
+| decode, the model's sampling (temperature 1.0, top_p 0.95, top_k 20) | 27.5 ms/token (36 tok/s) |
+| 3,643-token prompt, first token | 6.2 s (4.6 s with `--prefill-batch 1024`) |
+
+The NVMe disk of the test device sometimes loses a completion until its 30 s timeout (`nvme ... I/O tag ... timeout,
+completion polled` in the kernel log); with `--ple-host file` an answer that meets one takes those 30 s longer.

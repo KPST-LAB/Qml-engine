@@ -319,3 +319,31 @@ qml_serve --model /data/models/MiniMax-H3 --music-model /data/models/ace-step --
 | `response_format` | `wav` only |
 
 - H200: 30 s of music at 50 steps about 5 s, 60 s about 12 s. Pieces longer than about 2 minutes were not timed.
+
+## 9. Measurements and samples
+
+The transformers, text encoders, VAEs and samplers of these models run on the engine's kernels; each part was compared
+with the model's official implementation on the same inputs before the whole pipeline was.
+
+| Model | Request | Against the official implementation | Time |
+|---|---|---|---|
+| MiniMax-H3 (video with sound from text, from a first / last frame, or from reference images) | 960 x 544, 5 s at 24 fps, 50 steps | transformer call: relative error 1.0% | H200: 112 s (1344 x 768: 320 s; up to 1344 x 768 at 10 s). 2 x RTX A6000: 353 s, 62 s with the 8-step LoRA |
+| Wan2.2 T2V-A14B (video from text) | 832 x 480, 81 frames | | 2 x RTX A6000: 1,258 s at 40 steps, 45 s with the 4-step LoRA |
+| Qwen-Image-2512 (picture from text) | 1024 x 1024, 50 steps | transformer call 0.4%; the picture from the same noise: PSNR 30.8 dB | H200: 20 s (sampling 19.5 s; official pipeline 17.7 s) |
+| ACE-Step 1.5 base (instrumental music from text) | 30 s, 48 kHz stereo, 50 steps | transformer call 1.0%; latent after the first step 0.2% | H200: 5.1 s (official 3.2 s) |
+
+Tested on one H200 with the three models open together (101 GB of GPU memory idle, 111 GB at most during a
+1344 x 768 video of 10 s): 27 API checks (keys, model list and limits, pictures, music jobs, video stage and cancel) and the
+engine's unit tests passed. Not there yet: picture editing, songs with lyrics.
+
+Samples made by the engine on H200 (MiniMax-H3 video frames; Qwen-Image-2512 pictures):
+
+| Video from text ([MP4 with sound](../../media/qml-gen-video-minimax-h3.mp4)) | Video from text in QMLV-STUDIO, 10 s ([MP4 with sound](../../media/qml-gen-video-whale.mp4)) |
+|---|---|
+| ![MiniMax-H3 video frame](../../media/qml-gen-video-minimax-h3.jpg) | ![MiniMax-H3 whale video](../../media/qml-gen-video-whale.webp) |
+
+| Picture from text (1344 x 768) | Character sheet (1024 x 1024) |
+|---|---|
+| ![Qwen-Image picture](../../media/qml-gen-image-qwen-image.jpg) | ![Qwen-Image character sheet](../../media/qml-gen-image-character-sheet.jpg) |
+
+A production tool on these APIs: [qmlv-studio.md](qmlv-studio.md).

@@ -106,16 +106,16 @@ One user = decode time per generated token; concurrent = generated tokens per se
 | RTX 4070 Laptop | Qwen4-35B-A3B (UD-Q4_K_XL, experts in host memory) | 29.2 tok/s English, 36.1 tok/s Korean | | |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B (UD-Q4_K_XL, in the shared 32 GB) | 27.0 ms/token (37 tok/s) | | |
 
-### Video, image and music generation
+## 4. Screens
 
-One server runs video (MiniMax-H3 with sound, Wan2.2 T2V-A14B), pictures (Qwen-Image-2512) and music (ACE-Step 1.5) on
-the engine's kernels, through OpenAI-style Videos and Images APIs: [`docs/manual/generation.md`](docs/manual/generation.md).
+| [QMLV-STUDIO](docs/manual/qmlv-studio.md): video production on the engine (a language model as the director; video, pictures and music made by the engine) | [Web UI](docs/manual/web-ui.md): the engine's own chat and administration screens (accounts, personal API keys, monitor) |
+|---|---|
+| ![QMLV-STUDIO flow](media/qmlv-studio-flow.jpg) | ![Web UI chat](media/qml-web-ui-chat.png) |
 
-| A video made by the engine ([MP4 with sound](media/qml-gen-video-whale.mp4)) |
-|---|
-| ![MiniMax-H3 whale video](media/qml-gen-video-whale.webp) |
+Video (MiniMax-H3, Wan2.2), picture (Qwen-Image-2512) and music (ACE-Step 1.5) generation on the engine's kernels:
+[`docs/manual/generation.md`](docs/manual/generation.md).
 
-## 4. Security
+## 5. Security
 
 | Function | What the engine does |
 |---|---|
@@ -129,14 +129,14 @@ Unlike vLLM, SGLang and llama.cpp, the server (not the client) decides which sto
 keys, stored-session encryption and tool policies are part of the engine. Details and the checks of 2026-12-16:
 [`docs/manual/security.md`](docs/manual/security.md).
 
-## 5. Roadmap
+## 6. Roadmap
 
 - The OpenAI Responses API, with the engine's features behind its standard fields
 - FP4 computation on NVIDIA Blackwell
 - Amazon Ergo 1.1T on two B200 at 20 ms/token
 - Release of executables and a container image, then of the source code
 
-## 6. Build and run
+## 7. Build and run
 
 The source code is published here later; these are the steps for it ([`docs/manual/install.md`](docs/manual/install.md),
 [`docs/manual/run.md`](docs/manual/run.md)).

@@ -166,6 +166,10 @@ The request format of `/v1` is described in [api.md](api.md).
 | **Users** | Administrators | Account list (section 8) |
 | **MCP connections** | Administrators | Remote MCP servers of an engine (section 8) |
 
+| Chat | Monitor (administrator) |
+|---|---|
+| ![Web UI chat](../../media/qml-web-ui-chat.png) | ![Web UI monitor](../../media/qml-web-ui-monitor.png) |
+
 ## 8. Administrator screens
 
 ### Users

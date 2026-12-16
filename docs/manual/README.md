@@ -19,6 +19,7 @@ How to build, run and use qml-engine, one document a feature. The full API refer
 | [tools.md](tools.md) | Tool servers (MCP), their required programs, tool policy, approvals, remote MCP connections |
 | [memory.md](memory.md) | Conversation memory: sessions, stored state, conversations longer than the context window (TAWT, RIG) |
 | [generation.md](generation.md) | Image, video and music generation: models, how to start them, request APIs, limits |
+| [qmlv-studio.md](qmlv-studio.md) | QMLV-STUDIO, the video production tool on the engine: steps, screens, the APIs it uses |
 | [storage.md](storage.md) | What the server stores and where: session stores, stored KV precision, backups, deleting data |
 | [security.md](security.md) | Access control, encryption of stored sessions, integrity and rollback detection, deleting data, how it was checked |
 | [devices.md](devices.md) | The devices it is built and tested on: hardware, the build for each GPU generation, options that fit |
