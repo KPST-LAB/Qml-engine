@@ -163,8 +163,8 @@ keys, stored-session encryption and tool policies are part of the engine. Detail
 
 ## 7. Build and run
 
-The source code is published here later; these are the steps for it ([`docs/manual/install.md`](docs/manual/install.md),
-[`docs/manual/run.md`](docs/manual/run.md)).
+The source code is published here later; these are the steps for it (step by step, with keys, tools and the web UI:
+[`docs/manual/install.md`](docs/manual/install.md)).
 
 ```
 cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQML_SM=90   # the GPU generation: 86, 87, 89, 90, 100

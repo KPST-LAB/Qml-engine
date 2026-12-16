@@ -9,7 +9,7 @@ longer than the context keeps going (TAWT), and turns that left the context can 
 them (RIG). All of this is on by default and needs no change in OpenAI clients.
 
 The session store itself (folders, PostgreSQL metadata, encryption) is in [storage.md](storage.md). The request and
-session API are in [api.md](api.md). Start-up options in general are in [run.md](run.md).
+session API are in [api.md](api.md). The basic use and every option are in [install.md](install.md) (sections 5 and 8).
 
 ## 1. Parts
 

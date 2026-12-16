@@ -9,7 +9,7 @@ requested through OpenAI's Videos API. A video server can hold an image model fo
 music model folder (ACE-Step 1.5, jobs like the videos') beside it (sections 7 and 8). Pictures also come from a language model
 that has its own image generation layers, made by the server tool `image__create` (section 6).
 
-Starting the server in general: [run.md](run.md). Model files and conversion: [convert.md](convert.md). The other
+Starting the server in general: [install.md](install.md). Model files and conversion: [convert.md](convert.md). The other
 API paths: [api.md](api.md). Several GPUs: [multi-gpu.md](multi-gpu.md).
 
 ## 1. Supported models

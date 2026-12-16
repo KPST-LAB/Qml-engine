@@ -111,7 +111,7 @@ qml_serve --model DENSE_DIR --expert-store STORE_DIR --engram eng.bin [--expert-
 Converting does not decide where the weights live at run time; the run options do. For a model larger than the GPU
 memory (for example Amazon Ergo), start with `--expert-host on` (experts in host memory with a GPU expert cache) and, on
 two or more GPUs, `--gpus N` (layers split over the GPUs) with `--expert-peer on` (expert copies over both GPUs' PCIe
-links). See [multi-gpu.md](multi-gpu.md) and [run.md](run.md).
+links). See [multi-gpu.md](multi-gpu.md) and [install.md](install.md).
 
 ## 6. Checking a conversion
 

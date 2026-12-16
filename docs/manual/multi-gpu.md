@@ -9,7 +9,7 @@ the experts of a mixture-of-experts (MoE) model in host memory with a GPU expert
 DeepSeek-V4.1-Flash has its own expert tiers (`--expert-store`, `--engram`).
 
 The basic start-up options (`--model`, `--store`, `--slots`, `--ctx`, `--batch`, `--prefill-batch`) are in
-[run.md](run.md). How model files are opened and converted is in [convert.md](convert.md).
+[install.md](install.md). How model files are opened and converted is in [convert.md](convert.md).
 
 ## 1. Which setting for which case
 
@@ -159,7 +159,7 @@ qml_serve --model /data/models/ergo --store /data/qml/store --gpus 2 --expert-ho
 ```
 
 A model with n-gram embedding tables (Qwen4) can also keep those tables in host memory with `--ple-host on`; see
-[run.md](run.md).
+[install.md](install.md).
 
 ## 4. DeepSeek-V4.1-Flash: `--expert-store`, `--engram`
 

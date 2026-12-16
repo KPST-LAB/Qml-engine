@@ -84,7 +84,7 @@ Notes:
 
 ## 3. The --mcp-config file
 
-`qml_serve --mcp-config FILE` names the tool servers of this engine ([run.md](run.md)).
+`qml_serve --mcp-config FILE` names the tool servers of this engine ([install.md](install.md) section 8.6; step by step: section 1, steps 6 and 7).
 
 ```json
 {"servers": [

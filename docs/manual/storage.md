@@ -8,7 +8,7 @@ What `qml_serve` keeps on disk, where it keeps it, and how to size, back up, mov
 server-side session: its token log and its computed KV state are stored, so a session continues after a restart without
 the client sending the history again.
 
-Starting the server: [run.md](run.md). The session and control API: [api.md](api.md). Conversation memory (TAWT, RIG):
+Starting the server: [install.md](install.md). The session and control API: [api.md](api.md). Conversation memory (TAWT, RIG):
 [memory.md](memory.md). A video model server keeps no store ([generation.md](generation.md)).
 
 ## 1. Choosing the store

@@ -40,7 +40,7 @@ qml_serve --model M.gguf --store /data/store --mcp-config mcp.json --auth gatewa
 ui/run.sh --host 0.0.0.0 --port 8120
 ```
 
-All `qml_serve` options are in [run.md](run.md).
+Step by step (keys, secret, first login): [install.md](install.md) section 1, step 8. All `qml_serve` options: [install.md](install.md) section 8.
 
 ## 2. Install and start
 
