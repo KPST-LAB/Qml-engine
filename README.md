@@ -106,14 +106,39 @@ One user = decode time per generated token; concurrent = generated tokens per se
 | RTX 4070 Laptop | Qwen4-35B-A3B (UD-Q4_K_XL, experts in host memory) | 29.2 tok/s English, 36.1 tok/s Korean | | |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B (UD-Q4_K_XL, in the shared 32 GB) | 27.0 ms/token (37 tok/s) | | |
 
-## 4. Screens
+## 4. Web UI, QMLV-STUDIO and generation
 
-| [QMLV-STUDIO](docs/manual/qmlv-studio.md): video production on the engine (a language model as the director; video, pictures and music made by the engine) | [Web UI](docs/manual/web-ui.md): the engine's own chat and administration screens (accounts, personal API keys, monitor) |
+### 4.1 Web UI
+
+The engine's own web UI for many users on one server: sign-up with administrator approval, chats kept per account,
+personal API keys for OpenAI clients, files and scheduled tasks, and administrator screens for users, MCP connections
+and a live monitor of the engine machine. Manual: [`docs/manual/web-ui.md`](docs/manual/web-ui.md).
+
+| Chat | Monitor (administrator) |
 |---|---|
-| ![QMLV-STUDIO flow](media/qmlv-studio-flow.jpg) | ![Web UI chat](media/qml-web-ui-chat.png) |
+| ![Web UI chat](media/qml-web-ui-chat.png) | ![Web UI monitor](media/qml-web-ui-monitor.png) |
 
-Video (MiniMax-H3, Wan2.2), picture (Qwen-Image-2512) and music (ACE-Step 1.5) generation on the engine's kernels:
-[`docs/manual/generation.md`](docs/manual/generation.md).
+### 4.2 QMLV-STUDIO
+
+A video production tool on the engine (a separate project): script, scenes, elements, videos, review and export, with a
+language model served by the engine as the director and an engine generation server for the videos, pictures and music.
+Manual: [`docs/manual/qmlv-studio.md`](docs/manual/qmlv-studio.md).
+
+| Flow (inputs, director, generation, review, output) | Editing (preview and render queue) |
+|---|---|
+| ![QMLV-STUDIO flow](media/qmlv-studio-flow.jpg) | ![QMLV-STUDIO editing](media/qmlv-studio-edit.jpg) |
+
+### 4.3 Video, image and music generation
+
+One server runs these models on the engine's kernels, through OpenAI-style Videos and Images APIs and music jobs. Manual
+with the measurements against the official implementations and samples: [`docs/manual/generation.md`](docs/manual/generation.md).
+
+| Model | Output | Time |
+|---|---|---|
+| MiniMax-H3 | Video with sound from text, frames or reference images | H200: 960 x 544, 5 s in 112 s |
+| Wan2.2 T2V-A14B | Video from text | 2 x RTX A6000: 832 x 480, 81 frames in 45 s (4-step LoRA) |
+| Qwen-Image-2512 | Pictures from text | H200: 1024 x 1024 in 20 s |
+| ACE-Step 1.5 | Instrumental music from text | H200: 30 s of music in 5.1 s |
 
 ## 5. Security
 
