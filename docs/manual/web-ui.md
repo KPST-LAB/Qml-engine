@@ -58,6 +58,9 @@ Step by step (keys, secret, first login): [install.md](install.md) section 1, st
 | `--port N` | Listen port (overrides `port` in the config) |
 | `--config FILE` | Config file (default `ui/config.json`) |
 | `--verbose` | Log every request |
+| `--admin-password-file FILE` | The first line of FILE is the password of the first administrator `admin` (section 4). Overrides `admin_password_file` in the config |
+| `--reset-password USER` | Sets USER's password in the account store and exits without starting the server (section 4) |
+| `--password-file FILE` | With `--reset-password`: the first line of FILE is the new password. Without it a random temporary password is made |
 
 At start the log shows the listen address and the engines, for example
 `web UI http://0.0.0.0:8120 engines: engine1=http://127.0.0.1:8080`.
@@ -76,6 +79,7 @@ At start the log shows the listen address and the engines, for example
 | `tenant` | Tenant name sent to the engine for every account | `default` |
 | `signup` | `approve`: an account works after an administrator approves it. `open`: it works at once. `off`: only administrators make accounts | `approve` |
 | `db` | Account store: a file path (SQLite) or a PostgreSQL DSN without a password | `var/accounts.db` |
+| `admin_password_file` | File whose first line is the first administrator's password (section 4) | a random temporary password |
 | `month_token_limit` | Monthly token limit shown on the usage screen; `0` = not shown | not shown |
 | `var` | Folder for the web UI's own data | `var` |
 | `engines[]` | The engines the web UI relays to (below) | required |
@@ -111,6 +115,45 @@ first start: administrator admin, temporary password ... (log in and change it u
 1. Open the web UI and log in as `admin` with that password.
 2. Open **Account · API key** and change the password at once.
 3. The password is printed only this one time. Keep the log private.
+
+To choose the first password yourself, put it on the first line of a file that only the web UI's user can read, and
+name the file with `--admin-password-file FILE` or the config key `admin_password_file`. When both are given, the
+command line wins.
+
+```
+ui/run.sh --admin-password-file /etc/qml/ui-admin.pw
+```
+
+- The file is read only when the account store has no administrator. Spaces around the first line are removed;
+  the line must be 8 to 256 characters.
+- The log shows `first start: administrator admin, password from FILE`, never the password.
+- When the file cannot be read or the line breaks the rule, the web UI stops at once and prints the reason.
+- When an administrator already exists, the file is not read and the log shows
+  `administrator exists: FILE not read`. Remove the file or the option after the first start.
+- A relative path is read from the `ui/` folder, because `ui/run.sh` starts there. Use an absolute path.
+
+### When the password is forgotten
+
+`--reset-password USER` changes USER's password directly in the account store named by the config (SQLite or
+PostgreSQL) and exits. It does not start the server.
+
+```
+ui/run.sh --config /etc/qml/ui.json --reset-password admin
+ui/run.sh --config /etc/qml/ui.json --reset-password admin --password-file /etc/qml/new.pw
+```
+
+- Without `--password-file` it makes a random temporary password and prints it once:
+  `password of admin reset: temporary password ... (log in and change it under Account)`.
+  Log in and change it under **Account · API key**.
+- With `--password-file` the first line of the file is the new password (8 to 256 characters). The output names
+  only the file.
+- It also clears the 15-minute wait after five failed logins.
+- An unknown USER, an account store that does not exist yet, or a password that breaks the rule ends with an error
+  and a non-zero exit code. Nothing is changed then.
+- It may run while the web UI server is running. The new password works at the next login, without a restart.
+  Every login of USER made before the reset ends at its next request (the screen returns to the login page):
+  each login keeps the password salt of its time, and a new password has a new salt. Changing a password under
+  **Account · API key** or by an administrator ends the earlier logins the same way.
 
 ## 5. Sign-up and approval
 

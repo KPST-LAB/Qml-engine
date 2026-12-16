@@ -40,6 +40,8 @@ export PATH=/usr/local/cuda/bin:$PATH
 nvcc --version          # must say release 13.x
 ```
 
+On a Jetson the CUDA Toolkit comes with JetPack: check `nvcc --version` under `/usr/local/cuda/bin`.
+
 If `nvcc --version` shows an older release, an old toolkit comes first in the path (for example `/usr/bin/nvcc`): put
 the CUDA 13 `bin` folder first, or pass `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc` in step 3.
 
@@ -55,7 +57,8 @@ cmake --build build
 ls build/qml_serve                                                          # the server program
 ```
 
-A build takes about 2 minutes on 48 cores and up to 30 minutes on a small machine. With little memory on the machine,
+Build from the whole checkout: CMake also reads `docs/qml-openapi.yaml` and the `test/` sources. A build takes about
+2 minutes on 48 cores and up to 30 minutes on a small machine. With little memory on the machine,
 limit the parallel jobs: `cmake --build build -j 4`.
 
 ### Step 4. Get a model and the memory model
@@ -101,7 +104,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 
 The answer knows K-4417: the server keeps the conversation. A client that sends the whole message list every time (most
 OpenAI clients) needs nothing: the server finds the stored part; such a client names each of its chats with `chat_id`.
-The `model` field may be any name; the server serves its one model. Stop the server with Ctrl+C; the conversations stay
+The `model` field may be any name; the server serves its one model. Qwen3 models think before they answer: a small
+`max_tokens` can be used up by the thinking and leave the answer empty; leave it out or give it room (1,000 or more). Stop the server with Ctrl+C; the conversations stay
 in `./store` and continue after the next start.
 
 ### Step 6. Turn on tools (weather, news)
@@ -169,7 +173,12 @@ build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --mcp-config m
                 --auth gateway --gateway-secret-file gw.secret
 ```
 
-Write `ui/config.json` (the secret path from the `ui` folder):
+On a Jetson AGX Orin 32 GB add the options of [devices.md](devices.md) section 4 (for example `--expert-host on
+--ple-host file --ctx 4096 --prefill-batch 512`).
+
+Write `ui/config.json`. Paths in it are read from the `ui` folder: `../gw.secret` is the file made above in the
+`qml-engine` folder. `"host": "0.0.0.0"` lets other computers open the web UI; to use it only on this machine, write
+`"host": "127.0.0.1"` and open `http://127.0.0.1:8120`.
 
 ```json
 {"host": "0.0.0.0", "port": 8120, "tenant": "default", "signup": "approve",
@@ -180,15 +189,30 @@ Write `ui/config.json` (the secret path from the `ui` folder):
 cd ui && ./run.sh
 ```
 
-1. The log of the first start prints the administrator `admin` and a temporary password once. Open
-   `http://THIS-MACHINE:8120`, log in, and change the password under **Account · API key**.
+To choose the first administrator's password yourself, put it in a file readable only by you and start with
+`./run.sh --admin-password-file /path/to/admin.pw` (read only at the first start, when no administrator exists).
+
+1. Without that file, the log of the first start prints the administrator `admin` and a temporary password once. Open
+   `http://THIS-MACHINE:8120`, log in, and change the password under **Account · API key**. The engines screen shows
+   the engine as running.
 2. People sign up; approve them under **Users** (`"signup": "approve"`).
 3. Each person makes a personal API key (`qck_...`) under **Account · API key**; it is shown once. OpenAI clients then use
    `base_url=http://THIS-MACHINE:8120/v1`, `api_key=qck_...`.
 4. Tools: when the tenant has no tool policy yet, the web UI puts one that allows weather and news. A policy already
    stored (step 7) is kept as it is.
 
-Put the web UI behind HTTPS when people reach it over a network. Everything about the web UI: [web-ui.md](web-ui.md).
+A forgotten password (also the administrator's) is set again on this machine, with the web UI running or not; every
+login of that account ends at its next request:
+
+```
+cd ui && ./run.sh --reset-password admin                              # prints a new temporary password once
+cd ui && ./run.sh --reset-password admin --password-file /path/to/new.pw
+```
+
+Inside a container (Docker, WSL2 with Docker Desktop) the web UI is reached from the host only through a published
+port: start the container with `-p 8120:8120` and set `"host": "0.0.0.0"`, or keep `127.0.0.1` and forward the port
+over SSH (`ssh -N -L 8120:127.0.0.1:8120 USER@CONTAINER`). Put the web UI behind HTTPS when people reach it over a
+network. Everything about the web UI: [web-ui.md](web-ui.md).
 
 ### Step 9. See the conversation memory work
 
