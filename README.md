@@ -4,20 +4,21 @@
 
 ## Status
 
-The source code and documentation will be published in this repository. Until then, this page describes the engine and
-reports its measurements against vLLM and SGLang.
+This repository holds the engine's manuals by feature (`docs/manual/`) and the OpenAPI reference of its HTTP API
+(`docs/qml-openapi.yaml`). The source code, tests, tool servers and web UI will be published here later; section 8 shows
+how they are built and run.
 
 - Engine: C++17 and CUDA, OpenAI-compatible HTTP API
 - Targets: NVIDIA data-center GPUs (Blackwell, Hopper) and workstation / consumer GPUs (Ada, Ampere), on-premises deployment
 - License: to be announced with the source release
 - Web UI: default — the engine's own web UI (sign-up with administrator approval, login, personal API keys for OpenAI clients)
 - QMLV-STUDIO: ready — the video production tool on the engine's generation APIs (section 3)
-- Security: in verification — encryption and stored-session checks on every device and store (SQLite, PostgreSQL); the full description follows these checks
+- Security: verified (2026-12-16) — encryption and stored-session checks on every device and store (SQLite, PostgreSQL); described in `docs/manual/security.md`
 
 Recent work (2026-12):
 
-- Amazon Ergo 1.1T on two B200 with most of its 575 GB of experts in host memory: 27.2 ms/token (36.8 tok/s) for one user, 61.0 tok/s for 4 users, target 20 ms (section 3)
-- DeepSeek-V4.1-Flash on two B200 with speculative decoding: 1.80 ms/token (554 tok/s) for one user, as fast as vLLM on the same host (1.79 ms)
+- Amazon Ergo 1.1T on two B200 with most of its 575 GB of experts in host memory: 26.3 ms/token (38.0 tok/s) for one user (25.2 ms with `--expert-host lend`), 61.5 tok/s for 4 users, target 20 ms (section 3)
+- DeepSeek-V4.1-Flash on two B200: 5.64 ms/token (177 tok/s) for one user with tensor parallelism, 3.24-3.53 ms/token (283-309 tok/s) with speculative decoding (section 3)
 - DeepSeek-V4.1-Flash on one H200 with its experts in GPU memory, host memory and an SSD store: 12.7 ms/token (78 tok/s) for one user, 11.1 ms (90 tok/s) with CPU threads computing the experts in host memory (section 3); about 207 tok/s for 8 users (2026-12-11)
 - One model split over several GPUs (`--gpus N`)
 - Video with sound (MiniMax-H3), video (Wan2.2 T2V-A14B), pictures (Qwen-Image-2512) and music (ACE-Step 1.5) on the engine's kernels, used by QMLV-STUDIO (section 3)
@@ -32,6 +33,7 @@ Recent work (2026-12):
 5. [Performance against vLLM and SGLang (2026-11)](#5-performance-against-vllm-and-sglang-2026-11)
 6. [Updates since the measurements](#6-updates-since-the-measurements)
 7. [Roadmap](#7-roadmap)
+8. [Build and run](#8-build-and-run)
 
 ## 1. Features
 
@@ -91,7 +93,7 @@ The engine runs its own kernels on each GPU kind. Models are read from GGUF file
 
 | Device | GPU kind | What was tested |
 |---|---|---|
-| NVIDIA B200 (x 2) | sm_100 | Qwen4-35B-A3B (with its own next-token prediction layers); DeepSeek-V4.1-Flash split over two GPUs, with tensor parallelism and speculative decoding (separate test build); Amazon Ergo 1.1T (575 GB of MXFP4 experts, most of them in host memory) split over two GPUs |
+| NVIDIA B200 (x 2) | sm_100 | Qwen4-35B-A3B (with its own next-token prediction layers); DeepSeek-V4.1-Flash on two GPUs, with tensor parallelism and speculative decoding (in the engine since 2026-12-15: `--gpus 2 --mtp-tokens 5`); Amazon Ergo 1.1T (575 GB of MXFP4 experts, most of them in host memory) split over two GPUs |
 | NVIDIA H200 | sm_90 | Qwen3-30B-A3B, Qwen3-VL-30B-A3B-Instruct, Qwen3-32B, Qwen3-Coder-30B-A3B, Llama-3.1-8B, gpt-oss-20b, Gemma 4 31B (service tests with tools, images and video); DeepSeek-V4.1-Flash with its experts in GPU memory, host memory and an SSD store; SenseNova U1.5 image generation; MiniMax-H3 video, Qwen-Image-2512 pictures and ACE-Step 1.5 music on one GPU |
 | NVIDIA RTX A6000 (48 GB) | sm_86 | Qwen4-35B-A3B Q8_0 with every weight on the GPU; Wan2.2 T2V-A14B and MiniMax-H3 video on two GPUs |
 | NVIDIA RTX 4090 (24 GB) | sm_89 | Qwen4-35B-A3B Q8_0 (38 GB) on a 24 GB GPU: experts in host memory with a GPU expert cache, image input; Qwen3.5-35B-A3B (Q3_K_M, Q4_K_M, Q8_0); Qwen3-4B, Qwen3.5-0.8B / 4B, Qwen2.5-0.5B, Llama-3.2-3B, Llama-3.1-8B, Mistral-7B, gpt-oss-20b, Gemma 4 E2B, GLM-4.7-Flash |
@@ -169,15 +171,15 @@ per second of all requests together. A reference engine is listed only where it 
 
 | Device | Model (weights) | 1 user | Prompt | Concurrent requests | Reference, same device |
 |---|---|---|---|---|---|
-| 2 x B200 | Amazon Ergo 1.1T (55B active; MXFP4 experts in host memory, layers split over two GPUs) | 27.2 ms/token (36.8 tok/s); 27.9 tok/s over 256 tokens with the first token | 465 tokens: first token 1.95 s; 3,180 tokens: 3.3 s | 4: 61.0 tok/s | not measured |
-| 2 x B200 | DeepSeek-V4.1-Flash, split over two GPUs | 1.80 ms/token (554 tok/s) with tensor parallelism and speculative decoding; 5.70 ms/token (175 tok/s) without speculative decoding | | not measured yet (one user only so far) | vLLM: 1.79 / 5.50 ms/token |
+| 2 x B200 | Amazon Ergo 1.1T (55B active; MXFP4 experts in host memory, layers split over two GPUs) | 26.3 ms/token (38.0 tok/s); 25.2 ms with `--expert-host lend` (2026-12-16) | 465 tokens: first token 1.95 s; 3,180 tokens: 3.3 s | 4: 61.5 tok/s (65.0 ms a step) | not measured |
+| 2 x B200 | DeepSeek-V4.1-Flash, split over two GPUs | in the engine: 5.64 ms/token (177 tok/s) with tensor parallelism, 3.24-3.53 ms/token (283-309 tok/s) with speculative decoding; the separate test build before it: 5.70 / 1.80 ms/token (1.80 on one short prompt; 3.28 over 100 prompts) | | not measured yet (one user only so far) | vLLM: 1.79 / 5.50 ms/token |
 | B200 | Qwen4-35B-A3B (BF16) | 227 tok/s | | 32: 3,344-3,402, 64: 4,776-4,833 tok/s | vLLM 4,068 / 5,984, SGLang 3,600 / 5,355 tok/s at 32 / 64 |
 | H200 | Qwen4-35B-A3B (BF16), next-token prediction layers on | 2.64 ms/token (379 tok/s) English, 2.75 ms/token Korean; 3.80 ms/token (263 tok/s) without next-token prediction | 3,621 tokens: first token 0.13 s | 8: 1,584, 32: 3,630 tok/s (2026-12-09) | vLLM 1,572 / 3,784 tok/s at 8 / 32 (2026-12-09) |
 | H200 | Qwen3-30B-A3B (BF16) | | | 8: 1,045, 32: 2,612, 64: 3,945 tok/s | SGLang 997 / 2,484 / about 3,678 (section 5.2) |
 | H200 | Gemma 4 31B (BF16, dense) | 16.91 ms/token (59.1 tok/s); reading its 61.4 GB of weights takes at least 12.8 ms a token at the GPU's peak bandwidth | 4,523 tokens: first token 0.66 s | | |
 | H200 | DeepSeek-V4.1-Flash: dense weights on the GPU, experts in GPU memory, host memory and an SSD store (LMDB) | 12.74 ms/token (78.5 tok/s) English; 11.1 ms/token (90 tok/s) with 22 CPU threads computing the uncached experts (`--expert-store-cpu 22`) | 4,968 tokens: first token 18.5 s (16.7 s with `--expert-store-cpu 22`) | | |
 | RTX A6000 | Qwen4-35B-A3B (Q8_0), all weights on the GPU | 8.41 ms/token (119 tok/s); 7.50 ms with next-token prediction (2026-12-10) | 497 tokens: first token 187 ms; 14,887 tokens: 3.31 s (2026-12-10) | 8: 313-316 tok/s; 16: 336 tok/s (2026-12-10) | |
-| RTX 4090 | Qwen4-35B-A3B (Q8_0, 38 GB) on 24 GB: experts in host memory | 9.74 ms/token (103 tok/s) | 385 tokens: first token 1.19 s | 8: 140.6 tok/s | |
+| RTX 4090 | Qwen4-35B-A3B (Q8_0, 38 GB) on 24 GB: experts in host memory | 9.00 ms/token (111 tok/s) (2026-12-16) | 385 tokens: first token 1.00 s | 8: 140.6 tok/s | |
 | RTX 4090 | Qwen3.5-35B-A3B (Q4_K_M), all on the GPU | 4.43 ms/token (226 tok/s); 3.23 ms with next-token prediction | 497 tokens: first token 89 ms | | |
 | RTX 4090 | Qwen3.5-35B-A3B (Q3_K_M), all on the GPU | 4.72 ms/token (212 tok/s) | 2,589 tokens: 264 ms | 8: 536.7 tok/s | llama.cpp 5.79 ms/token, 2,589 tokens 376 ms, 8: 311.0 tok/s |
 | RTX 4090 | Qwen3-4B (BF16) | 9.52 ms/token (105 tok/s) | | 8: 621, 32: 1,401 tok/s | SGLang 0.5.20: 9.15 ms/token, 648 / 1,532 tok/s |
@@ -199,8 +201,8 @@ Layers split over the two GPUs, experts in host memory with a GPU expert cache, 
 
 | Decode speed | Now | Target |
 |---|---|---|
-| 1 user | 27.2 ms/token (36.8 tok/s) | 20 ms/token (50 tok/s) |
-| 4 users | 61.0 tok/s | |
+| 1 user | 26.3 ms/token (38.0 tok/s); 25.2 ms with `--expert-host lend` | 20 ms/token (50 tok/s) |
+| 4 users | 61.5 tok/s (65.0 ms a step) | |
 | First token, 465-token prompt | 1.95 s (4 users: 1.99 / 4.34 s) | |
 
 ## 4. Security
@@ -437,7 +439,7 @@ Current version: 1.0.1. The engine is built as shared libraries in layers (secti
 
 | Date | Changes |
 |---|---|
-| 2026-12-15 | Amazon Ergo 1.1T on two B200: 27.2 ms/token (36.8 tok/s) for one user, 61.0 tok/s for 4 users; first token of a 465-token prompt 1.95 s (section 3). |
+| 2026-12-15 | Amazon Ergo 1.1T on two B200: 26.3 ms/token (38.0 tok/s) for one user (25.2 ms with `--expert-host lend`), 61.5 tok/s for 4 users; first token of a 465-token prompt 1.95 s (section 3). |
 | 2026-12-12 - 12-13 | Amazon Ergo 1.1T on two B200 with its experts in host memory: layers split over GPUs (`--gpus N`), expert copies over both GPUs' PCIe links (`--expert-peer`), faster expert and dense kernels with the same answers: 34.0 ms/token for one user, target 20 ms (section 3). |
 | 2026-12-11 - 12-12 | Generation models on the engine's kernels: MiniMax-H3 (video with sound; first / last frame, reference images), Wan2.2 T2V-A14B, Qwen-Image-2512 (pictures), ACE-Step 1.5 (music). One server for the three kinds (`--image-model`, `--music-model`), video jobs with stage, step and cancel, request limits in the model list. MP4 on GPUs without a hardware encoder. |
 | 2026-12-10 | Qwen4-35B-A3B from GGUF files (Q8_0, UD-Q4_K_XL) with its next-token prediction layer; next-token prediction for Qwen3.5 MoE GGUF files. RTX 4090: grouped int8 expert kernels, next token chosen on the GPU, hyper-connection weights read as Q8_0. Prefill buffers and the vision encoder share the expert cache's memory (`--expert-host lend`). Answers without Han ideographs or kana decided by the request's language (`--block-char-china auto`). First token sped up by a warm-up at start (`--warm-up`). Qwen4-35B-A3B on an 8 GB RTX 4070 Laptop GPU. |
@@ -455,12 +457,71 @@ Planned, in no fixed order and without dates:
 
 - Video generation: Wan2.2 text-to-video (14B experts), with the text encoder, the diffusion transformer, the sampler and
   the video decoder on the engine's own kernels; the reference run is set up, the engine part is not done yet
-- DeepSeek-V4.1-Flash in the main engine (now a separate test build), on two GPUs
 - The OpenAI Responses API, with the engine's features behind its standard fields (`previous_response_id`,
   `conversation`, `store`, `truncation`, `safety_identifier`, `cache_salt`) instead of engine-specific parameters
 - Conversations of clients that send the whole conversation found without any client-side id
 - FP4 computation on NVIDIA Blackwell
 - Release of executables and a container image, then of the source code
+
+## 8. Build and run
+
+The source code is published here later; these are the steps for it.
+
+### Build
+
+Requirements: CMake 3.22+, a C++17 compiler, CUDA Toolkit 13 (built and tested with 13.0), SQLite3, LMDB,
+OpenSSL, libevent; optional cuDNN 9 with its frontend headers (prefill attention, `-DQML_CUDNN_FRONTEND_INCLUDE=...`)
+and the PostgreSQL client library (session metadata in PostgreSQL). The engine runs on its own kernels; a llama.cpp build
+is needed only for the comparison tests (`-DQML_GGML_ROOT=/path/to/llama.cpp`).
+
+```
+cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=90   # e.g. 86, 89, 90, 100
+cmake --build build
+```
+
+### Run
+
+Two ways, by who uses it:
+
+| | one person on one machine | a server for many people |
+|---|---|---|
+| what runs | `qml_serve` alone | `qml_serve` + the web UI in `ui/` |
+| engine address | `--host 127.0.0.1` | `--host 127.0.0.1` (only the web UI reaches it) |
+| login, keys | none (any API key text) | sign-up and login in the web UI, personal API keys `qck_...` |
+| users | one | an account each; chats and memory kept per account |
+| tools (RSS weather, news, ...) | every server of `--mcp-config` works without a tool policy | allowed by the tenant's tool policy; the web UI puts a default one (weather, news) where none is stored |
+| OpenAI client | `base_url=http://127.0.0.1:8080/v1` | `base_url=http://WEB-UI/v1`, `api_key=qck_...` |
+
+One person:
+
+```
+build/qml_serve --model model.gguf --store ./store --mcp-config mcp.json
+```
+
+A server for many people (the engine takes only the web UI's signed identity):
+
+```
+build/qml_serve --model model.gguf --store ./store --mcp-config mcp.json --auth gateway --gateway-secret-file gw.secret
+ui/run.sh --host 0.0.0.0 --port 8120
+```
+
+The web UI prints the administrator `admin` and a temporary password at its first start; accounts are kept in SQLite or
+PostgreSQL (`ui/README.md`). `tools/mcp/README.md` lists the tool servers and the `mcp.json` form. The HTTP API
+(OpenAI-compatible chat plus session, memory and administration endpoints) is described in `docs/qml-openapi.yaml` and
+`docs/manual/api.md`, authentication in `docs/manual/accounts.md`, security in `docs/manual/security.md`, devices in
+`docs/manual/devices.md`.
+
+Deployment notes:
+
+- Put `--store` on a local disk: SQLite and LMDB on a network file system lock files over the network on every read.
+- Without `--api-key-file` the engine listens on loopback only. Put the web UI behind HTTPS when it is reached over a
+  network.
+- Conversations are encrypted per chat when the user picks it and the engine runs with `--kek-file` (or a PKCS#11 HSM).
+
+### Tests
+
+`ctest --test-dir build`. Model tests read models from `QML_TEST_MODEL_DIR` and are skipped when a model is missing.
+`python3 ui/test/accounts_check.py` checks the web UI's accounts without a GPU.
 
 ## Contact
 
