@@ -178,6 +178,9 @@ typedef enum
     QML_DTYPE_TQ2_0   = 61,
     QML_DTYPE_MXFP8   = 62,   // OCP microscaling FP8, one E8M0 scale per 32 E4M3 values; a row: its scales (zero bytes up to a
                               // multiple of 16), then its values; no GGUF type
+    QML_DTYPE_NVFP4   = 63,   // NVIDIA NVFP4 (ModelOpt): E2M1 values, one E4M3 scale per 16 values, a float global scale per matrix
+                              // (the model's ffn_gscale_exps); kept as QML_TENSOR_T_NVFP4 blocks (32 values in 18 bytes); the GGUF
+                              // NVFP4 blocks (64 values in 36 bytes) are another order of the same bytes and not read yet
 } qml_dtype_t;
 
 //------------------------------------------------------------
@@ -391,6 +394,9 @@ typedef enum
     QML_ROLE_ATTN_RESIDUAL_SCALE = 163,
     QML_ROLE_FFN_RESIDUAL_SCALE  = 164,
     QML_ROLE_FFN_EXP_OUT_NORM    = 165,
+    // NVFP4 experts: the global scales of each expert's gate, up and down matrices, F32 [3][n_expert]
+    // (ne0 = n_expert; rows gate, up, down: the checkpoint's weight_scale_2)
+    QML_ROLE_FFN_GSCALE_EXPS     = 166,
 } qml_tensor_role_t;
 
 //------------------------------------------------------------

@@ -20,8 +20,8 @@ extern const qml_gpu_tune_t k_qml_gpu_other = {
 //------------------------------------------------------------
 const qml_gpu_tune_t * qml_gpu_tune_cc(int major, int minor)
 {
-    if (major == 10)
-        return &k_qml_gpu_sm100;                              // sm_100, sm_103
+    if (major == 10 || (major == 11 && minor == 0))
+        return &k_qml_gpu_sm100;                              // sm_100, sm_103; sm_110 (Jetson AGX Thor)
     if (major == 9)
         return &k_qml_gpu_sm90;
     if (major == 8 && (minor == 9 || minor == 6 || minor == 7))

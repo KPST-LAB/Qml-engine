@@ -17,6 +17,7 @@ are in the README (section 3); building is in [install.md](install.md), models l
 | NVIDIA RTX A6000 | 2 (one used in the tests) | 84 | 48 GB | 768 GB/s | PCIe 4.0 x16, 31.5 GB/s | AMD EPYC 9224, 24 cores (AVX-512) | |
 | NVIDIA RTX 4090 | 1 | 128 | 24 GB | 1,008 GB/s | PCIe 3.0 x16, 15.8 GB/s | Intel Core i7-5820K (AVX2) | 62 GB |
 | NVIDIA RTX 4070 Laptop | 1 | 36 | 8 GB | 256 GB/s | PCIe 4.0 x8, 11.7 GB/s measured | Intel Core i9-13905H (AVX2) | 31 GB (WSL2) |
+| NVIDIA Jetson AGX Thor | integrated | 20 | 128 GB shared with the CPU (122 GB seen by the system) | 273 GB/s | none (shared memory) | 14-core Arm Neoverse-V3AE (aarch64) | the same 128 GB |
 | NVIDIA Jetson AGX Orin 32 GB | integrated | 16 | 32 GB shared with the CPU | 204.8 GB/s | none (shared memory) | 12-core Arm Cortex-A78AE (aarch64) | the same 32 GB |
 
 Values are the vendors' specifications unless marked as measured.
@@ -32,6 +33,7 @@ one device library `libqml_device_<kind>.so`. An engine refuses a GPU of another
 | H200 | 90 | `sm90` | |
 | RTX A6000 | 86 | `sm89` | |
 | RTX 4090, RTX 4070 Laptop | 89 | `sm89` | |
+| Jetson AGX Thor | 110 | `sm100` | `sm_110a`; aarch64 host; the cuDNN frontend of the Jetson packages has no graph API: give newer headers (1.15 used) by `-DQML_CUDNN_FE_DIR` |
 | Jetson AGX Orin | 87 | `sm89` | aarch64 host: the CPU tier `armv8` (CRC-32C with CRC32 / PMULL); cuDNN frontend headers given by `-DQML_CUDNN_FE_DIR`; the sm89 GPU table (the next token chosen on the GPU) |
 
 ## 3. Models and options that fit
@@ -42,8 +44,9 @@ one device library `libqml_device_<kind>.so`. An engine refuses a GPU of another
 | 2 x B200 | Amazon Ergo 1.1T, DeepSeek-V4.1-Flash, Qwen4-35B-A3B, Llama 3.1 70B | Ergo: `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096`; DeepSeek-V4.1: `--gpus 2` with the expert store, `--mtp-tokens 5` for speculative decoding |
 | H200 | Gemma 4 31B, Qwen4-35B-A3B (with next-token prediction), Qwen3-30B-A3B, DeepSeek-V4.1-Flash, video / image / music generation | DeepSeek-V4.1: `--expert-store` with `--expert-store-cpu 22` |
 | RTX A6000 | Qwen4-35B-A3B Q8_0, all weights on the GPU | |
-| RTX 4090 | Qwen4-35B-A3B Q8_0 with its experts in host memory, Qwen3.5-35B-A3B, smaller models | one user: `--slots 1 --expert-host on --ple-host file`; several users or a full host: `--expert-host hybrid` (one host-memory budget for the experts and the n-gram tables) |
+| RTX 4090 | Qwen4-35B-A3B Q8_0 or NVFP4 (nvidia/Qwen4-35B-A3B-NVFP4) with its experts in host memory, Qwen3.5-35B-A3B, smaller models | one user: `--slots 1 --expert-host on --ple-host file`; several users or a full host: `--expert-host hybrid` (one host-memory budget for the experts and the n-gram tables) |
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | `--expert-host lend --ple-host file --batch 256 --prefill-batch 1024` |
+| Jetson AGX Thor | Qwen4-35B-A3B Q8_0, all weights in the shared memory | no `--expert-host` needed |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | see section 4 |
 
 The conversation memory (TAWT and RIG) is on with the option sets above: give the embedding model with

@@ -658,6 +658,8 @@ __global__ void __launch_bounds__(k_threads) rows_k(qml_tensor_moe_dec_t p, ws_t
 //------------------------------------------------------------
 template <bool CPU = false> __device__ __forceinline__ float glu(const qml_tensor_moe_dec_t & p, uint32_t e, uint32_t r, float g, float u)
 {
+    if (p.exp_gscale)                                                // NVFP4: the expert's global scales of gate and up
+        g = __fmul_rn(g, p.exp_gscale[e]), u = __fmul_rn(u, p.exp_gscale[p.n_expert + e]);
     if (p.gate_b)
         g = __fadd_rn(g, p.gate_b[QML_CAST(uint64_t, e) * p.F + r]);
     if (p.up_b)
@@ -1380,6 +1382,86 @@ template <int T, int R, bool W16, uint32_t KW, bool CPU> __global__ void __launc
 }
 
 //------------------------------------------------------------
+//Func : down_pipe_k
+//token-major down for GPUs of few SMs (down_pipe_ok), F 512 and top_k 8: no more blocks than the SMs hold at once. Warp k takes
+//the selected expert k and walks the block's rows two a step (lanes 0 - 15 the first row, 16 - 31 the second, lane l the
+//group l % 16), the rows staged by cp.async k_pipe steps ahead; the pair's int8 activations stay in registers. Then
+//h += w_0 y_0 + w_1 y_1 + ... as down_k. The same bits as down_k: a group's sum a lane, the same butterfly. down_k on 20 SMs
+//ran its 512 blocks in three waves, each staging all activations and waiting for its rows before any product
+//  in: p; w
+// out: none
+//------------------------------------------------------------
+constexpr uint32_t k_pipe = 4;             // steps of rows in flight or in use
+constexpr uint32_t k_pipe_steps = 32;      // most steps a block takes
+constexpr uint32_t k_pipe_blocks = 5;      // blocks an SM (shared memory 8 x 4 x 2 rows each)
+template <int T> __global__ void __launch_bounds__(256) down_pipe_k(qml_tensor_moe_dec_t p, ws_t w)
+{
+    constexpr uint32_t bb = fmt<T>::bb, bv = fmt<T>::bv;
+    extern __shared__ __align__(16) uint8_t sm[];
+    __shared__ float y[2 * k_pipe_steps][8];
+    __shared__ float wt[8];
+    const uint32_t lane = threadIdx.x & 31, k = threadIdx.x >> 5, g = lane & 15, half = lane >> 4;
+    const uint32_t rowb = p.F / bv * bb, sb = stage_bytes(rowb), T1 = p.E / 2;       // T1: steps of a token
+    const uint32_t per = gridDim.x / p.S, s = blockIdx.x / per, b = blockIdx.x % per;   // block b of token s
+    const uint32_t n0 = b * T1 / per, n1 = (b + 1) * T1 / per;                       // steps n: rows 2 n, 2 n + 1
+    uint8_t * ring = sm + QML_CAST(size_t, k) * k_pipe * 2 * sb;
+    // before the wait: the routing's ids (written two or more kernels back in this stream, done before the kernel ahead let
+    // this one start) and the weights; the activations and the routing weights after it
+    const uint32_t pair = s * p.top_k + k, e = QML_CAST(uint32_t, __ldcg(w.ids + pair));
+    const uint8_t * base = exp_down(p, e);
+    const uint32_t a = QML_CAST(uint32_t, QML_PTR_CAST(uintptr_t, base) & 15u), m = (a + rowb + 15u) / 16u;
+    auto fetch = [&](uint32_t n) {
+        const uint8_t * src = base + QML_CAST(uint64_t, n) * 2 * p.down_nb1 - a;
+        uint8_t * dst = ring + ((n - n0) % k_pipe) * 2 * sb;
+        for (uint32_t i = lane; i < 2 * m; i += 32)
+        {
+            const uint32_t h = i >= m, c = i - h * m;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(QML_CAST(uint32_t, __cvta_generic_to_shared(dst + h * sb + 16u * c))), "l"(src + h * p.down_nb1 + 16u * c) : "memory");
+        }
+    };
+    for (uint32_t n = n0; n < n0 + k_pipe - 1; n++)
+    {
+        if (n < n1)
+            fetch(n);
+        stage_commit();
+    }
+    qml_tensor_griddep_wait();
+    const int4 * aq = QML_PTR_CAST(const int4 *, w.aq + QML_CAST(uint64_t, pair) * p.F + g * 32);
+    const int4 xa = aq[0], xb = aq[1];
+    const int xv[8] = { xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w };
+    const float dx = w.ad[QML_CAST(uint64_t, pair) * 16 + g], sx = w.as[QML_CAST(uint64_t, pair) * 16 + g];
+    if (lane == 0)
+        wt[k] = __ldcg(w.wts + pair);
+    for (uint32_t n = n0; n < n1; n++)
+    {
+        if (n + k_pipe - 1 < n1)
+            fetch(n + k_pipe - 1);
+        stage_commit();
+        stage_wait<k_pipe - 1>();
+        __syncwarp();
+        const uint8_t * row = ring + (((n - n0) % k_pipe) * 2 + half) * sb + a;
+        float v = __fadd_rn(0.0f, gdotc<T>(gdec<T, false>(row + g * 32 / bv * bb, g * 32 % bv), xv, dx, sx));
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1)                                // warp_sum of 16 groups
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
+        if (g == 0)
+            y[(n - n0) * 2 + half][k] = v;
+        __syncwarp();                                                  // the step's rows read before the next copies land there
+    }
+    __syncthreads();
+    const uint32_t r = threadIdx.x;
+    if (r < 2 * (n1 - n0))
+    {
+        float o = __fmul_rn(y[r][0], wt[0]);
+#pragma unroll
+        for (uint32_t c = 1; c < 8; c++)
+            o = __fadd_rn(o, __fmul_rn(y[r][c], wt[c]));
+        float * h = p.h + QML_CAST(uint64_t, s) * p.h_rs + n0 * 2 + r;
+        *h = __fadd_rn(*h, o);
+    }
+}
+
+//------------------------------------------------------------
 //Func : down_pair_k
 //token-major down with exp_out_norm: block (pair, 32 rows), a warp per row: the pair's activations staged once in shared
 //memory, the warp's row staged (16-byte loads), the sum of down_k's warp for that row (lane groups l, l + 32, ..., a
@@ -2076,6 +2158,24 @@ template <int T, int R, uint32_t KW, bool CPU> void launch_down_k(const qml_tens
 }
 
 //------------------------------------------------------------
+//Func : down_pipe_ok
+//  in: p; cpu — the call has CPU pairs
+// out: SMs of the device when down_pipe_k takes the call (compute capability 11.x: Jetson AGX Thor, 20 SMs, expert block of
+//      Qwen4 Q8_0 156.7 -> 135.7 us), else 0
+//------------------------------------------------------------
+uint32_t down_pipe_ok(const qml_tensor_moe_dec_t & p, bool cpu)
+{
+    const uint32_t sms = qml_tensor_per_device<uint32_t>([] {
+        int dev = 0, major = 0, n = 0;
+        return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major == 11 &&
+                       cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0
+                   ? QML_CAST(uint32_t, n)
+                   : 0u;
+    });
+    return !cpu && p.F == 512 && p.top_k == 8 && p.E % 64 == 0 && !p.down_b && !p.exp_out_norm && p.down_nb1 % 16 == 0 ? sms : 0u;
+}
+
+//------------------------------------------------------------
 //Func : launch_gateup / launch_down
 //  in: p; w; st
 // out: none
@@ -2136,6 +2236,17 @@ template <int T, bool CPU> void launch_down(const qml_tensor_moe_dec_t & p, cons
                 qml_tensor_launch((down_pair_k<T, CPU>), dim3(p.S * p.top_k * (p.E / 32)), dim3(1024), smp, st, p, w);
                 qml_tensor_launch(ybnorm_k, dim3(p.S * p.top_k), dim3(k_threads), 0, st, p, w);
                 qml_tensor_launch(wsum_k, dim3((p.E + k_threads - 1) / k_threads, p.S), dim3(k_threads), 0, st, p, w);
+                return;
+            }
+        }
+        if (const uint32_t sms = down_pipe_ok(p, CPU))
+        {
+            const size_t smp = QML_CAST(size_t, 8) * k_pipe * 2 * stage_bytes(p.F / fmt<T>::bv * fmt<T>::bb);
+            const size_t limp = qml_tensor_per_device<size_t>([] { return stage_limit(down_pipe_k<T>); });
+            const uint32_t per = std::min(p.E / 2, std::max((sms * k_pipe_blocks + p.S - 1) / p.S, (p.E / 2 + k_pipe_steps - 1) / k_pipe_steps));   // blocks a token
+            if (smp <= limp)
+            {
+                qml_tensor_launch(down_pipe_k<T>, dim3(p.S * per), dim3(256), smp, st, p, w);
                 return;
             }
         }
@@ -2207,6 +2318,7 @@ template <int T> void launch_dn_part(const qml_tensor_moe_dec_t & p, const ws_t 
     case QML_TENSOR_T_Q4_0: call(QML_TENSOR_T_Q4_0); break;       \
     case QML_TENSOR_T_Q8_0: call(QML_TENSOR_T_Q8_0); break;       \
     case QML_TENSOR_T_MXFP4: call(QML_TENSOR_T_MXFP4); break;     \
+    case QML_TENSOR_T_NVFP4: call(QML_TENSOR_T_NVFP4); break;     \
     case QML_TENSOR_T_Q3_K: call(QML_TENSOR_T_Q3_K); break;       \
     case QML_TENSOR_T_Q4_K: call(QML_TENSOR_T_Q4_K); break;       \
     case QML_TENSOR_T_Q5_K: call(QML_TENSOR_T_Q5_K); break;       \
@@ -2241,7 +2353,7 @@ qml_tensor_status_t decode_run(const qml_tensor_moe_dec_t * p, cudaStream_t st, 
 {
     // the CPU's experts only on the cache and within the board's capacity (otherwise the call as without them)
     qml_tensor_moe_dec_t pc;
-    if (p && p->cpu_job && (!p->cache_slot || p->S > p->cpu_rows_max || p->S * p->top_k > p->cpu_pairs_max || p->E > p->cpu_e_max || p->E % 16))
+    if (p && p->cpu_job && (p->exp_gscale || !p->cache_slot || p->S > p->cpu_rows_max || p->S * p->top_k > p->cpu_pairs_max || p->E > p->cpu_e_max || p->E % 16))
     {
         pc = *p;
         pc.cpu_job = nullptr;
@@ -2250,7 +2362,7 @@ qml_tensor_status_t decode_run(const qml_tensor_moe_dec_t * p, cudaStream_t st, 
     // expert-major passes on the device set's grouped int8 matmuls where it takes the types: gate and up from the pairs'
     // gathered rows, their activations, down into the pairs' outputs; a type it does not take keeps the decode kernels
     // (the experts' matrices one after another: the grouped call reads them as one map)
-    const bool em = p && em_of(*p), plain = p && p->i8_group_gemm && !p->gate_b && !p->up_b && !p->down_b && p->act == 0 && !p->exp_out_norm &&
+    const bool em = p && em_of(*p), plain = p && p->i8_group_gemm && !p->exp_gscale && !p->gate_b && !p->up_b && !p->down_b && p->act == 0 && !p->exp_out_norm &&
                                                                     !p->cache_slot;   // the grouped matmuls read one map of all experts
     const bool g_gu = em && plain && p->i8_group_supported(p->gate_type, p->F, p->E) && p->i8_group_supported(p->up_type, p->F, p->E) &&
                       p->gate_nb2 == QML_CAST(uint64_t, p->F) * p->gate_nb1 && p->up_nb2 == QML_CAST(uint64_t, p->F) * p->up_nb1;

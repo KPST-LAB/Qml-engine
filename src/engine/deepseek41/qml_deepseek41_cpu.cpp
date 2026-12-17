@@ -9,6 +9,7 @@
 // bits. Unit check against a plain reference of exp_up_k -> act_qw_k -> exp_down_k: output error 2.9e-3 of the largest (bf16).
 // Products by AVX512-BF16 dot products (e2m1 and fp8-times-scale values are exact in bf16); the RAM tier on 2 MB pages.
 // Built with g++ -O3 -march=native (AVX-512 F / BW / BF16); linked into the engine.
+#if defined(__x86_64__)
 #include <immintrin.h>
 #include <sched.h>
 #include <atomic>
@@ -361,3 +362,13 @@ void cx_stop()
             P.st[1] * 1e6 / std::max(1L, P.jobs), P.st[2] * 1e6 / std::max(1L, P.jobs), P.st[3] * 1e6 / std::max(1L, P.jobs), P.st[4] * 1e6 / std::max(1L, P.jobs));
     P.th.clear();
 }
+#else   // aarch64 (Jetson AGX Thor): no CPU expert workers; --expert-store-cpu is refused
+
+#include "engine/deepseek41/qml_deepseek41_cpu.h"
+//Func : cx_start / cx_spare_cpu / cx_stop
+//  in: as above
+// out: -1 (not on this CPU) / -1 / none
+int cx_start(cx_job_t * const *, int, const uint8_t *, long, int) { return -1; }
+int cx_spare_cpu() { return -1; }
+void cx_stop() {}
+#endif

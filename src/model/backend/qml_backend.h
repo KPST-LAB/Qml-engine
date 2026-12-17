@@ -102,4 +102,14 @@ QML_API void         qml_backend_destroy(qml_backend_t * b);
 
 QML_EXTERN_C_END
 
+//------------------------------------------------------------
+//Func : qml_backend_file_pages_drop
+//a part of a model file read into GPU memory: its page cache let go on a GPU that shares its memory with the CPU (Jetson),
+//nothing on other GPUs. There the cached file took all free memory and a cudaMalloc waited up to 4.9 s for pages (Jetson AGX
+//Thor, Qwen4-35B-A3B Q8_0: the first 3,685-token prompt 30 s, 2.6 s without the cached pages)
+//  in: fd — file; off, n — the bytes read
+// out: none
+//------------------------------------------------------------
+void qml_backend_file_pages_drop(int fd, uint64_t off, uint64_t n);
+
 #endif // QML_BACKEND_H

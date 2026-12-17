@@ -144,7 +144,7 @@ build OpenSSL 3, install CMake with `pip install cmake`, and pass `-DOPENSSL_ROO
 nvidia-smi --query-gpu=name,compute_cap --format=csv
 ```
 
-`QML_SM` is the compute capability without the dot: `8.9` → `89`. Supported: `100` (B200), `90` (H200), `89` (RTX 4090,
+`QML_SM` is the compute capability without the dot: `8.9` → `89`. Supported: `110` (Jetson AGX Thor), `100` (B200), `90` (H200), `89` (RTX 4090,
 RTX 40 series), `86` (RTX A6000, RTX 30 series), `87` (Jetson AGX Orin). If `nvidia-smi` is missing, install the NVIDIA
 driver first.
 
@@ -368,6 +368,7 @@ kinds are not built. At start the engine checks that every GPU it uses is of tha
 |---|---|---|---|---|---|
 | Blackwell (data center) | B200 | 10.0 | `100` | `sm_100a` | sm100 (`libqml_device_sm100.so`) |
 | Hopper | H200 | 9.0 | `90` | `sm_90a` | sm90 (`libqml_device_sm90.so`) |
+| Blackwell (embedded) | Jetson AGX Thor | 11.0 | `110` | `sm_110a` | sm100 (the B200 kernels) |
 | Ada Lovelace | RTX 4090, RTX 4070 Laptop | 8.9 | `89` | `sm_89` | sm89 (`libqml_device_sm89.so`) |
 | Ampere (workstation) | RTX A6000, RTX 3090 | 8.6 | `86` | `sm_86` | sm89 (the same kind, Ampere instructions only) |
 | Ampere (embedded) | Jetson AGX Orin | 8.7 | `87` | `sm_87` | sm89 |
@@ -378,7 +379,8 @@ Notes:
 - `QML_SM` comes from `-DQML_SM=<n>`; else from a `CMAKE_CUDA_ARCHITECTURES` of one value; else from the build host's
   `nvidia-smi` (every GPU of the host the same generation). Several generations, or none seen, stop the configure step.
 - A machine with GPUs of two generations needs one build per generation; one process uses GPUs of one generation.
-- The DeepSeek-V4.1-Flash executor is built for `QML_SM` 90 and 100 only (see [convert.md](convert.md)).
+- The DeepSeek-V4.1-Flash executor is built for `QML_SM` 90, 100 and 110 only (see [convert.md](convert.md)); `--expert-store-cpu`
+  needs an x86-64 CPU with AVX-512 BF16.
 - Models run on the CUDA backend only. A CPU backend exists (`--backend cpu`) but refuses to load a model.
 
 ### 2.2 Toolchain

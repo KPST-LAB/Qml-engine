@@ -35,7 +35,7 @@ multi-tenant workloads** — LLM, VLM, VLA and generation models behind an OpenA
 
 **Model formats.** Models run in the format their publishers released (BF16, FP8, the MXFP4 experts of gpt-oss,
 DeepSeek-V4.1-Flash and Amazon Ergo); the engine never re-quantizes weights on its own. For small devices quantized
-files run too: GGUF Q8_0, Q6_K, Q5_K, Q4_K, Q4_0, Q3_K, IQ4_XS, IQ3_XXS; NVFP4 is in progress.
+files run too: GGUF Q8_0, Q6_K, Q5_K, Q4_K, Q4_0, Q3_K, IQ4_XS, IQ3_XXS, and the NVFP4 experts of NVIDIA ModelOpt checkpoints.
 
 ## 2. Design
 

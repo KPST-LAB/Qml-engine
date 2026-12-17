@@ -37,7 +37,7 @@ uint64_t row_bytes(qml_dtype_t d, uint64_t n, bool v = false)
     case QML_DTYPE_Q5_1: case QML_DTYPE_Q2_K: case QML_DTYPE_Q3_K: case QML_DTYPE_Q4_K: case QML_DTYPE_Q5_K:
     case QML_DTYPE_Q6_K: case QML_DTYPE_IQ4_NL: case QML_DTYPE_MXFP4: case QML_DTYPE_IQ2_XXS: case QML_DTYPE_IQ2_XS:
     case QML_DTYPE_IQ3_XXS: case QML_DTYPE_IQ1_S: case QML_DTYPE_IQ3_S: case QML_DTYPE_IQ2_S: case QML_DTYPE_IQ4_XS:
-    case QML_DTYPE_IQ1_M: case QML_DTYPE_TQ1_0: case QML_DTYPE_TQ2_0: case QML_DTYPE_MXFP8:
+    case QML_DTYPE_IQ1_M: case QML_DTYPE_TQ1_0: case QML_DTYPE_TQ2_0: case QML_DTYPE_MXFP8: case QML_DTYPE_NVFP4:
     default: return 0;
     }
 }

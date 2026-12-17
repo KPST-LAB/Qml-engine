@@ -515,12 +515,14 @@ __host__ __device__ inline size_t q8r_bytes(uint32_t K)
 //      x [rows][n][E]; n, E; norm_w; w_down [R][n E]; w_inj [n][n E] or NULL; R; rows (block z: rows 8 NT z ..); ws, wst;
 //      mc, mh, mh_rs, ma, xw — qml_tensor_mhc_t's mix_coef, mix_h, mix_h_rs, mix_a, x_out (mc NULL: no mix): every block
 //      reads x_i + mc_i (mh - ma) (the sums of g_mix_k), the blocks of output group 0 write it to xw
+//      PF — after its own weights a thread pulls lines of pf (pfb bytes: W_up) into L2, so that g_up_k, which starts two
+//      kernels later, reads them from there (Jetson AGX Thor)
 // out: none
 //------------------------------------------------------------
-template <int NT, int RW, bool Q>
+template <int NT, int RW, bool Q, bool PF = false>
 __global__ void __launch_bounds__(k_dw_max * 32) g_dot_k(const float * x, uint32_t n, uint32_t E, const float * norm_w, const __nv_bfloat16 * w_down,
                                                         const __nv_bfloat16 * w_inj, uint32_t R, uint32_t rows, float * ws, uint32_t wst, int xb,
-                                                        const float * mc, const float * mh, uint64_t mh_rs, const float * ma, float * xw)
+                                                        const float * mc, const float * mh, uint64_t mh_rs, const float * ma, float * xw, const uint8_t * pf, size_t pfb)
 {
     __shared__ __align__(16) __nv_bfloat16 xs[8 * NT][k_ch];
     const uint32_t c = E / k_ch, sp = blockIdx.y, i = sp / c, e0 = (sp % c) * k_ch, SP = n * c, O = R + (w_inj ? n : 0);
@@ -553,6 +555,13 @@ __global__ void __launch_bounds__(k_dw_max * 32) g_dot_k(const float * x, uint32
         for (uint32_t j = 0; j < k_ch / 32; j++)
             if (live)
                 A[j] = *QML_PTR_CAST(const uint4 *, wa + j * 32 + 8 * t), B[j] = *QML_PTR_CAST(const uint4 *, wb + j * 32 + 8 * t);
+    }
+    if constexpr (PF)
+    {
+        const size_t grid = QML_CAST(size_t, gridDim.x) * gridDim.y * gridDim.z * blockDim.x;
+        const size_t me = ((QML_CAST(size_t, blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+        for (size_t q = me; q * 128 < pfb; q += grid)
+            qml_dk_prefetch_l2(QML_PTR_CAST(uint64_t, pf + q * 128));
     }
     qml_tensor_griddep_wait();   // weights above (constant), the streams below (the previous kernel's)
     // the chunk's x times norm_w as bf16 for every row of the call (the warp's rows wp, wp + W, ...: every load issued
@@ -1377,21 +1386,23 @@ __global__ void __launch_bounds__(NT) q8r_bf_k(const uint8_t * w, uint32_t K, si
 }
 
 //------------------------------------------------------------
-//Func : is_cc8
+//Func : dot_warps
 //  in: none (the current device)
-// out: true on compute capability 8.x (RTX 4090, RTX A6000): there a decode step's g_dot_k takes 3-warp blocks (192 blocks
-//      at 260 outputs rather than 64 of 9 warps: the 128 SMs all read; same products per warp, the same bits; RTX 4090
-//      Qwen4 site W_down + W_inj Q8_0R 6.05 -> 5.20 us)
+// out: warps a block of a decode step's g_dot_k (up to 8 rows), 0: as many as hold the outputs in the fewest blocks. Same
+//      products per warp, the same bits.
+//      compute capability 8.x (RTX 4090, RTX A6000): 3 (192 blocks at 260 outputs rather than 64 of 9 warps: the 128 SMs all
+//      read; RTX 4090 Qwen4 site W_down + W_inj Q8_0R 6.05 -> 5.20 us)
+//      11.x (Jetson AGX Thor): 6, with W_up pulled into L2 by g_dot_k (Qwen4 site Q8_0R 34.0 -> 31.4 us)
 //------------------------------------------------------------
-bool is_cc8()
+uint32_t dot_warps()
 {
-    static const bool on = [] {
+    static const uint32_t w = [] {
         int dev = 0, major = 0;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        return major == 8;
+        return major == 8 ? 3u : major == 11 ? 6u : 0u;
     }();
-    return on;
+    return w;
 }
 
 //------------------------------------------------------------
@@ -1452,8 +1463,8 @@ qml_tensor_status_t g_route(const qml_tensor_mhc_t * p, cudaStream_t st)
         // warps; 3 blocks of 8 put 384 blocks a 32-row site on the device, past one wave of 2 blocks an SM: 14.6 -> 13.4 us)
         const uint32_t T = (O + 15) / 16, TB = (T + k_dw_max - 1) / k_dw_max, TW = std::max(k_dw, (T + TB - 1) / TB);
         const uint32_t S = p->rows;
-        const bool w3 = S <= 8 && is_cc8();                     // 3-warp blocks of g_dot_k (is_cc8)
-        const dim3 gt(w3 ? (T + 2) / 3 : TB, n * (E / k_ch), RG);
+        const uint32_t dw = S <= 8 ? dot_warps() : 0;           // smaller blocks of g_dot_k (dot_warps)
+        const dim3 gt(dw ? (T + dw - 1) / dw : TB, n * (E / k_ch), RG);
         // mix_coef: only where g_dot_k reads the streams (up to 64 rows, fp32 streams, 16-byte pieces)
         if (p->mix_coef && (RG > 1 || p->x_type != QML_TENSOR_T_F32 || !p->mix_h || !p->mix_a || !p->x_out || p->x_out == p->x || E % 4 || p->mix_h_rs % 4 ||
                             (QML_PTR_CAST(uintptr_t, p->x) | QML_PTR_CAST(uintptr_t, p->x_out) | QML_PTR_CAST(uintptr_t, p->mix_h) | QML_PTR_CAST(uintptr_t, p->mix_a)) % 16))
@@ -1490,16 +1501,18 @@ qml_tensor_status_t g_route(const qml_tensor_mhc_t * p, cudaStream_t st)
         const bool up2 = S > 32;
         const dim3 gv(gu.x, up2 ? (S + 15) / 16 : (S + 7) / 8);
         const uint32_t DN = S <= 16 ? 1 : S <= 32 ? 2 : 4;
-        const dim3 gx(gt.x, gt.y, (S + 8 * DN - 1) / (8 * DN)), bx((w3 ? 3 : TW) * 32);
+        const dim3 gx(gt.x, gt.y, (S + 8 * DN - 1) / (8 * DN)), bx((dw ? dw : TW) * 32);
         // the mix of the site before inside g_dot_k (qml_tensor_mhc_t.mix_coef): the later kernels read the mixed streams x_out
         const float * mc = p->mix_coef, * xr2 = mc ? p->x_out : p->x;
         auto dot = [&](auto k) {
-            return qml_tensor_launch(k, gx, bx, 0, st, p->x, n, E, p->norm_w, wd, wi, R, S, p->ws, wst, xb, mc, p->mix_h, p->mix_h_rs, p->mix_a, p->x_out);
+            return qml_tensor_launch(k, gx, bx, 0, st, p->x, n, E, p->norm_w, wd, wi, R, S, p->ws, wst, xb, mc, p->mix_h, p->mix_h_rs, p->mix_a, p->x_out,
+                                     QML_PTR_CAST(const uint8_t *, p->w_up), q8 ? nE * q8r_bytes(R) : QML_CAST(size_t, nE) * R * 2);
         };
         auto up = [&](auto k) {
             return qml_tensor_launch(k, gv, dim3(128), 0, st, xr2, n, E, p->norm_w, wu, R, S, wsc, wst, p->h, p->h_rs, a, QML_PTR_CAST(__nv_bfloat16 *, p->h_bf), xb);
         };
-        const cudaError_t xr = DN == 1 ? (w3 ? (q8 ? dot(g_dot_k<1, 3, true>) : dot(g_dot_k<1, 3, false>)) : q8 ? dot(g_dot_k<1, 1, true>) : dot(g_dot_k<1, 1, false>))
+        const cudaError_t xr = DN == 1 ? (dw == 6 ? (q8 ? dot(g_dot_k<1, 2, true, true>) : dot(g_dot_k<1, 2, false, true>))
+                                        : dw == 3 ? (q8 ? dot(g_dot_k<1, 3, true>) : dot(g_dot_k<1, 3, false>)) : q8 ? dot(g_dot_k<1, 1, true>) : dot(g_dot_k<1, 1, false>))
                              : DN == 2 ? (q8 ? dot(g_dot_k<2, 2, true>) : dot(g_dot_k<2, 2, false>))
                                        : (q8 ? dot(g_dot_k<4, 4, true>) : dot(g_dot_k<4, 4, false>));
         if (xr != cudaSuccess ||

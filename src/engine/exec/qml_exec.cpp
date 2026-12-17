@@ -1386,7 +1386,7 @@ uint64_t row_bytes_of(int type, int64_t n)
 //Func : wconv_plan
 //the weights of a gated multi-stream residual model the runner reads in other types than the file's (GGUF qwen4exp): the
 //sites' down / up / inject weights, the final read's and the n-gram embedding's key / value in a block format go to bf16
-//(the runner's checks: bf16 or f32; on compute capability 8.x the hyper-connections' Q8_0 weights to QML_TENSOR_T_Q8_0R rows), the n-gram conv in f16 to f32, and an indexer's K rows kept apart (QML_ROLE_IDX_K)
+//(the runner's checks: bf16 or f32; on compute capability 8.x and 11.x the hyper-connections' Q8_0 weights to QML_TENSOR_T_Q8_0R rows), the n-gram conv in f16 to f32, and an indexer's K rows kept apart (QML_ROLE_IDX_K)
 //join its Q rows (QML_ROLE_IDX_QK). Their file bytes go to the host arena (wconv_run converts them after the load)
 //  in: x; mb — model; per (out) — per model tensor: 0, or 1 + its index in x->wconv
 // out: none (x->wconv)
@@ -1397,11 +1397,12 @@ void wconv_plan(qml_exec * x, const qml_model_base_t * mb, std::vector<uint32_t>
     x->wconv.clear();
     if (!x->spec || x->spec->mhc != QML_SPEC_MHC_GATED)
         return;
-    // compute capability 8.x (RTX 4090, RTX A6000): the hyper-connections' Q8_0 weights as QML_TENSOR_T_Q8_0R rows, which the
+    // compute capability 8.x (RTX 4090, RTX A6000) and 11.x (Jetson AGX Thor): the hyper-connections' Q8_0 weights as QML_TENSOR_T_Q8_0R rows, which the
     // route reads as the bf16 values the conversion would give (half the bytes: RTX 4090 Qwen4 Q8_0 site 6.85 + 6.55 -> 5.20 +
     // 5.14 us; 328 MB less device memory)
     int major = 0;
-    const bool cc8 = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, QML_CAST(int, x->be->device_index)) == cudaSuccess && major == 8;
+    const bool q8r = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, QML_CAST(int, x->be->device_index)) == cudaSuccess &&
+                     (major == 8 || major == 11);
     for (uint32_t i = 0; i < mb->n_tensors; i++)
     {
         const qml_tensor_desc_t & d = mb->tensors[i];
@@ -1411,7 +1412,7 @@ void wconv_plan(qml_exec * x, const qml_model_base_t * mb, std::vector<uint32_t>
         c.i = i;
         const bool hc = r == QML_ROLE_MHC_ATTN_DOWN || r == QML_ROLE_MHC_ATTN_UP || r == QML_ROLE_MHC_ATTN_INJ || r == QML_ROLE_MHC_FFN_DOWN ||
                         r == QML_ROLE_MHC_FFN_UP || r == QML_ROLE_MHC_FFN_INJ || r == QML_ROLE_MHC_OUT_DOWN || r == QML_ROLE_MHC_OUT_UP;
-        if (hc && cc8 && gt == QML_TENSOR_T_Q8_0 && d.ne[0] % 256 == 0)
+        if (hc && q8r && gt == QML_TENSOR_T_Q8_0 && d.ne[0] % 256 == 0)
             c.kind = 5;
         else if ((hc || r == QML_ROLE_PLE_KEY || r == QML_ROLE_PLE_VALUE) && gt >= 0 && qml_tensor_dequant_block(gt, nullptr, nullptr))
             c.kind = 1;
@@ -1893,8 +1894,10 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
     for (uint32_t i = 0; i < mb->n_tensors && !why; i++)
     {
         const qml_tensor_desc_t & d = mb->tensors[i];
-        // the GGUF type number (QML_TENSOR_T_*); MXFP8 has none: QML_TENSOR_T_MXFP8
-        const int gt = d.dtype == QML_DTYPE_MXFP8 ? QML_TENSOR_T_MXFP8 : qml_gguf_dtype_to_ggml(QML_CAST(qml_dtype_t, d.dtype));
+        // the GGUF type number (QML_TENSOR_T_*); MXFP8 and the engine's NVFP4 blocks have none: QML_TENSOR_T_MXFP8, QML_TENSOR_T_NVFP4
+        const int gt = d.dtype == QML_DTYPE_MXFP8   ? QML_TENSOR_T_MXFP8
+                       : d.dtype == QML_DTYPE_NVFP4 ? QML_TENSOR_T_NVFP4
+                                                    : qml_gguf_dtype_to_ggml(QML_CAST(qml_dtype_t, d.dtype));
         uint64_t ne[4] = { 1, 1, 1, 1 };
         for (int k = 0; k < d.n_dims && k < 4; k++)
             ne[k] = QML_CAST(uint64_t, d.ne[k]);
@@ -2188,6 +2191,14 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
             d.out_scale = runner_w(x, QML_ROLE_LAYER_OUT_SCALE, li);
             d.ple_inp_gate = runner_w(x, QML_ROLE_PLE_INP_GATE, li), d.ple_proj = runner_w(x, QML_ROLE_PLE_PROJ, li);
             d.ple_post_norm = runner_w(x, QML_ROLE_PLE_POST_NORM, li);
+        }
+        // NVFP4 experts: the experts' global scales, their down row as each selected expert's weight factor (down_exps_s)
+        d.gscale_exps = runner_w(x, QML_ROLE_FFN_GSCALE_EXPS, li);
+        if (d.gscale_exps.data && d.gscale_exps.type == QML_TENSOR_T_F32 && d.gscale_exps.ne1 == 3)
+        {
+            d.down_exps_s = d.gscale_exps;
+            d.down_exps_s.data = QML_PTR_CAST(const uint8_t *, d.gscale_exps.data) + 2 * d.gscale_exps.nb1;
+            d.down_exps_s.ne1 = 1;
         }
         if (sp.layer == QML_SPEC_LAYER_ERGO)
         {

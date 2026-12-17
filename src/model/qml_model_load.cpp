@@ -5,6 +5,7 @@
 // weight loader (file -> pinned staging ring -> async copy to destination).
 
 #include "model/qml_model_load.h"
+#include "model/backend/qml_backend.h"
 #include "common/qml_common.h"
 
 #include <cuda_runtime.h>
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <map>
 #include <mutex>
@@ -260,6 +262,7 @@ void io_thread(qml_loader * l)
             done += QML_CAST(uint64_t, r);
         }
         l->read_busy_us += now_us() - t0;
+        qml_backend_file_pages_drop(fd, a0, a1 - a0);             // a GPU sharing the CPU's memory only
         if (done < blk.off + blk.len - a0)
         {
             set_error(l, qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "short read at %llu",
@@ -504,7 +507,7 @@ extern "C" qml_status_t qml_weight_image_write(const char * path, const qml_tens
     if (fingerprint)
         memcpy(h.model_fp, fingerprint, QML_FINGERPRINT_SIZE);
     const std::string tmp = std::string(path) + ".tmp";
-    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "image %s: %s", tmp.c_str(), strerror(errno));
     bool ok = pwrite(fd, &h, sizeof h, 0) == QML_CAST(ssize_t, sizeof h) &&
@@ -512,11 +515,35 @@ extern "C" qml_status_t qml_weight_image_write(const char * path, const qml_tens
                   QML_CAST(ssize_t, sizeof(qml_tensor_desc_t) * table.size());
     qml_status_t sr = QML_OK;
     std::vector<uint8_t> buf;
+    // tensors of 1 GiB and more are read straight into a mapping of the file (the page cache writes them back): no buffer of
+    // their size in host memory (a Qwen4 n-gram table is 41 GB; the same bytes either way)
+    const uint64_t k_map_min = 1ull << 30, pg = QML_CAST(uint64_t, sysconf(_SC_PAGESIZE));
+    bool sized = false;
     for (uint32_t i : order)
     {
         if (!ok)
             break;
         const uint64_t nb = tensors[i].n_bytes;
+        if (nb >= k_map_min)
+        {
+            if (!sized)
+                ok = ftruncate(fd, QML_CAST(off_t, off)) == 0, sized = true;
+            const uint64_t a0 = table[i].file_offset & ~(pg - 1), span = table[i].file_offset + nb - a0;
+            void * mp = ok ? mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_SHARED, fd, QML_CAST(off_t, a0)) : MAP_FAILED;
+            if (mp == MAP_FAILED)
+            {
+                ok = false;
+                break;
+            }
+            sr = source(ctx, i, QML_PTR_CAST(uint8_t *, mp) + (table[i].file_offset - a0), nb);
+            munmap(mp, span);
+            if (sr != QML_OK)
+            {
+                ok = false;
+                break;
+            }
+            continue;
+        }
         buf.resize(nb);
         if ((sr = source(ctx, i, buf.data(), nb)) != QML_OK)
         {

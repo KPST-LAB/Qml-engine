@@ -140,6 +140,10 @@ typedef struct
     // runner's ops tables by kind. 0 (STD / DENSE / PLAIN) is filled by qml_runner_create from the layer's weights and the
     // model's fields (rec, mla_lat, gate_exps, ffn_pre_norm_2, ergo, mhc_n); another value is kept as the caller set it
     uint8_t          attn_kind, ffn_kind, mix_kind;
+    // NVFP4 experts: f32 [3][n_expert] global scales of gate, up and down (the model's ffn_gscale_exps;
+    // the gate and up sums times them in the expert kernels, qml_tensor_moe_dec_t.exp_gscale), or none. Its down row is also
+    // down_exps_s (each selected expert's weight times it)
+    qml_runner_w_t   gscale_exps;
 } qml_runner_layer_t;
 
 //------------------------------------------------------------

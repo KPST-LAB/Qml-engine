@@ -26,7 +26,7 @@ namespace
 {
 constexpr int k_stages = 8;             // dense_k: pipeline stages (8 x (16 KB + NT x 128 bytes))
 constexpr uint32_t k_rows = 128;        // dense_k: weight rows a CTA (the MMA's M)
-constexpr uint32_t k_ctas = 148;        // dense_split: CTAs a call aims at (148 SMs)
+constexpr uint32_t k_ctas = 148;        // dense_split: CTAs a call aims at when the SM count cannot be read (B200: 148 SMs)
 constexpr uint32_t k_split_max = 8;     // dense_split: largest split of a storing call (portable cluster size)
 constexpr uint32_t k_store_rows = 6144;  // sm100_dense_supported: a storing call of this many weight rows is taken at any token count,
 constexpr uint32_t k_store_low = 4096;   //   one of k_store_low rows or more up to k_store_tokens token rows
@@ -256,14 +256,19 @@ uint32_t nt_of(uint32_t n_tokens)
 //------------------------------------------------------------
 //Func : dense_split
 //  in: n, k — the weight's rows and values a row; op
-// out: CTAs a row block splits K over, doubled while the call stays within k_ctas CTAs and each split keeps 2 K steps; a
+// out: CTAs a row block splits K over, doubled while the call stays within one CTA an SM and each split keeps 2 K steps; a
 //      storing call's at most k_split_max
 //------------------------------------------------------------
 uint32_t dense_split(uint32_t n, uint32_t k, uint32_t op)
 {
+    // one GPU generation a build, every GPU the same: B200 148 SMs, Jetson AGX Thor 20
+    static const uint32_t sms = [] {
+        int dv = 0, c = 0;
+        return cudaGetDevice(&dv) == cudaSuccess && cudaDeviceGetAttribute(&c, cudaDevAttrMultiProcessorCount, dv) == cudaSuccess && c > 0 ? QML_CAST(uint32_t, c) : k_ctas;
+    }();
     const uint32_t blocks = (n + k_rows - 1) / k_rows;
     uint32_t split = 1;
-    while ((op == QML_TENSOR_MV_ADD || split < k_split_max) && blocks * split * 2 <= k_ctas && (k / 64) / (split * 2) >= 2)
+    while ((op == QML_TENSOR_MV_ADD || split < k_split_max) && blocks * split * 2 <= sms && (k / 64) / (split * 2) >= 2)
         split *= 2;
     return split;
 }

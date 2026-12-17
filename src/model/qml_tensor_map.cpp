@@ -170,6 +170,7 @@ const name_entry_t k_names[] =
     { QML_ROLE_ATTN_RESIDUAL_SCALE, 1, "attn_residual_scale.weight", nullptr },
     { QML_ROLE_FFN_RESIDUAL_SCALE, 1, "ffn_residual_scale.weight", nullptr },
     { QML_ROLE_FFN_EXP_OUT_NORM, 1, "ffn_exp_out_norm.weight", nullptr },
+    { QML_ROLE_FFN_GSCALE_EXPS, 1, "ffn_gscale_exps.weight", nullptr },
 };
 
 //------------------------------------------------------------

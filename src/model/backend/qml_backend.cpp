@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <fcntl.h>
 #include <unistd.h>
 
 namespace
@@ -63,6 +64,25 @@ void backend_release(qml_backend_t * b)
 }
 
 //------------------------------------------------------------
+//Func : host_available
+//  in: none
+// out: MemAvailable of /proc/meminfo in bytes (free memory and the page cache the kernel can drop), 0 when unknown
+//------------------------------------------------------------
+uint64_t host_available()
+{
+    unsigned long long kb = 0;
+    if (FILE * f = fopen("/proc/meminfo", "r"))
+    {
+        char line[128];
+        while (fgets(line, sizeof line, f))
+            if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1)
+                break;
+        fclose(f);
+    }
+    return QML_CAST(uint64_t, kb) << 10;
+}
+
+//------------------------------------------------------------
 //Func : cuda_device_info
 //  in: b — backend
 //  in: out (out) — memory, compute capability, name
@@ -79,6 +99,8 @@ qml_status_t cuda_device_info(qml_backend_t * b, qml_device_info_t * out)
     cudaMemGetInfo(&free_b, &total_b);
     out->mem_total = total_b;
     out->mem_free = free_b;
+    if (prop.integrated)                                      // memory shared with the CPU (Jetson): the page cache of the model
+        out->mem_free = std::min<uint64_t>(total_b, std::max<uint64_t>(free_b, host_available()));   // files is not "free" there
     out->compute_major = QML_CAST(uint32_t, prop.major);
     out->compute_minor = QML_CAST(uint32_t, prop.minor);
     out->kind = QML_BACKEND_CUDA;
@@ -169,18 +191,8 @@ qml_status_t cpu_device_info(qml_backend_t * b, qml_device_info_t * out)
     const uint64_t page = QML_CAST(uint64_t, sysconf(_SC_PAGESIZE));
     out->mem_total = QML_CAST(uint64_t, sysconf(_SC_PHYS_PAGES)) * page;
     out->mem_free = QML_CAST(uint64_t, sysconf(_SC_AVPHYS_PAGES)) * page;
-    if (FILE * f = fopen("/proc/meminfo", "r"))
-    {
-        char line[128];
-        unsigned long long kb = 0;
-        while (fgets(line, sizeof line, f))
-            if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1)
-            {
-                out->mem_free = QML_CAST(uint64_t, kb) << 10;
-                break;
-            }
-        fclose(f);
-    }
+    if (const uint64_t av = host_available())
+        out->mem_free = av;
     out->kind = QML_BACKEND_CPU;
     snprintf(out->name, sizeof out->name, "cpu (%d threads)", (QML_PTR_CAST(backend_impl_t *, b))->n_threads);
     return QML_OK;
@@ -250,4 +262,19 @@ void qml_backend_destroy(qml_backend_t * b)
         return;
     b->ops->release(b);
     delete QML_PTR_CAST(backend_impl_t *, b);
+}
+
+//------------------------------------------------------------
+//Func : qml_backend_file_pages_drop
+//  in: fd — file; off, n — the bytes read
+// out: none
+//------------------------------------------------------------
+void qml_backend_file_pages_drop(int fd, uint64_t off, uint64_t n)
+{
+    static const bool shared = [] {
+        int dev = 0, v = 0;
+        return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, dev) == cudaSuccess && v != 0;
+    }();
+    if (shared)
+        posix_fadvise(fd, QML_CAST(off_t, off), QML_CAST(off_t, n), POSIX_FADV_DONTNEED);
 }

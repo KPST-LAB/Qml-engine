@@ -529,7 +529,8 @@ typedef struct
     const int64_t *  sizes;        // [(ngram - 1) heads] table sizes (device)
     const int64_t *  offs;         // [(ngram - 1) heads] first rows (device)
     const void *     table;        // [rows of all tables][head_dim]
-    int              table_type;   // QML_TENSOR_T_BF16 or QML_TENSOR_T_F32 (QML_TENSOR_T_Q8_0 GGUF qwen4exp)
+    int              table_type;   // QML_TENSOR_T_BF16 or QML_TENSOR_T_F32 (QML_TENSOR_T_Q8_0 GGUF qwen4exp; QML_TENSOR_T_F16
+                                   //   ModelOpt FP8 tables times their scale)
     uint64_t         table_nb1;    // bytes per table row
     float *          out;          // [n_all][(ngram - 1) heads head_dim]
     // gate
@@ -640,7 +641,12 @@ enum
     QML_TENSOR_T_Q5_K = 13,
     QML_TENSOR_T_Q6_K = 14,
     QML_TENSOR_T_BF16 = 30,
-    QML_TENSOR_T_MXFP4 = 39
+    QML_TENSOR_T_MXFP4 = 39,
+    QML_TENSOR_T_NVFP4 = 40      // NVFP4 in the engine's order: 32 values in 18 bytes { u8 s0, s1 (E4M3 scales
+                                 // of values 0..15 and 16..31); u8 qs[16] (byte j: value j low nibble, j + 16 high, E2M1 codes) };
+                                 // value = e2m1 x e4m3 (times the matrix's global scale, qml_tensor_moe_dec_t.exp_gscale). GGUF's
+                                 // NVFP4 number with its own block (64 values: 4 scales, then 32 bytes of 16-value halves): the
+                                 // same bytes reordered at load (not read yet)
 };
 
 //------------------------------------------------------------
@@ -895,6 +901,10 @@ typedef struct
     // peer_gpu - 1 copies every second uncached expert from host memory over its own PCIe into a small buffer of its own and
     // on over NVLink into this GPU's stage (its own stream, buffer and events, kept by the qml_tensor_moe_t)
     uint32_t        peer_gpu;
+    // NVFP4 experts (NULL = none): [3][n_expert] global scales of the gate, up and down matrices (the
+    // checkpoint's weight_scale_2): the gate and up sums of an expert times its own before the activation; the down part is
+    // applied by the caller through the routing weights (qml_tensor_route_t.exp_scale)
+    const float *   exp_gscale;
 } qml_tensor_moe_ffn_t;
 
 typedef struct qml_tensor_moe_small qml_tensor_moe_small_t;
@@ -1488,6 +1498,10 @@ typedef struct
     // are the spares. Spare pool slots have the stamp 0xffffffff (never evicted). Not with cpu_job or peer_board
     uint32_t        cache_ram;
     int32_t *       cache_spare;                       // [1 + 2 n]: n, the n spare pool slots, the n spare RAM slots (device)
+    // NVFP4 experts (NULL = none): [3][n_expert] global scales of the gate, up and down matrices: the gate
+    // and up sums of an expert times its own before the activation; the down part is the caller's exp_scale (the routing
+    // weights). Not with cpu_job or the grouped int8 matmuls
+    const float *   exp_gscale;
 } qml_tensor_moe_dec_t;
 
 #define QML_TENSOR_MOE_PEER_WORDS 16   // qml_tensor_moe_dec_t.peer_board: its words

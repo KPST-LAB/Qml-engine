@@ -23,7 +23,8 @@ const int k_max_devices = 16;
 const qml_device_ops_t * pick(int major, int minor)
 {
 #if defined(QML_DEVICE_KIND_sm100)
-    return major == 10 ? sm100_ops() : nullptr;     // B200, B300 data center Blackwell (sm_100a)
+    // B200, B300 data center Blackwell (sm_100a); Jetson AGX Thor (sm_110a)
+    return major == 10 || (major == 11 && minor == 0) ? sm100_ops() : nullptr;
 #elif defined(QML_DEVICE_KIND_sm90)
     return major == 9 && minor == 0 ? sm90_ops() : nullptr;   // H100, H200 (sm_90a)
 #elif defined(QML_DEVICE_KIND_sm89)

@@ -270,12 +270,13 @@ __global__ void rexp_k(const int32_t * map, uint32_t listed, const int32_t * ids
 //------------------------------------------------------------
 //Func : act_bias_k
 //x[r][f] = bf16(act(c[r][f] + gate_b[e][f], c[r][F + f] + up_b[e][f])), e = the row's expert: SwiGLU, or gpt-oss's
-//(g = min(g, limit), u = clamp(u, +-limit), g / (1 + exp(-alpha g)) * (u + 1), as qml_tensor_moe_decode)
-//  in: c — f32 [rows][2F]; rows, F; rexp; gate_b, up_b — [n_expert][F] or NULL; act, alpha, limit; x — bf16 [rows][F]
+//(g = min(g, limit), u = clamp(u, +-limit), g / (1 + exp(-alpha g)) * (u + 1), as qml_tensor_moe_decode); NVFP4 experts:
+//the sums times the expert's global scales first (gs [3][n_expert], as qml_tensor_moe_decode's glu)
+//  in: c — f32 [rows][2F]; rows, F; rexp; gate_b, up_b — [n_expert][F] or NULL; act, alpha, limit; x — bf16 [rows][F]; gs — or NULL
 // out: x
 //------------------------------------------------------------
 __global__ void act_bias_k(const float * c, uint64_t rows, uint32_t F, const int32_t * rexp, uint32_t n_expert, const float * gate_b, const float * up_b,
-                           uint32_t act, float alpha, float limit, __nv_bfloat16 * x)
+                           uint32_t act, float alpha, float limit, __nv_bfloat16 * x, const float * gs)
 {
     const uint64_t total = rows * F;
     for (uint64_t e = QML_CAST(uint64_t, blockIdx.x) * blockDim.x + threadIdx.x; e < total; e += QML_CAST(uint64_t, gridDim.x) * blockDim.x)
@@ -283,6 +284,8 @@ __global__ void act_bias_k(const float * c, uint64_t rows, uint32_t F, const int
         const uint64_t r = e / F;
         const uint32_t f = QML_CAST(uint32_t, e % F), ex = QML_CAST(uint32_t, rexp[r]) < n_expert ? QML_CAST(uint32_t, rexp[r]) : 0;
         float g = c[r * 2 * F + f], u = c[r * 2 * F + F + f];
+        if (gs)
+            g = __fmul_rn(g, gs[ex]), u = __fmul_rn(u, gs[n_expert + ex]);
         if (gate_b)
             g = __fadd_rn(g, gate_b[QML_CAST(size_t, ex) * F + f]);
         if (up_b)
@@ -1376,7 +1379,8 @@ qml_tensor_status_t qml_tensor_moe_ffn(qml_tensor_moe_t * m, const qml_tensor_mo
         (f->in_type != QML_TENSOR_T_F32 && (f->in_type != QML_TENSOR_T_BF16 || f->in_nb2 != QML_CAST(size_t, f->hidden) * 2 || QML_PTR_CAST(uintptr_t, f->in) % 16)))
         return QML_TENSOR_E_ARG;
     const bool ng = f->act == 4;                                  // Amazon Ergo: ReLU^2 of the up rows, no gate rows
-    const bool oai = f->gate_b || f->up_b || (f->act && !ng);     // gpt-oss (biases or its activation), Gemma 4's GELU
+    // gpt-oss (biases or its activation), Gemma 4's GELU, NVFP4's global scales: the activation by the row's expert
+    const bool oai = f->gate_b || f->up_b || (f->act && !ng) || f->exp_gscale;
     const uint32_t E = f->n_expert, H = f->hidden, F = f->width, T = f->n_tokens, U = f->k_used, GU = ng ? F : 2 * F;
     // BF16 gate, up and down: GEMMs on the weights where they are (gate and up in one call of 2 n matrices, into the two
     // halves of the C rows), the experts' rows in pieces of k_gu_rows / k_down_rows
@@ -1474,7 +1478,7 @@ qml_tensor_status_t qml_tensor_moe_ffn(qml_tensor_moe_t * m, const qml_tensor_mo
         rexp_k<<<QML_CAST(unsigned, (p.listed + 127) / 128), 128, 0, st>>>(m->map_d, QML_CAST(uint32_t, p.listed), f->ids, f->ids_nb1, U, QML_PTR_CAST(int32_t *, m->rexp));
         act_bias_k<<<grid_of(total), 256, 0, st>>>(QML_PTR_CAST(const float *, m->c), p.rows, F, QML_PTR_CAST(const int32_t *, m->rexp), E, f->gate_b, f->up_b, f->act,
                                                      f->act == 3 ? f->act_beta : f->act_alpha, f->act == 3 ? f->act_value_beta : f->act_limit,
-                                                     QML_PTR_CAST(__nv_bfloat16 *, m->x));
+                                                     QML_PTR_CAST(__nv_bfloat16 *, m->x), f->exp_gscale);
     }
     else if (ng)
         relu2_k<<<grid_of(total / 4), 256, 0, st>>>(QML_PTR_CAST(const float *, m->c), p.rows, F, QML_PTR_CAST(__nv_bfloat16 *, m->x));

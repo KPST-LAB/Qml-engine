@@ -33,7 +33,9 @@
 #include <atomic>
 #include <vector>
 #include <set>
+#if defined(__x86_64__)
 #include <immintrin.h>
+#endif
 #include <pthread.h>
 #include <array>
 #include <lmdb.h>
@@ -845,7 +847,11 @@ static void cx_copier(int cpu)
             std::atomic_thread_fence(std::memory_order_release);
             dseq[p] = s;
         }
+#if defined(__x86_64__)
         if (!any) _mm_pause();
+#else
+        if (!any) std::this_thread::yield();
+#endif
     }
 }
 static cx_job_t * CX_JOB = nullptr, * CX_JOB_D = nullptr;
@@ -2987,7 +2993,12 @@ int deepseek41_open(const deepseek41_opts_t & o, std::string & err)
         return open_two(o, err);
     }
     if (o.gpus != 1) { err = "DeepSeek-V4.1: one or two GPUs"; return -1; }
-    if (o.expert_cpu > 0 && !__builtin_cpu_supports("avx512bf16")) { err = "--expert-store-cpu: the DeepSeek-V4.1 CPU workers need AVX-512 BF16"; return -1; }
+#if defined(__x86_64__)
+    const bool cpu_ok = __builtin_cpu_supports("avx512bf16");
+#else
+    const bool cpu_ok = false;
+#endif
+    if (o.expert_cpu > 0 && !cpu_ok) { err = "--expert-store-cpu: the DeepSeek-V4.1 CPU workers need AVX-512 BF16"; return -1; }
     if (o.expert_cpu > 0) CX_WORKERS = o.expert_cpu, CX_SWAP = 2, USE_TBO = true, CX_PREFILL = 25;
     EH.load(o.engram.c_str());
     THINK_ID = think_id_of(o.dir);

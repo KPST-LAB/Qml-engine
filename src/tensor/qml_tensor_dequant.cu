@@ -166,6 +166,7 @@ qml_tensor_status_t launch(int type, const void * src, size_t nb1, uint64_t rows
         case QML_TENSOR_T_Q4_0: dequant32_k<QML_TENSOR_T_Q4_0><<<grid, 128, 0, st>>>(s, nb1, g, k32, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
         case QML_TENSOR_T_Q8_0: dequant32_k<QML_TENSOR_T_Q8_0><<<grid, 128, 0, st>>>(s, nb1, g, k32, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
         case QML_TENSOR_T_MXFP4: dequant32_k<QML_TENSOR_T_MXFP4><<<grid, 128, 0, st>>>(s, nb1, g, k32, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
+        case QML_TENSOR_T_NVFP4: dequant32_k<QML_TENSOR_T_NVFP4><<<grid, 128, 0, st>>>(s, nb1, g, k32, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
         case QML_TENSOR_T_Q3_K: dequant32_k<QML_TENSOR_T_Q3_K><<<grid, 128, 0, st>>>(s, nb1, g, k32, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
         case QML_TENSOR_T_Q4_K: dequant32_k<QML_TENSOR_T_Q4_K><<<grid, 128, 0, st>>>(s, nb1, g, k32, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
         case QML_TENSOR_T_Q5_K: dequant32_k<QML_TENSOR_T_Q5_K><<<grid, 128, 0, st>>>(s, nb1, g, k32, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
@@ -189,6 +190,7 @@ qml_tensor_status_t launch(int type, const void * src, size_t nb1, uint64_t rows
     case QML_TENSOR_T_Q4_0: dequant8_k<QML_TENSOR_T_Q4_0><<<grid, 256, 0, st>>>(s, nb1, g, k8, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
     case QML_TENSOR_T_Q8_0: dequant8_k<QML_TENSOR_T_Q8_0><<<grid, 256, 0, st>>>(s, nb1, g, k8, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
     case QML_TENSOR_T_MXFP4: dequant8_k<QML_TENSOR_T_MXFP4><<<grid, 256, 0, st>>>(s, nb1, g, k8, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
+    case QML_TENSOR_T_NVFP4: dequant8_k<QML_TENSOR_T_NVFP4><<<grid, 256, 0, st>>>(s, nb1, g, k8, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
     case QML_TENSOR_T_Q3_K: dequant8_k<QML_TENSOR_T_Q3_K><<<grid, 256, 0, st>>>(s, nb1, g, k8, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
     case QML_TENSOR_T_Q4_K: dequant8_k<QML_TENSOR_T_Q4_K><<<grid, 256, 0, st>>>(s, nb1, g, k8, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
     case QML_TENSOR_T_Q5_K: dequant8_k<QML_TENSOR_T_Q5_K><<<grid, 256, 0, st>>>(s, nb1, g, k8, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
@@ -215,6 +217,7 @@ int qml_tensor_dequant_block(int type, uint32_t * bytes, uint32_t * values)
     case QML_TENSOR_T_Q4_0: b = 18, v = 32; break;
     case QML_TENSOR_T_Q8_0: b = 34, v = 32; break;
     case QML_TENSOR_T_MXFP4: b = 17, v = 32; break;
+    case QML_TENSOR_T_NVFP4: b = 18, v = 32; break;        // without the matrix's global scale (the callers apply it)
     case QML_TENSOR_T_MXFP8: b = 33, v = 32; break;        // 33 bytes per 32 values on average (rows: scales, then values)
     case QML_TENSOR_T_Q3_K: b = 110, v = QK_K; break;
     case QML_TENSOR_T_Q4_K: b = 144, v = QK_K; break;

@@ -497,7 +497,7 @@ qml_tensor_status_t qml_tensor_moe_mma_ffn(qml_tensor_moe_mma_t * m, const qml_t
 {
     if (!m || !f || !f->gate || !f->up || !f->down || !f->in || !f->ids || !f->wsum || (!f->sum && !f->mix_x) || !f->n_tokens || !f->k_used ||
         (f->mix_x && (!f->mix_n || f->mix_n > 8 || !f->mix_coef || !f->mix_h || !f->mix_a)) ||
-        f->k_used > k_max_k || f->n_expert > k_max_expert || f->gate_b || f->up_b || f->down_b || f->act ||
+        f->k_used > k_max_k || f->n_expert > k_max_expert || f->gate_b || f->up_b || f->down_b || f->act || f->exp_gscale ||
         !qml_tensor_moe_mma_supported(f->gate_type, f->up_type, f->down_type, f->hidden, f->width) || f->up_nb1 != f->gate_nb1 ||
         (QML_PTR_CAST(uintptr_t, f->gate) | QML_PTR_CAST(uintptr_t, f->up) | QML_PTR_CAST(uintptr_t, f->down) | f->gate_nb1 | f->down_nb1) % 16)
         return QML_TENSOR_E_ARG;

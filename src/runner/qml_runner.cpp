@@ -380,6 +380,16 @@ bool mv_ok(const qml_runner_w_t & w, uint32_t K)
 }
 
 //------------------------------------------------------------
+//Func : gscale_of
+//  in: y — layer
+// out: its NVFP4 experts' global scales (qml_tensor_moe_dec_t.exp_gscale), or NULL
+//------------------------------------------------------------
+const float * gscale_of(const qml_runner_layer_t & y)
+{
+    return y.gscale_exps.data ? QML_PTR_CAST(const float *, y.gscale_exps.data) : nullptr;
+}
+
+//------------------------------------------------------------
 //Func : f32_ok
 //  in: w; n — values
 // out: true when the weight is an fp32 vector of n values (norms, biases)
@@ -916,6 +926,7 @@ qml_tensor_status_t small_block(qml_runner * d, const qml_runner_layer_t & y, co
         return r;
     qml_tensor_moe_ffn_t f{};
     f.gate_type = y.gate_exps.type, f.up_type = y.up_exps.type, f.down_type = y.down_exps.type;
+    f.exp_gscale = gscale_of(y);
     f.gate = y.gate_exps.data, f.up = y.up_exps.data, f.down = y.down_exps.data;
     f.gate_nb1 = y.gate_exps.nb1, f.up_nb1 = y.up_exps.nb1, f.down_nb1 = y.down_exps.nb1;
     f.hidden = E, f.width = y.gate_exps.ne1, f.n_expert = m.n_expert, f.in = x, f.in_nb2 = QML_CAST(size_t, x_rs) * 4;
@@ -2185,6 +2196,7 @@ qml_tensor_status_t g4_moe_dec(qml_runner * d, const qml_runner_layer_t & y, uin
     e.E = E, e.F = y.gate_exps.ne1, e.n_expert = m.n_expert, e.top_k = m.top_k, e.S = S, e.gating = m.gating, e.norm_topk = m.norm_topk;
     e.w_scale = m.w_scale, e.router = QML_PTR_CAST(const float *, y.gate_inp.data);
     e.gate_type = y.gate_exps.type, e.up_type = y.up_exps.type, e.down_type = y.down_exps.type;
+    e.exp_gscale = gscale_of(y);
     e.gate = y.gate_exps.data, e.gate_nb1 = y.gate_exps.nb1, e.gate_nb2 = y.gate_exps.nb2;
     e.up = y.up_exps.data, e.up_nb1 = y.up_exps.nb1, e.up_nb2 = y.up_exps.nb2;
     e.down = y.down_exps.data, e.down_nb1 = y.down_exps.nb1, e.down_nb2 = y.down_exps.nb2;
@@ -3186,6 +3198,7 @@ qml_tensor_status_t ffn_moe_step(step_t & c, uint32_t l)
             e.exp_scale = has(y.down_exps_s) ? QML_PTR_CAST(const float *, y.down_exps_s.data) : nullptr;
             e.n_expert_groups = m.n_expert_groups, e.n_group_used = m.n_group_used;
             e.gate_type = y.gate_exps.type, e.up_type = y.up_exps.type, e.down_type = y.down_exps.type;
+            e.exp_gscale = gscale_of(y);
             e.gate = y.gate_exps.data, e.gate_nb1 = y.gate_exps.nb1, e.gate_nb2 = y.gate_exps.nb2;
             e.up = y.up_exps.data, e.up_nb1 = y.up_exps.nb1, e.up_nb2 = y.up_exps.nb2;
             e.down = y.down_exps.data, e.down_nb1 = y.down_exps.nb1, e.down_nb2 = y.down_exps.nb2;
@@ -3772,7 +3785,7 @@ int qml_runner_supported(const qml_runner_model_t * m, char * why, size_t why_le
                 if (!f32_ok(t->norm, NE) || !hc_ok(t->down, NE, RK) || !hc_ok(t->up, RK, NE) || !hc_ok(t->inj, NE, m->mhc_n))
                     return why_set(why, why_len, "gated multi-stream residual weight type or shape");
             const uint32_t PW = QML_CAST(uint32_t, ple_width(*m));
-            if (has(y.ple_table) && ((y.ple_table.type != QML_TENSOR_T_BF16 && y.ple_table.type != QML_TENSOR_T_F32 && y.ple_table.type != QML_TENSOR_T_Q8_0) || !bf_ok(y.ple_key, PW, NE) ||
+            if (has(y.ple_table) && ((y.ple_table.type != QML_TENSOR_T_BF16 && y.ple_table.type != QML_TENSOR_T_F16 && y.ple_table.type != QML_TENSOR_T_F32 && y.ple_table.type != QML_TENSOR_T_Q8_0) || !bf_ok(y.ple_key, PW, NE) ||
                                      !bf_ok(y.ple_value, PW, E) || !f32_ok(y.ple_key_norm, NE) || !f32_ok(y.ple_query_norm, NE) ||
                                      !f32_ok(y.ple_conv_norm, NE) || y.ple_conv.type != QML_TENSOR_T_F32 || y.ple_conv.ne1 * y.ple_conv.ne2 != NE ||
                                      y.ple_conv.ne0 < 2 || y.ple_conv.ne0 > 8 || !y.ple_hist || !y.ple_conv_state || !y.ple_mult))
@@ -3846,7 +3859,10 @@ int qml_runner_supported(const qml_runner_model_t * m, char * why, size_t why_le
                 (has(y.gate_exps_b) && (!f32_ok(y.gate_exps_b, y.gate_exps.ne1) || y.gate_exps_b.ne1 != m->n_expert || y.gate_exps_b.nb1 != 4ull * y.gate_exps.ne1)) ||
                 (has(y.up_exps_b) && (!f32_ok(y.up_exps_b, y.gate_exps.ne1) || y.up_exps_b.ne1 != m->n_expert || y.up_exps_b.nb1 != 4ull * y.gate_exps.ne1)) ||
                 (has(y.down_exps_b) && (!f32_ok(y.down_exps_b, E) || y.down_exps_b.ne1 != m->n_expert || y.down_exps_b.nb1 != 4ull * E)) ||
-                (has(y.down_exps_s) && !f32_ok(y.down_exps_s, m->n_expert)))
+                (has(y.down_exps_s) && !f32_ok(y.down_exps_s, m->n_expert)) ||
+                (has(y.gscale_exps) && (!f32_ok(y.gscale_exps, m->n_expert) || y.gscale_exps.ne1 != 3 || y.gscale_exps.nb1 != 4ull * m->n_expert)) ||
+                ((y.gate_exps.type == QML_TENSOR_T_NVFP4 || y.up_exps.type == QML_TENSOR_T_NVFP4 || y.down_exps.type == QML_TENSOR_T_NVFP4) &&
+                 (!has(y.gscale_exps) || m->moe_act > 1 || has(y.ffn_pre_norm_2))))
                 return why_set(why, why_len, "expert weight type or shape");
             // Gemma 4: the dense FFN beside the experts, its norms, the router's input scale, the GELU gate
             if (has(y.ffn_pre_norm_2) &&
@@ -6352,6 +6368,7 @@ qml_tensor_status_t pf_g4_ffn(qml_runner * d, const qml_runner_layer_t & y, uint
         // the one-call block (the used experts' weights expanded once per pass) on the router's choice
         qml_tensor_moe_ffn_t f{};
         f.gate_type = y.gate_exps.type, f.up_type = y.up_exps.type, f.down_type = y.down_exps.type;
+        f.exp_gscale = gscale_of(y);
         f.gate = y.gate_exps.data, f.up = y.up_exps.data, f.down = y.down_exps.data;
         f.gate_nb1 = y.gate_exps.nb1, f.up_nb1 = y.up_exps.nb1, f.down_nb1 = y.down_exps.nb1;
         f.hidden = E, f.width = y.gate_exps.ne1, f.n_expert = m.n_expert, f.in = xe, f.in_nb2 = QML_CAST(size_t, E) * 4;
@@ -6920,6 +6937,7 @@ qml_tensor_status_t ffn_moe_pass(pass_t & c, uint32_t l)
             return pf_fail(d, __LINE__, r);
         qml_tensor_moe_ffn_t f{};
         f.gate_type = y.gate_exps.type, f.up_type = y.up_exps.type, f.down_type = y.down_exps.type;
+        f.exp_gscale = gscale_of(y);
         f.gate = y.gate_exps.data, f.up = y.up_exps.data, f.down = y.down_exps.data;
         f.gate_nb1 = y.gate_exps.nb1, f.up_nb1 = y.up_exps.nb1, f.down_nb1 = y.down_exps.nb1;
         f.hidden = E, f.width = y.gate_exps.ne1, f.n_expert = m.n_expert, f.in = d->pf_x, f.in_nb2 = QML_CAST(size_t, E) * 4;
@@ -6975,6 +6993,7 @@ qml_tensor_status_t ffn_moe_pass(pass_t & c, uint32_t l)
             e.exp_scale = has(y.down_exps_s) ? QML_PTR_CAST(const float *, y.down_exps_s.data) : nullptr;
             e.n_expert_groups = m.n_expert_groups, e.n_group_used = m.n_group_used;
             e.gate_type = y.gate_exps.type, e.up_type = y.up_exps.type, e.down_type = y.down_exps.type;
+            e.exp_gscale = gscale_of(y);
             e.gate = y.gate_exps.data, e.gate_nb1 = y.gate_exps.nb1, e.gate_nb2 = y.gate_exps.nb2;
             e.up = y.up_exps.data, e.up_nb1 = y.up_exps.nb1, e.up_nb2 = y.up_exps.nb2;
             e.down = y.down_exps.data, e.down_nb1 = y.down_exps.nb1, e.down_nb2 = y.down_exps.nb2;
@@ -7014,6 +7033,7 @@ qml_tensor_status_t ffn_moe_pass(pass_t & c, uint32_t l)
         return pf_fail(d, __LINE__, r);
     qml_tensor_moe_ffn_t f{};
     f.gate_type = y.gate_exps.type, f.up_type = y.up_exps.type, f.down_type = y.down_exps.type;
+    f.exp_gscale = gscale_of(y);
     f.gate = y.gate_exps.data, f.up = y.up_exps.data, f.down = y.down_exps.data;
     f.gate_nb1 = y.gate_exps.nb1, f.up_nb1 = y.up_exps.nb1, f.down_nb1 = y.down_exps.nb1;
     f.hidden = E, f.width = y.gate_exps.ne1, f.n_expert = m.n_expert, f.in = fx, f.in_nb2 = QML_CAST(size_t, E) * 4;

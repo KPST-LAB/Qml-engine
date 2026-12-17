@@ -55,6 +55,19 @@ __device__ __forceinline__ float e8m0_full(uint8_t x)
 }
 
 //------------------------------------------------------------
+//Func : e4m3_half
+//half the E4M3 (fn) scale of an NVFP4 half block (the sign bit ignored: the scales are positive), exact in fp32: as fp4_value's
+//doubled values take half the scale
+//  in: x
+// out: value
+//------------------------------------------------------------
+__device__ __forceinline__ float e4m3_half(uint8_t x)
+{
+    const uint32_t e = (x >> 3) & 15u, m = x & 7u;
+    return e ? __uint_as_float(((e + 119u) << 23) | (m << 20)) : __fmul_rn(QML_CAST(float, m), 0.0009765625f);
+}
+
+//------------------------------------------------------------
 //Func : fp4_value
 //  in: c — 4-bit E2M1 code
 // out: its value times 2 (the kvalues_fp4 table { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, ... -12 }: the block scale is halved to
@@ -200,6 +213,11 @@ template <int T> __device__ __forceinline__ float value_at(const uint8_t * blk, 
         const uint8_t b = blk[1 + (p & 15)];
         return __fmul_rn(QML_CAST(float, fp4_value(p < 16 ? (b & 0xF) : (b >> 4))), e8m0_half(blk[0]));
     }
+    case QML_TENSOR_T_NVFP4:  // { u8 s0, s1 (E4M3 scales of values 0..15 and 16..31); u8 qs[16] }: low nibbles first
+    {
+        const uint8_t b = blk[2 + (p & 15)];
+        return __fmul_rn(QML_CAST(float, fp4_value(p < 16 ? (b & 0xF) : (b >> 4))), e4m3_half(blk[p < 16 ? 0 : 1]));
+    }
     case QML_TENSOR_T_Q3_K:   // { u8 hmask[32]; u8 qs[64]; u8 scales[12]; f16 d }
     {
         const uint32_t n = p / 128, j = (p % 128) / 32, s = (p % 32) / 16, l = p % 16;
@@ -253,6 +271,7 @@ template <> struct fmt<QML_TENSOR_T_BF16> { static constexpr uint32_t bb = 2, bv
 template <> struct fmt<QML_TENSOR_T_Q4_0> { static constexpr uint32_t bb = 18, bv = 32; };
 template <> struct fmt<QML_TENSOR_T_Q8_0> { static constexpr uint32_t bb = 34, bv = 32; };
 template <> struct fmt<QML_TENSOR_T_MXFP4> { static constexpr uint32_t bb = 17, bv = 32; };
+template <> struct fmt<QML_TENSOR_T_NVFP4> { static constexpr uint32_t bb = 18, bv = 32; };
 template <> struct fmt<QML_TENSOR_T_Q3_K> { static constexpr uint32_t bb = 110, bv = QK_K; };
 template <> struct fmt<QML_TENSOR_T_Q4_K> { static constexpr uint32_t bb = 144, bv = QK_K; };
 template <> struct fmt<QML_TENSOR_T_Q5_K> { static constexpr uint32_t bb = 176, bv = QK_K; };
@@ -319,6 +338,13 @@ template <int T> __device__ __forceinline__ void decode32(const uint8_t * blk, u
 #pragma unroll
         for (int i = 0; i < 32; i++)
             v[i] = __fmul_rn(QML_CAST(float, fp4_value(i < 16 ? (blk[1 + i] & 0xF) : (blk[1 + i - 16] >> 4))), d);
+    }
+    else if constexpr (T == QML_TENSOR_T_NVFP4)
+    {
+        const float d0 = e4m3_half(blk[0]), d1 = e4m3_half(blk[1]);
+#pragma unroll
+        for (int i = 0; i < 32; i++)
+            v[i] = __fmul_rn(QML_CAST(float, fp4_value(i < 16 ? (blk[2 + i] & 0xF) : (blk[2 + i - 16] >> 4))), i < 16 ? d0 : d1);
     }
 
     else if constexpr (T == QML_TENSOR_T_IQ4_NL)
@@ -477,6 +503,17 @@ template <int T, bool G = true> __device__ __forceinline__ void decode8(const ui
         for (int i = 0; i < 8; i++)
         {
             const uint8_t b = ldx<G>(blk + 1 + (i0 & 15) + i);
+            v[i] = __fmul_rn(QML_CAST(float, fp4_value(i0 < 16 ? (b & 0xF) : (b >> 4))), d);
+        }
+    }
+    else if constexpr (T == QML_TENSOR_T_NVFP4)
+    {
+        const uint32_t i0 = p0 % 32;
+        const float d = e4m3_half(ldx<G>(blk + (i0 < 16 ? 0 : 1)));
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+        {
+            const uint8_t b = ldx<G>(blk + 2 + (i0 & 15) + i);
             v[i] = __fmul_rn(QML_CAST(float, fp4_value(i0 < 16 ? (b & 0xF) : (b >> 4))), d);
         }
     }
@@ -811,7 +848,7 @@ __device__ __forceinline__ uint32_t iq4nl_x4(uint32_t v)
 struct gw_t
 {
     uint32_t c[8];   // codes; Q4_0 / MXFP4: words 0..3 low nibbles (values 0..15), 4..7 high nibbles (16..31)
-    float a, b;      // Q8_0, Q4_0, MXFP4, Q6_K, Q3_K: a = d; Q4_K, Q5_K: a = d1, b = m1; IQ3_XXS, IQ4_XS: a = the group's scale
+    float a, b;      // Q8_0, Q4_0, MXFP4, Q6_K, Q3_K: a = d; NVFP4: a, b = the scales of values 0..15, 16..31; Q4_K, Q5_K: a = d1, b = m1; IQ3_XXS, IQ4_XS: a = the group's scale
     int ia, ib;      // Q6_K, Q3_K: the scales of values 0..15 and 16..31
 };
 
@@ -846,6 +883,24 @@ template <int T, bool G = true> __device__ __forceinline__ gw_t gdec(const uint8
     {
         ld32w2<G>(blk + 2, w.c);
         w.a = ldf16<G>(blk);
+    }
+    else if constexpr (T == QML_TENSOR_T_NVFP4)
+    {
+        // the 18-byte block (even address): the 5 aligned words around it, the two scale bytes and the 4 words of codes
+        // shifted out of them (as MXFP4's 17-byte block); low nibbles are values 0 .. 15 (scale s0), high nibbles 16 .. 31 (s1)
+        const uintptr_t ad = QML_PTR_CAST(uintptr_t, blk);
+        const uint32_t * w4 = QML_PTR_CAST(const uint32_t *, ad & ~QML_CAST(uintptr_t, 3));
+        const uint32_t sh = QML_CAST(uint32_t, ad & 3u) * 8u;
+        uint32_t wv[5];
+#pragma unroll
+        for (int i = 0; i < 5; i++)
+            wv[i] = G ? __ldg(w4 + i) : w4[i];
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+            e2m1x8(__funnelshift_rc(wv[i], wv[i + 1], sh + 16u), w.c[i], w.c[4 + i]);
+        const uint32_t sc = __funnelshift_rc(wv[0], wv[1], sh);
+        w.a = e4m3_half(QML_CAST(uint8_t, sc & 0xFFu)), w.b = e4m3_half(QML_CAST(uint8_t, (sc >> 8) & 0xFFu));
+        QML_CAST(void, p0);
     }
     else if constexpr (T == QML_TENSOR_T_Q4_0 || T == QML_TENSOR_T_MXFP4)
     {
@@ -1012,6 +1067,9 @@ template <int T> __device__ __forceinline__ float gscale(const gw_t & w, int s0,
         const float d = __fmul_rn(w.a, dx);
         return __fadd_rn(__fmul_rn(__fmul_rn(d, QML_CAST(float, w.ia)), QML_CAST(float, s0)), __fmul_rn(__fmul_rn(d, QML_CAST(float, w.ib)), QML_CAST(float, s1)));
     }
+    else if constexpr (T == QML_TENSOR_T_NVFP4)
+        // the two 16-value scales (a: values 0..15, b: 16..31)
+        return __fadd_rn(__fmul_rn(__fmul_rn(w.a, dx), QML_CAST(float, s0)), __fmul_rn(__fmul_rn(w.b, dx), QML_CAST(float, s1)));
     else if constexpr (T == QML_TENSOR_T_Q4_K || T == QML_TENSOR_T_Q5_K)
         // d1 * sum q x - m1 * sum x: sum x = xs (the group's input codes times dx)
         return __fsub_rn(__fmul_rn(__fmul_rn(w.a, dx), QML_CAST(float, s0 + s1)), __fmul_rn(w.b, xs));
