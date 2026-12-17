@@ -361,18 +361,19 @@ Section 5 shows how to see TAWT archive a long conversation and RIG bring an old
 
 The engine runs its own CUDA kernels. Kernels that use the instructions of one GPU generation are grouped in a
 *device kind* (`src/device/<kind>/`). **A build is for one GPU generation:** CMake takes it as `QML_SM`, compiles every
-library's CUDA code for that generation alone, and builds only its kind into one `libqml_device_<kind>.so`. The other
-kinds are not built. At start the engine checks that every GPU it uses is of that generation and refuses otherwise.
+library's CUDA code for that nvcc target alone, and builds the device folder of that target, `src/device/sm<QML_SM>/`,
+into one `libqml_device_sm<QML_SM>.so`. A target without kernels of its own compiles its kind's sources there (`sm86`,
+`sm87` the sm89 kind; `sm110` the sm100 kind). The other folders are not built. At start the engine checks that every GPU it uses is of that generation and refuses otherwise.
 
 | GPU generation | Example GPUs | Compute capability | `QML_SM` | CUDA target | Device kind (`.so`) |
 |---|---|---|---|---|---|
 | Blackwell (data center) | B200 | 10.0 | `100` | `sm_100a` | sm100 (`libqml_device_sm100.so`) |
 | Hopper | H200 | 9.0 | `90` | `sm_90a` | sm90 (`libqml_device_sm90.so`) |
-| Blackwell (embedded) | Jetson AGX Thor | 11.0 | `110` | `sm_110a` | sm100 (the B200 kernels) |
+| Blackwell (embedded) | Jetson AGX Thor | 11.0 | `110` | `sm_110a` | sm100 (`libqml_device_sm110.so`) |
 | Ada Lovelace | RTX 4090, RTX 4070 Laptop | 8.9 | `89` | `sm_89` | sm89 (`libqml_device_sm89.so`) |
-| Ampere (workstation) | RTX A6000, RTX 3090 | 8.6 | `86` | `sm_86` | sm89 (the same kind, Ampere instructions only) |
-| Ampere (embedded) | Jetson AGX Orin | 8.7 | `87` | `sm_87` | sm89 |
-| Pascal | TITAN Xp | 6.1 | `61` | `sm_61` | sm61 (not in the tree yet) |
+| Ampere (workstation) | RTX A6000, RTX 3090 | 8.6 | `86` | `sm_86` | sm89 (`libqml_device_sm86.so`, Ampere instructions only) |
+| Ampere (embedded) | Jetson AGX Orin | 8.7 | `87` | `sm_87` | sm89 (`libqml_device_sm87.so`) |
+| Pascal | TITAN Xp | 6.1 | `61` | `sm_61` | sm61 (`libqml_device_sm61.so`, not in the tree yet) |
 
 Notes:
 
@@ -465,7 +466,7 @@ the libraries found outside the system folders through their run path, so they r
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `QML_SM` | the compute capability `nvidia-smi` reports on the build host (one generation); none seen: the configure step stops | the GPU generation of the build: `61`, `86`, `87`, `89`, `90`, `100` (section 1.1). It sets `CMAKE_CUDA_ARCHITECTURES` (one value) and the device kind |
+| `QML_SM` | the compute capability `nvidia-smi` reports on the build host (one generation); none seen: the configure step stops | the GPU generation of the build: `61`, `86`, `87`, `89`, `90`, `100`, `110` (section 1.1). It sets `CMAKE_CUDA_ARCHITECTURES` (one value) and the device kind |
 | `CMAKE_CUDA_ARCHITECTURES` | set from `QML_SM` | given alone with one value, it gives `QML_SM` (`100`, `100a`, `90a`, `89` ...); several values stop the configure step |
 | `CMAKE_BUILD_TYPE` | `RelWithDebInfo` | `Release`, `RelWithDebInfo` or `Debug` |
 | `QML_CUDNN_ROOT` | empty | cuDNN 9 folder (with `include/` and `lib/` or `lib64/`). Empty: the `CUDNN_ROOT` environment variable, the CUDA Toolkit and the system folders are searched |
@@ -483,7 +484,7 @@ At configure time, and again at every build, CMake prints a summary and writes i
 compiler, CUDA Toolkit version, the GPU architectures, which device kinds were built, whether cuDNN was found, and the
 GPU and CPU of the build host. Check it after the first configure:
 
-- `device kinds`: the one kind of the build (`QML_SM`, its CUDA target and `.so`); it must be your GPU's (section 1.1).
+- `device kinds`: the one device folder of the build (`QML_SM`, its CUDA target, kind and `.so`); it must be your GPU's (section 1.1).
 - `cuDNN`: `found` when cuDNN, its library and the frontend headers were all found.
 - `CPU tiers`: the CPU code is built for several instruction sets (`scalar`, `sse42`, `avx2`, `avx512`); the widest one
   the running CPU supports is chosen at run time.
@@ -517,7 +518,7 @@ The engine is split into one shared library per layer. Each library links only t
 | `libqml_store_pg.so` | metadata in PostgreSQL (only when libpq was found) |
 | `libqml_tensor.so` | tensor kernels: quantized blocks, norms, RoPE, matrix multiplies, experts |
 | `libqml_attention.so` | attention over the KV pool, cuDNN SDPA, encoder attention |
-| `libqml_device_<kind>.so` | the kernels of the build's GPU generation: one of `libqml_device_sm100.so`, `libqml_device_sm90.so`, `libqml_device_sm89.so` (section 1.1) |
+| `libqml_device_sm<QML_SM>.so` | the kernels of the build's nvcc target: one of `libqml_device_sm110.so`, `libqml_device_sm100.so`, `libqml_device_sm90.so`, `libqml_device_sm89.so`, `libqml_device_sm87.so`, `libqml_device_sm86.so` (section 1.1) |
 | `libqml_runner.so` | decode steps and prefill passes of a model, layer by layer |
 | `libqml_model.so` | model files, model specs, tokenizers, chat formats |
 | `libqml_rig.so` | conversation memory search |

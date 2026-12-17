@@ -110,11 +110,14 @@ option(QML_CUDA_LINEINFO "build CUDA sources with -lineinfo" ON)
 if(QML_CUDA_LINEINFO)
     add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 endif()
-message(STATUS "qml: QML_SM ${QML_SM}: CUDA kernels for ${CMAKE_CUDA_ARCHITECTURES}, device kind ${QML_SM_KIND}")
+# the device folder of the build: one folder and one libqml_device_sm<QML_SM>.so per nvcc target (src/device/sm<QML_SM>/); a target
+# without kernels of its own compiles its kind's sources (sm86, sm87 -> sm89; sm110 -> sm100)
+set(QML_SM_DIR sm${QML_SM})
+message(STATUS "qml: QML_SM ${QML_SM}: CUDA kernels for ${CMAKE_CUDA_ARCHITECTURES}, device folder ${QML_SM_DIR} (kind ${QML_SM_KIND})")
 add_compile_definitions(QML_SM_STR="${QML_SM}")   # qml_engine_create: the generation a GPU must be of
 # the kind's generation primitives (src/device/<kind>/qml_device_kind.cuh): only the build's kind folder on the include path, so
 # the common code (src/tensor, src/engine) includes "qml_device_kind.cuh" with no __CUDA_ARCH__ branch
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/device/${QML_SM_KIND})
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/device/${QML_SM_DIR})
 
 # run from the build tree without LD_LIBRARY_PATH: every external library found outside the system paths (micromamba
 # environments on the B200 / H200 hosts)

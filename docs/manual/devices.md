@@ -25,16 +25,17 @@ Values are the vendors' specifications unless marked as measured.
 ## 2. Build per device
 
 Each build compiles the GPU kernels for one GPU generation, given by `QML_SM` (see [install.md](install.md)), and makes
-one device library `libqml_device_<kind>.so`. An engine refuses a GPU of another generation.
+one device library `libqml_device_sm<QML_SM>.so` from `src/device/sm<QML_SM>/` (its own kernels or its kind's). An engine
+refuses a GPU of another generation.
 
 | Device | `QML_SM` | Device kind (library) | Notes |
 |---|---|---|---|
-| B200 | 100 | `sm100` | tensor memory (tcgen05) and cluster kernels |
-| H200 | 90 | `sm90` | |
-| RTX A6000 | 86 | `sm89` | |
-| RTX 4090, RTX 4070 Laptop | 89 | `sm89` | |
-| Jetson AGX Thor | 110 | `sm100` | `sm_110a`; aarch64 host; the cuDNN frontend of the Jetson packages has no graph API: give newer headers (1.15 used) by `-DQML_CUDNN_FE_DIR` |
-| Jetson AGX Orin | 87 | `sm89` | aarch64 host: the CPU tier `armv8` (CRC-32C with CRC32 / PMULL); cuDNN frontend headers given by `-DQML_CUDNN_FE_DIR`; the sm89 GPU table (the next token chosen on the GPU) |
+| B200 | 100 | `sm100` (`libqml_device_sm100.so`) | tensor memory (tcgen05) and cluster kernels |
+| H200 | 90 | `sm90` (`libqml_device_sm90.so`) | |
+| RTX A6000 | 86 | `sm89` (`libqml_device_sm86.so`) | |
+| RTX 4090, RTX 4070 Laptop | 89 | `sm89` (`libqml_device_sm89.so`) | |
+| Jetson AGX Thor | 110 | `sm100` (`libqml_device_sm110.so`) | `sm_110a`; aarch64 host; the cuDNN frontend of the Jetson packages has no graph API: give newer headers (1.15 used) by `-DQML_CUDNN_FE_DIR` |
+| Jetson AGX Orin | 87 | `sm89` (`libqml_device_sm87.so`) | aarch64 host: the CPU tier `armv8` (CRC-32C with CRC32 / PMULL); cuDNN frontend headers given by `-DQML_CUDNN_FE_DIR`; the sm89 GPU table (the next token chosen on the GPU) |
 
 ## 3. Models and options that fit
 
