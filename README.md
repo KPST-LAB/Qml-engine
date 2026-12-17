@@ -11,7 +11,7 @@ multi-tenant workloads** — LLM, VLM, VLA and generation models behind an OpenA
 ## Status
 
 - Manuals: [`docs/manual/`](docs/manual/README.md)
-- Devices: tested on NVIDIA B200, H200, RTX A6000, RTX 4090, RTX 4070 Laptop, Jetson AGX Orin; in progress: A100, RTX 3080, V100, TITAN Xp (section 3)
+- Devices: tested on NVIDIA B200, H200, RTX A6000, RTX 4090, RTX 4070 Laptop, Jetson AGX Orin, Jetson AGX Thor; in progress: A100, RTX 3080, V100, TITAN Xp (section 3)
 - Security: verified on every device and store (2026-12-16) — [`docs/manual/security.md`](docs/manual/security.md)
 - Web UI: the engine's own (sign-up with administrator approval, personal API keys); QMLV-STUDIO video tool: ready
 - License: AGPL-3.0-only or a commercial license ([LICENSE](LICENSE), [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md))
@@ -72,6 +72,7 @@ One build per GPU generation (`QML_SM`). Hardware details and options per device
 | RTX 4090 | 89 | 24 GB | Qwen4-35B-A3B, Qwen3.5-35B-A3B, Gemma 4 E2B, GLM-4.7-Flash, gpt-oss-20b, Llama, Mistral and smaller Qwen models |
 | RTX 4070 Laptop | 89 | 8 GB | Qwen4-35B-A3B, Qwen3-30B-A3B |
 | Jetson AGX Orin 32 GB | 87 | 32 GB shared | Qwen4-35B-A3B |
+| Jetson AGX Thor | 110 | 128 GB shared | Qwen4-35B-A3B |
 
 In progress: A100, RTX 3080, V100, TITAN Xp. Inputs: text, images and video into the same session.
 
@@ -92,6 +93,7 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | RTX 4090 | Qwen4-35B-A3B Q8_0 (38 GB on 24 GB) | 9.00 ms (111 tok/s) | 8: 140.6 tok/s | |
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | 31 tok/s English, 38 tok/s Korean | | |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | 27.0 ms (37 tok/s) | | |
+| Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s | |
 
 ## 4. Web UI, QMLV-STUDIO and generation
 

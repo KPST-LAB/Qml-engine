@@ -676,6 +676,7 @@ enum
 enum
 {
     QML_TENSOR_T_IQ3_XXS = 18,   // 256 values in 98 bytes: d f16, 8-bit grid indices (4 magnitudes each), per 32 values signs and a 4-bit scale
+    QML_TENSOR_T_IQ3_S = 21,     // 256 values in 110 bytes: d f16, 9-bit grid indices (4 magnitudes each), a sign bit per value, a 4-bit scale per 32 values
     QML_TENSOR_T_IQ4_XS = 23,    // 256 values in 136 bytes: d f16, 6-bit scales per 32 values, 4-bit indices into 16 non-uniform levels
     QML_TENSOR_T_IQ4_NL = 20     // 32 values in 18 bytes: d f16, 4-bit indices into IQ4_XS's 16 levels (Q4_0's
                                  // layout); qml_tensor_embed_rows only (unsloth Qwen4 UD-Q4_K_XL token_embd)
@@ -713,7 +714,7 @@ QML_API int qml_tensor_dequant_block(int type, uint32_t * bytes, uint32_t * valu
 //------------------------------------------------------------
 //Func : qml_tensor_dequant_experts_block
 //  in: type — QML_TENSOR_T_*; bytes, values (out, may be NULL)
-// out: 1 when qml_tensor_dequant_bf16_experts / _at take the type: qml_tensor_dequant_block's types and IQ3_XXS, IQ4_XS
+// out: 1 when qml_tensor_dequant_bf16_experts / _at take the type: qml_tensor_dequant_block's types and IQ3_XXS, IQ3_S, IQ4_XS
 //------------------------------------------------------------
 QML_API int qml_tensor_dequant_experts_block(int type, uint32_t * bytes, uint32_t * values);
 

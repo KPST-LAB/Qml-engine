@@ -2325,6 +2325,7 @@ template <int T> void launch_dn_part(const qml_tensor_moe_dec_t & p, const ws_t 
     case QML_TENSOR_T_Q6_K: call(QML_TENSOR_T_Q6_K); break;       \
     case QML_TENSOR_T_Q3_KR: call(QML_TENSOR_T_Q3_KR); break;     \
     case QML_TENSOR_T_IQ3_XXS: call(QML_TENSOR_T_IQ3_XXS); break; \
+    case QML_TENSOR_T_IQ3_S: call(QML_TENSOR_T_IQ3_S); break;     \
     case QML_TENSOR_T_IQ4_XS: call(QML_TENSOR_T_IQ4_XS); break;   \
     default: break;                                       \
     }

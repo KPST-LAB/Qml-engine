@@ -76,7 +76,7 @@ __global__ void dequant32_k(const uint8_t * src, size_t nb1, uint32_t groups, ui
         const uint32_t r = g / k32, c = (g - r * k32) * 32;
         const uint8_t * blk = src_row(src, nb1, order, per, r, slot, pool, pnb2, stg) + QML_CAST(size_t, c / fmt<T>::bv) * fmt<T>::bb;
         float v[32];
-        if constexpr (T == QML_TENSOR_T_IQ3_XXS || T == QML_TENSOR_T_IQ4_XS)
+        if constexpr (T == QML_TENSOR_T_IQ3_XXS || T == QML_TENSOR_T_IQ3_S || T == QML_TENSOR_T_IQ4_XS)
         {
             // the group's int8 codes times its scale (gdec, the decode kernels' own reading; ggml dequantize_row_iq3_xxs /
             // _iq4_xs: the same product)
@@ -172,6 +172,7 @@ qml_tensor_status_t launch(int type, const void * src, size_t nb1, uint64_t rows
         case QML_TENSOR_T_Q5_K: dequant32_k<QML_TENSOR_T_Q5_K><<<grid, 128, 0, st>>>(s, nb1, g, k32, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
         case QML_TENSOR_T_Q6_K: dequant32_k<QML_TENSOR_T_Q6_K><<<grid, 128, 0, st>>>(s, nb1, g, k32, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
         case QML_TENSOR_T_IQ3_XXS: dequant32_k<QML_TENSOR_T_IQ3_XXS><<<grid, 128, 0, st>>>(s, nb1, g, k32, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
+        case QML_TENSOR_T_IQ3_S: dequant32_k<QML_TENSOR_T_IQ3_S><<<grid, 128, 0, st>>>(s, nb1, g, k32, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
         case QML_TENSOR_T_IQ4_XS: dequant32_k<QML_TENSOR_T_IQ4_XS><<<grid, 128, 0, st>>>(s, nb1, g, k32, order, per, dper, drow0, d, slot, pl, pnb2, sg); break;
         default: return QML_TENSOR_E_ARG;
         }
@@ -248,15 +249,15 @@ qml_tensor_status_t qml_tensor_dequant_bf16(int type, const void * src, size_t n
 //------------------------------------------------------------
 //Func : qml_tensor_dequant_experts_block
 //  in: type; bytes, values (out, may be NULL)
-// out: 1 when qml_tensor_dequant_bf16_experts takes the type: qml_tensor_dequant_block's types and IQ3_XXS, IQ4_XS (whole
+// out: 1 when qml_tensor_dequant_bf16_experts takes the type: qml_tensor_dequant_block's types and IQ3_XXS, IQ3_S, IQ4_XS (whole
 //      groups of 32 values)
 //------------------------------------------------------------
 int qml_tensor_dequant_experts_block(int type, uint32_t * bytes, uint32_t * values)
 {
-    if (type == QML_TENSOR_T_IQ3_XXS || type == QML_TENSOR_T_IQ4_XS)
+    if (type == QML_TENSOR_T_IQ3_XXS || type == QML_TENSOR_T_IQ3_S || type == QML_TENSOR_T_IQ4_XS)
     {
         if (bytes)
-            *bytes = type == QML_TENSOR_T_IQ3_XXS ? 98 : 136;
+            *bytes = type == QML_TENSOR_T_IQ3_XXS ? 98 : type == QML_TENSOR_T_IQ3_S ? 110 : 136;
         if (values)
             *values = QK_K;
         return 1;

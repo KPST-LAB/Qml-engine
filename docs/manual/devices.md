@@ -96,6 +96,7 @@ by the time until the last one ends. Temperature 0 unless named; the engine runs
 | RTX 4090 | Qwen4-35B-A3B Q8_0 | `--slots 1 --ctx 4096 --expert-host on --ple-host file` | 1 user, 400-token answer, thinking off | 2026-12-16 |
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | `--slots 1 --ctx 4096 --expert-host lend --ple-host file --batch 256 --prefill-batch 1024` | 1 user, 256-token answers in English and Korean | 2026-12-16 |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | section 4 | 1 user, 256-token answers | 2026-12-16 |
+| Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | RIG off (`--embed-model none`); 8 users: `--slots 8 --ctx 4096`; all weights in the shared memory | 1 user, 400-token answers (the range of runs at different times); 8 users, 256-token answers | 2026-12-17 |
 
 With the model's own sampling (temperature 1.0 and its top_p / top_k) one user decodes 0.2-0.3 ms a token slower on
 the GPUs above (the token is chosen on the GPU). Models whose defaults give no top_k (Amazon Ergo: top_p 0.99, top_k 0)

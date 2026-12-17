@@ -738,6 +738,7 @@ __device__ __forceinline__ void block_shape(int type, uint32_t & bb, uint32_t & 
     case QML_TENSOR_T_Q5_K: bb = fmt<QML_TENSOR_T_Q5_K>::bb, bv = fmt<QML_TENSOR_T_Q5_K>::bv; break;
     case QML_TENSOR_T_Q3_KR: bb = fmt<QML_TENSOR_T_Q3_KR>::bb, bv = fmt<QML_TENSOR_T_Q3_KR>::bv; break;
     case QML_TENSOR_T_IQ3_XXS: bb = fmt<QML_TENSOR_T_IQ3_XXS>::bb, bv = fmt<QML_TENSOR_T_IQ3_XXS>::bv; break;
+    case QML_TENSOR_T_IQ3_S: bb = fmt<QML_TENSOR_T_IQ3_S>::bb, bv = fmt<QML_TENSOR_T_IQ3_S>::bv; break;
     case QML_TENSOR_T_IQ4_XS: bb = fmt<QML_TENSOR_T_IQ4_XS>::bb, bv = fmt<QML_TENSOR_T_IQ4_XS>::bv; break;
     default: bb = fmt<QML_TENSOR_T_Q6_K>::bb, bv = fmt<QML_TENSOR_T_Q6_K>::bv; break;
     }
@@ -778,6 +779,7 @@ __global__ void __launch_bounds__(128) mvq3_k(mv3_t c, uint32_t s0, uint32_t ns)
         QML_MVQ3_T(QML_TENSOR_T_Q6_K)
         QML_MVQ3_T(QML_TENSOR_T_Q3_KR)
         QML_MVQ3_T(QML_TENSOR_T_IQ3_XXS)
+        QML_MVQ3_T(QML_TENSOR_T_IQ3_S)
         QML_MVQ3_T(QML_TENSOR_T_IQ4_XS)
     default:
         break;
@@ -2053,6 +2055,7 @@ qml_tensor_status_t qml_tensor_matvec(const qml_tensor_mv_t * p, cudaStream_t st
         case QML_TENSOR_T_Q6_K: launch_q<QML_TENSOR_T_Q6_K>(*p, st); break;
         case QML_TENSOR_T_Q3_KR: launch_q<QML_TENSOR_T_Q3_KR>(*p, st); break;
         case QML_TENSOR_T_IQ3_XXS: launch_q<QML_TENSOR_T_IQ3_XXS>(*p, st); break;
+        case QML_TENSOR_T_IQ3_S: launch_q<QML_TENSOR_T_IQ3_S>(*p, st); break;
         case QML_TENSOR_T_IQ4_XS: launch_q<QML_TENSOR_T_IQ4_XS>(*p, st); break;
         default: return QML_TENSOR_E_ARG;
         }

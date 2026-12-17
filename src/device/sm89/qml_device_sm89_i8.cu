@@ -341,6 +341,7 @@ extern "C" qml_tensor_status_t sm89_i8_gemm(const qml_device_i8_gemm_t * g, cuda
     case QML_TENSOR_T_Q5_K: return gemm_launch<QML_TENSOR_T_Q5_K>(g, st);
     case QML_TENSOR_T_Q6_K: return gemm_launch<QML_TENSOR_T_Q6_K>(g, st);
     case QML_TENSOR_T_IQ3_XXS: return gemm_launch<QML_TENSOR_T_IQ3_XXS>(g, st);
+    case QML_TENSOR_T_IQ3_S: return gemm_launch<QML_TENSOR_T_IQ3_S>(g, st);
     case QML_TENSOR_T_IQ4_XS: return gemm_launch<QML_TENSOR_T_IQ4_XS>(g, st);
     default: return gemm_launch<QML_TENSOR_T_Q3_K>(g, st);
     }
@@ -349,7 +350,7 @@ extern "C" qml_tensor_status_t sm89_i8_gemm(const qml_device_i8_gemm_t * g, cuda
 //------------------------------------------------------------
 //Func : sm89_i8_group_supported
 //  in: w_type; n_rows — rows of one matrix; K
-// out: 1 when sm89_i8_group_gemm takes the shape (compute capability 8.9 or 8.6; Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ3_XXS, IQ4_XS;
+// out: 1 when sm89_i8_group_gemm takes the shape (compute capability 8.9 or 8.6; Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ3_XXS, IQ3_S, IQ4_XS;
 //      rows a multiple of 64, K of 256)
 //------------------------------------------------------------
 extern "C" int sm89_i8_group_supported(int w_type, uint32_t n_rows, uint32_t K)
@@ -360,7 +361,7 @@ extern "C" int sm89_i8_group_supported(int w_type, uint32_t n_rows, uint32_t K)
                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && (minor == 9 || minor == 6);
     }();
     const bool type_ok = w_type == QML_TENSOR_T_Q8_0 || w_type == QML_TENSOR_T_Q4_0 || w_type == QML_TENSOR_T_Q4_K || w_type == QML_TENSOR_T_Q5_K ||
-                         w_type == QML_TENSOR_T_Q6_K || w_type == QML_TENSOR_T_Q3_K || w_type == QML_TENSOR_T_IQ3_XXS || w_type == QML_TENSOR_T_IQ4_XS;
+                         w_type == QML_TENSOR_T_Q6_K || w_type == QML_TENSOR_T_Q3_K || w_type == QML_TENSOR_T_IQ3_XXS || w_type == QML_TENSOR_T_IQ3_S || w_type == QML_TENSOR_T_IQ4_XS;
     return cc89 && type_ok && n_rows && K && n_rows % k_wm == 0 && K % 256 == 0 ? 1 : 0;
 }
 
@@ -385,6 +386,7 @@ extern "C" qml_tensor_status_t sm89_i8_group_gemm(const qml_device_i8_group_t * 
     case QML_TENSOR_T_Q5_K: return group_launch<QML_TENSOR_T_Q5_K>(g, st);
     case QML_TENSOR_T_Q6_K: return group_launch<QML_TENSOR_T_Q6_K>(g, st);
     case QML_TENSOR_T_IQ3_XXS: return group_launch<QML_TENSOR_T_IQ3_XXS>(g, st);
+    case QML_TENSOR_T_IQ3_S: return group_launch<QML_TENSOR_T_IQ3_S>(g, st);
     case QML_TENSOR_T_IQ4_XS: return group_launch<QML_TENSOR_T_IQ4_XS>(g, st);
     default: return group_launch<QML_TENSOR_T_Q3_K>(g, st);
     }
