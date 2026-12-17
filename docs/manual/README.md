@@ -1,6 +1,6 @@
 <!--
 SPDX-License-Identifier: AGPL-3.0-only
-Copyright (c) 2026 Korea Platform Service Technology Co., Inc. All rights reserved.
+Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 -->
 # qml-engine manuals
 
@@ -32,6 +32,5 @@ How to build, run and use qml-engine, one document a feature. The full API refer
 | Run a model larger than GPU memory | [convert.md](convert.md), [multi-gpu.md](multi-gpu.md) |
 | Let the model call tools (weather, web search, documents) | [tools.md](tools.md) |
 | Generate images, video or music | [generation.md](generation.md) |
-
 | Keep stored conversations encrypted | [security.md](security.md), [storage.md](storage.md) |
 | Pick options for your GPU | [devices.md](devices.md) |

@@ -4,7 +4,7 @@ info:
   version: "1"
   description: |
     HTTP API of the QML Native Engine server (qml_serve). Routes and permissions are defined in
-    src/server/qml_api.h; docs/API.md explains the flows of a chat app and an admin console.
+    src/server/qml_api.h; docs/manual/api.md explains the flows of a chat app and an admin console.
 
     Two parts:
     - **OpenAI-compatible** (tag `openai`): standard OpenAI clients work unchanged; QML adds optional
@@ -13,7 +13,7 @@ info:
       has no place for.
 
     Every answer carries `X-QML-API-Version` (this document's `info.version`). Errors are OpenAI-shaped
-    (`Error`). Authentication (docs/AUTH.md): `Authorization: Bearer <API key or JWT>`, or signed gateway
+    (`Error`). Authentication (docs/manual/accounts.md): `Authorization: Bearer <API key or JWT>`, or signed gateway
     headers. Browsers of another origin need `qml_serve --cors-origin`.
 
     This document is served by qml_serve itself without authentication: `GET /openapi.yaml`, the same as JSON at
@@ -61,13 +61,13 @@ tags:
   - name: sessions
     description: the caller's chats (sessions)
   - name: knowledge
-    description: reference data for retrieval (docs/KNOWLEDGE.md)
+    description: reference data for retrieval (docs/manual/memory.md)
   - name: train-expert
-    description: work records (sensing, actions, judgments, expert notes) for training data (docs/TRAIN-EXPERT.md); on with qml_serve --train-expert-dir, else 501
+    description: work records (sensing, actions, judgments, expert notes) for training data (docs/manual/storage.md); on with qml_serve --train-expert-dir, else 501
   - name: tenants
     description: tenant administration
   - name: shared-sessions
-    description: shared sessions of participants (user, agent) that share posted records (docs/SHARED_SESSIONS.md)
+    description: shared sessions of participants (user, agent) that share posted records (docs/manual/api.md)
   - name: operations
   - name: admin
     description: engine administration by qml-os (root and service principals)
@@ -303,7 +303,7 @@ paths:
                   type: string
                   x-qml-status: implemented
                   description: >-
-                    QML extension, only on a server started with --router-store DIR (test/engine_share/PLAN.md 3.1): the
+                    QML extension, only on a server started with --router-store DIR: the
                     router store's session (its qml_token_log, shared by llama.cpp, vLLM and SGLang). The engine's own
                     session of that id is brought to the router's token log (back to their common start, the rest
                     computed), the prompt's tokens are appended without a chat template, and the new tokens (prompt and
@@ -551,7 +551,7 @@ paths:
         every_turn searches on every turn; on_match only on turns whose user text contains one of match (case-insensitive);
         off never. Kept with the session (across restarts) and removed with it. A session that runs operations (an
         executor's step reports, a robot's work log) sets on_match with the words of its recall questions, so its
-        repeated reports do not bring back old reports with their old answers (docs/VLA-MEMORY-SCENARIOS.md).
+        repeated reports do not bring back old reports with their old answers.
       requestBody:
         required: true
         content:
@@ -584,7 +584,7 @@ paths:
       - {$ref: "#/components/parameters/SessionId"}
     get:
       tags: [sessions]
-      summary: one page of the chat's messages (test/conv_pages/PLAN.md)
+      summary: one page of the chat's messages
       x-qml-status: implemented
       x-qml-owner: qml-engine
       x-qml-caller: web UI (conversation view, scrolling up)
@@ -734,7 +734,7 @@ paths:
       x-qml-owner: qml-engine
       x-qml-caller: web UI (move a conversation into another chat), qml-os agents
       description: >-
-        test/kv_transfer/PLAN.md. The KV rows the source session already computed for the chosen turns are copied to
+        The KV rows the source session already computed for the chosen turns are copied to
         the end of this session and their K rotated to the new positions (V is position free); the tokens join this
         session's log without being computed again. The imported KV carries what the source conversation said before
         those turns. The session is captured afterwards, so a restore gives the imported KV back. Both sessions must be
@@ -1134,8 +1134,8 @@ paths:
       - {$ref: "#/components/parameters/TenantQuery"}
     post:
       tags: [knowledge]
-      summary: propose turns of one's own chat as records of a task collection (docs/KNOWLEDGE-PROMOTE.md)
-      x-qml-status: defined (not implemented; docs/API-CHANGES.md 2026-10-27)
+      summary: propose turns of one's own chat as records of a task collection (docs/manual/memory.md)
+      x-qml-status: defined (not implemented)
       x-qml-owner: qml-engine
       x-qml-caller: web UI, qml-os
       description: >-
@@ -1166,7 +1166,7 @@ paths:
     get:
       tags: [knowledge]
       summary: proposals the caller may see (own proposals; a collection's for its writers; the tenant's for TENANT)
-      x-qml-status: defined (not implemented; docs/API-CHANGES.md 2026-10-27)
+      x-qml-status: defined (not implemented)
       x-qml-owner: qml-engine
       x-qml-caller: web UI (review list), qml-os
       description: Without the snapshot and text (GET /promotions/{pid} has them). Newest first.
@@ -1193,7 +1193,7 @@ paths:
     get:
       tags: [knowledge]
       summary: one proposal with its snapshot and text (proposer, the collection's writers, TENANT, ROOT)
-      x-qml-status: defined (not implemented; docs/API-CHANGES.md 2026-10-27)
+      x-qml-status: defined (not implemented)
       x-qml-owner: qml-engine
       x-qml-caller: web UI, qml-os
       responses:
@@ -1206,7 +1206,7 @@ paths:
     delete:
       tags: [knowledge]
       summary: withdraw one's own pending proposal (state withdrawn)
-      x-qml-status: defined (not implemented; docs/API-CHANGES.md 2026-10-27)
+      x-qml-status: defined (not implemented)
       x-qml-owner: qml-engine
       x-qml-caller: web UI
       description: Only the proposer, only while pending (else 409); allowed after the proposer left the collection.
@@ -1223,7 +1223,7 @@ paths:
     post:
       tags: [knowledge]
       summary: approve a pending proposal; its text (or the reviewer's edit) becomes records of the collection
-      x-qml-status: defined (not implemented; docs/API-CHANGES.md 2026-10-27)
+      x-qml-status: defined (not implemented)
       x-qml-owner: qml-engine
       x-qml-caller: web UI (review), qml-os approval flow
       description: >-
@@ -1261,7 +1261,7 @@ paths:
     post:
       tags: [knowledge]
       summary: reject a pending proposal with a reason (the collection's writers)
-      x-qml-status: defined (not implemented; docs/API-CHANGES.md 2026-10-27)
+      x-qml-status: defined (not implemented)
       x-qml-owner: qml-engine
       x-qml-caller: web UI (review), qml-os approval flow
       requestBody:
@@ -1801,7 +1801,7 @@ paths:
       x-qml-caller: web UI (file library screen)
       description: >-
         Only the fields sent change. A tenant file needs write permission (tenant administrator or a member with write).
-        The change goes to /v1/qml/attachments/log. test/attach_library/PLAN.md.
+        The change goes to /v1/qml/attachments/log.
       requestBody:
         content:
           application/json:
@@ -1896,7 +1896,7 @@ paths:
         its text is in pieces with vectors in a reference collection "f-<16 hex>" (the owner's USER collection; for a
         tenant file a collection of the tenant, used only through the file's permissions); a chat
         that chooses the file (request attachments, chat settings attachments) gets the pieces relevant to each question
-        for that turn only, as reference data (docs/KNOWLEDGE.md), apart from RIG. empty: no text in the file.
+        for that turn only, as reference data (docs/manual/memory.md), apart from RIG. empty: no text in the file.
       responses:
         "200":
           description: attachment
@@ -2443,7 +2443,7 @@ paths:
     get:
       tags: [operations]
       summary: the engine's current load (for a router choosing among engines)
-      x-qml-status: implemented (docs/API-CHANGES.md)
+      x-qml-status: implemented
       x-qml-owner: qml-engine
       x-qml-caller: qml-router
       description: >-
@@ -2464,7 +2464,7 @@ paths:
     get:
       tags: [operations]
       summary: the machine and the process this engine runs on, with five minutes of samples (for a monitor screen)
-      x-qml-status: implemented (docs/API-CHANGES.md)
+      x-qml-status: implemented
       x-qml-owner: qml-engine
       x-qml-caller: web UI (ui/), operators
       description: >-
@@ -2550,7 +2550,7 @@ paths:
     get:
       tags: [operations]
       summary: the engine's environment switches (QML_*) with their current values
-      x-qml-status: implemented (docs/API-CHANGES.md)
+      x-qml-status: implemented
       x-qml-owner: qml-engine
       x-qml-caller: operators, qml-router
       description: >-
@@ -2581,12 +2581,12 @@ paths:
     get:
       tags: [admin]
       summary: the model pin set and the check of the open model (root and service principals)
-      x-qml-status: defined (not implemented; docs/API-CHANGES.md 2026-10-22)
+      x-qml-status: defined (not implemented)
       x-qml-owner: qml-engine
       x-qml-caller: qml-os
       description: >-
-        Model file integrity (docs/SECURITY.md, weight and model files). A pin names a model id and the root hash its
-        files must have (ModelPin; root hash defined in docs/API.md, model pins). qml-os makes and keeps the pins and
+        Model file integrity (docs/manual/security.md). A pin names a model id and the root hash its
+        files must have (ModelPin; root hash defined in docs/manual/api.md). qml-os makes and keeps the pins and
         sends them here; the engine stores the set in its meta store and checks the model files against it when it opens
         a model. Without pins (or mode off) models open as before. Callers: root and service principals authenticated by
         jwt or gateway signature; a request authenticated by an API key alone is refused (403), since key mode takes the
@@ -2601,7 +2601,7 @@ paths:
     put:
       tags: [admin]
       summary: replace the pin set at the version read (409 when it moved)
-      x-qml-status: defined (not implemented; docs/API-CHANGES.md 2026-10-22)
+      x-qml-status: defined (not implemented)
       x-qml-owner: qml-engine
       x-qml-caller: qml-os
       description: >-
@@ -2632,7 +2632,7 @@ paths:
     post:
       tags: [admin]
       summary: hash the open model's files again now (a background job)
-      x-qml-status: defined (not implemented; docs/API-CHANGES.md 2026-10-22)
+      x-qml-status: defined (not implemented)
       x-qml-owner: qml-engine
       x-qml-caller: qml-os
       description: >-
@@ -2654,7 +2654,7 @@ paths:
     get:
       tags: [admin]
       summary: progress and result of a verify job
-      x-qml-status: defined (not implemented; docs/API-CHANGES.md 2026-10-22)
+      x-qml-status: defined (not implemented)
       x-qml-owner: qml-engine
       x-qml-caller: qml-os
       responses:
@@ -2688,7 +2688,7 @@ paths:
                         id: {type: string}
                         request_id: {type: string}
                         run: {type: string}
-                        client: {type: string, description: "the request's qml.client as name/version (\"\" = none; docs/QML-CLIENT.md, 2026-10-31)"}
+                        client: {type: string, description: "the request's qml.client as name/version (\"\" = none)"}
                         tenant: {type: string}
                         user: {type: string}
                         agent: {type: string}
@@ -2718,7 +2718,7 @@ paths:
   /v1/qml/mcp-connections:
     get:
       tags: [operations]
-      summary: the tenant's admin connections to remote MCP servers (docs/TOOLS.md 4.6)
+      summary: the tenant's admin connections to remote MCP servers (docs/manual/tools.md)
       description: >-
         Each item is OpenAI's MCP tool object with access. The key is never returned ("authorization": "set" when one is
         kept). Tenant administrator or root (?tenant=); on a one-local-user server the caller.
@@ -2929,7 +2929,7 @@ paths:
       summary: whether the loaded model is a VLA (vision-language-action) model, and its action settings
       x-qml-owner: qml-engine
       description: >-
-        docs/VLA.md. vla false when the model has no vision backbone and action head (OpenVLA, ECoT, OpenVLA-OFT so far).
+        vla false when the model has no vision backbone and action head (OpenVLA, ECoT, OpenVLA-OFT so far).
       responses:
         "200":
           description: VLA settings
@@ -2958,7 +2958,7 @@ paths:
       x-qml-owner: qml-engine
       x-qml-caller: robot clients, simulators (LIBERO), qml-os agents
       description: >-
-        docs/VLA.md. The image goes through the model's vision encoders and projector on the engine's own kernels; its 256
+        The image goes through the model's vision encoders and projector on the engine's own kernels; its 256
         rows take the place of image positions after BOS in the prompt "In: What action should the robot take to
         {instruction}?\nOut:", the language model draws 7 tokens greedily, and each becomes the center of its bin in
         [-1, 1], scaled back with the dataset statistics (q01 / q99; dimensions whose mask is false stay as they are). No
@@ -2968,7 +2968,7 @@ paths:
         instruction lower-cased) and token 29871, chunk x 7 empty action rows and the stop token run as one pass in which every
         row attends all rows; the action head turns the last hidden state of those rows into chunk actions (actions; action
         is the first). The client gives the images as the policy saw them in training (OFT LIBERO: 224 x 224 after its resize
-        and center crop). Flow matching policies (kind flow, added 2026-10-30, docs/VLA.md section 7): the images (one per
+        and center crop). Flow matching policies (kind flow, added 2026-10-30): the images (one per
         camera, in the policy's order, as lerobot gives them: LIBERO frames flipped 180 degrees), the instruction and the
         robot state go through the policy's vision, language model and action expert, 10 Euler steps from noise; the chunk is
         scaled back with the action mean / std. The noise comes from seed (the same seed gives the same chunk).
@@ -3062,7 +3062,7 @@ components:
     bearer:
       type: http
       scheme: bearer
-      description: "API key (qml_serve --auth key) or JWT (--auth jwt); a gateway (--auth gateway) signs X-QML-* headers instead (docs/AUTH.md). Several modes at once (--auth key,gateway): the request's form picks one mode (X-QML-Signature = gateway, a JWT-shaped bearer (two dots, base64url, starting eyJ) = jwt, any other bearer = key) and a failure is 401 without trying another (docs/AUTH.md 8)"
+      description: "API key (qml_serve --auth key) or JWT (--auth jwt); a gateway (--auth gateway) signs X-QML-* headers instead (docs/manual/accounts.md). Several modes at once (--auth key,gateway): the request's form picks one mode (X-QML-Signature = gateway, a JWT-shaped bearer (two dots, base64url, starting eyJ) = jwt, any other bearer = key) and a failure is 401 without trying another (docs/manual/accounts.md)"
     user:
       type: apiKey
       in: header
@@ -3300,9 +3300,9 @@ components:
             (2026-10-11; before, every session said medium). Other templates: ignored
         qml:
           type: object
-          x-qml-status: implemented (docs/API-CHANGES.md 2026-10-31)
+          x-qml-status: implemented
           description: >-
-            QML-only request extensions in one object (docs/QML-CLIENT.md): client {name, version} declares a QML client
+            QML-only request extensions in one object: client {name, version} declares a QML client
             (changes nothing, shown in logs and /v1/qml/requests); the other members are the QML-only fields of this
             schema under the same names (session_id, chat_id, rig, recall_range, knowledge, attachments,
             shared_session_id, shared_kind, collab_inputs, server_tools, encrypt, priority as a string), block_char_china and block_char_other. The top-level
@@ -3317,7 +3317,7 @@ components:
                 version: {type: string, maxLength: 32}
             block_char_china:
               type: boolean
-              x-qml-status: implemented (docs/API-CHANGES.md 2026-12-09)
+              x-qml-status: implemented
               description: >-
                 true: tokens holding a Han ideograph (U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+20000-323AF) or kana
                 (U+3041-30FF but U+30FB, U+31F0-31FF, U+FF66-FF9F, U+1AFF0-1B16F; since 2026-12-10), or ending in the first
@@ -3329,7 +3329,7 @@ components:
                 both otherwise). Also /v1/completions
             block_char_other:
               type: boolean
-              x-qml-status: implemented (docs/API-CHANGES.md 2026-12-11)
+              x-qml-status: implemented
               description: >-
                 true: tokens holding a letter of a script other than Hangul, Latin (with its extensions and Vietnamese),
                 Greek and the Han / kana of block_char_china (Cyrillic, Arabic / Persian, Hebrew, Syriac, Thaana, the Indic
@@ -3342,9 +3342,9 @@ components:
         session_id: {type: string, description: "QML extension: continue this session, send only the new message"}
         recall_range:
           type: object
-          x-qml-status: implemented (docs/API-CHANGES.md 2026-10-30)
+          x-qml-status: implemented
           description: >-
-            QML extension (docs/OUTCOME-LEARNING.md): with session_id, the session's exchanges whose requests came in within
+            QML extension: with session_id, the session's exchanges whose requests came in within
             [from_ms, to_ms) (Unix milliseconds, the end left out) go in front of the question as they were, oldest first, before the turns
             RIG finds and whatever the session's RIG policy. Exchanges still in the context and repeats are left out; no
             time or range text is added. Found through the RIG index (none on a server without an embedding model or
@@ -3360,9 +3360,9 @@ components:
           type: array
           items: {type: string}
           description: >-
-            QML extension (test/attach_library/PLAN.md): files chosen for this turn by id (the caller's own). Their
+            QML extension: files chosen for this turn by id (the caller's own). Their
             reference index (RAG) joins the turn's reference data: the pieces relevant to the question go in for this
-            turn only (docs/KNOWLEDGE.md), apart from RIG; a file not indexed yet is queued and joins from a later
+            turn only (docs/manual/memory.md), apart from RIG; a file not indexed yet is queued and joins from a later
             question. qml__read_attachment is offered for the whole file. No bytes are sent.
           x-qml-status: implemented
         shared_session_id: {type: string, description: "QML extension (or X-QML-Shared-Session): the shared session whose records this session has not received go in front of the question; the caller must take part"}
@@ -3662,7 +3662,7 @@ components:
         user: {type: string}
         agent: {type: string}
         role: {type: string, enum: [user, tenant, service, root]}
-        auth_used: {type: string, enum: [key, jwt, gateway], description: "the mode that authenticated this request (docs/AUTH.md 8)"}
+        auth_used: {type: string, enum: [key, jwt, gateway], description: "the mode that authenticated this request (docs/manual/accounts.md)"}
         can:
           type: object
           properties:
@@ -3703,19 +3703,19 @@ components:
         chat_template: {type: string, description: "the model's own chat template (\"\" when the model has none)"}
         modalities:
           type: object
-          description: "what the model takes besides text, from its media spec (src/models/media): vision = images, video = video_url videos (as frames), audio = audio parts (false: no audio encoder yet). A part the model does not take is refused with 400"
+          description: "what the model takes besides text, from its media spec (src/model/media): vision = images, video = video_url videos (as frames), audio = audio parts (false: no audio encoder yet). A part the model does not take is refused with 400"
           properties: {vision: {type: boolean}, video: {type: boolean}, audio: {type: boolean}}
         build_info: {type: string}
         is_sleeping: {type: boolean}
         api_version: {type: string, example: "1"}
         model: {type: string}
         auth: {type: string, enum: [key, jwt, gateway]}
-        auth_modes: {type: array, items: {type: string, enum: [key, jwt, gateway]}, description: "the modes --auth turns on (docs/AUTH.md 8)"}
+        auth_modes: {type: array, items: {type: string, enum: [key, jwt, gateway]}, description: "the modes --auth turns on (docs/manual/accounts.md)"}
         call_syntax:
           type: object
           description: >-
-            The tool call syntax found from the model's chat template by rendering probe conversations
-            (test/call_syntax/PLAN.md); answers whose calls the fixed parsers (harmony, Llama 3, ChatML JSON / XML,
+            The tool call syntax found from the model's chat template by rendering probe conversations;
+            answers whose calls the fixed parsers (harmony, Llama 3, ChatML JSON / XML,
             Gemma 4) do not find are read with it. mode none = not found (why says why).
           properties:
             mode: {type: string, enum: [none, json, tag_json, tag_args]}
@@ -3771,7 +3771,7 @@ components:
     ModelPin:
       type: object
       required: [model, root_sha256]
-      description: "one pinned model (docs/API.md, model pins)"
+      description: "one pinned model (docs/manual/api.md)"
       properties:
         model: {type: string, description: "the model id /v1/models gives"}
         root_sha256: {type: string, pattern: "^[0-9a-f]{64}$", description: "root hash of the model's files"}
@@ -3892,7 +3892,7 @@ components:
     PromotionCreate:
       type: object
       required: [session_id, turns]
-      x-qml-status: defined (not implemented; docs/API-CHANGES.md 2026-10-27)
+      x-qml-status: defined (not implemented)
       properties:
         session_id: {type: string}
         turns: {type: array, minItems: 2, maxItems: 2, items: {type: integer}, description: "[first, last] turn numbers as export numbers them, at most 20 turns"}
@@ -3903,7 +3903,7 @@ components:
         approve: {type: boolean, default: false, description: add at once when the caller may approve it}
     Promotion:
       type: object
-      x-qml-status: defined (not implemented; docs/API-CHANGES.md 2026-10-27)
+      x-qml-status: defined (not implemented)
       properties:
         id: {type: string, example: pr_3f2a9c0d11e4b7a2}
         collection: {type: string}
@@ -3941,7 +3941,7 @@ components:
     RecordsAdd:
       type: object
       description: >-
-        records, or from_attachment (test/attach_library/PLAN.md): the text of an attachment the caller may read (its
+        records, or from_attachment: the text of an attachment the caller may read (its
         document text or OCR) cut into pieces of chunk_chars and embedded, source = the file name; the reply adds
         attachment, chars and source. One of the two (both: 400); an attachment the caller may not read: 404; no text
         could be read: 422; the OCR tool failed: 502
@@ -4007,7 +4007,7 @@ components:
         share_scope: {type: string, enum: [none, tenant, global]}
         encrypt_at_rest: {type: boolean}
         retrieval_enabled: {type: boolean}
-        promote_review: {type: string, enum: [write, always], x-qml-status: defined (not implemented; docs/API-CHANGES.md 2026-10-27)}
+        promote_review: {type: string, enum: [write, always], x-qml-status: defined (not implemented)}
     PolicyChange:
       type: object
       properties:
@@ -4022,7 +4022,7 @@ components:
         share_scope: {type: string, enum: [none, tenant, global], description: "global: root only"}
         encrypt_at_rest: {type: boolean}
         retrieval_enabled: {type: boolean}
-        promote_review: {type: string, enum: [write, always], default: write, description: "turn promotion to task knowledge (docs/KNOWLEDGE-PROMOTE.md): write = a writer of the collection may approve their own proposal; always = only someone else", x-qml-status: defined (not implemented; docs/API-CHANGES.md 2026-10-27)}
+        promote_review: {type: string, enum: [write, always], default: write, description: "turn promotion to task knowledge (docs/manual/memory.md): write = a writer of the collection may approve their own proposal; always = only someone else", x-qml-status: defined (not implemented)}
     ControlAccepted:
       type: object
       properties:

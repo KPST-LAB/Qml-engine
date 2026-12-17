@@ -1,6 +1,6 @@
 <!--
 SPDX-License-Identifier: AGPL-3.0-only
-Copyright (c) 2026 Korea Platform Service Technology Co., Inc. All rights reserved.
+Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 -->
 # Large models and several GPUs
 
@@ -61,7 +61,8 @@ tensor parallelism.
 Example (two GPUs, a dense model too large for one):
 
 ```
-qml_serve --model /data/models/big-dense --store /data/qml/store --gpus 2
+qml_serve --model /data/models/big-dense --store /data/qml/store --gpus 2 \
+          --embed-model /data/models/bge-m3-f16.gguf
 ```
 
 ## 3. Experts in host memory: `--expert-host`
@@ -140,23 +141,34 @@ tokens; at most 2 uncached experts a call copied into the cache, the rest comput
 
 ### 3.6 Examples
 
+The conversation memory (TAWT and RIG, [install.md](install.md) section 5) works the same with every setup here;
+the examples name its embedding model with `--embed-model`.
+
 One 24 GB GPU, a MoE model of about 38 GB:
 
 ```
-qml_serve --model /data/models/moe-35b-q8_0.gguf --store /data/qml/store --expert-host on
+qml_serve --model /data/models/moe-35b-q8_0.gguf --store /data/qml/store --expert-host on \
+          --embed-model /data/models/bge-m3-f16.gguf
 ```
 
 One 8 GB laptop GPU, long prompts:
 
 ```
-qml_serve --model /data/models/moe-30b-q4_k_m.gguf --store /data/qml/store --expert-host lend
+qml_serve --model /data/models/moe-30b-q4_k_m.gguf --store /data/qml/store --expert-host lend \
+          --embed-model /data/models/bge-m3-f16.gguf
 ```
 
 Two GPUs, most experts in host memory, copies over both PCIe links:
 
 ```
-qml_serve --model /data/models/ergo --store /data/qml/store --gpus 2 --expert-host on --expert-peer on
+qml_serve --model /data/models/ergo --store /data/qml/store --gpus 2 --expert-host lend \
+          --expert-peer on --batch 4096 --prefill-batch 4096 --embed-model /data/models/bge-m3-f16.gguf
 ```
+
+The engine pins the experts' host memory on the NUMA node of GPU 0 first (the node in
+`/sys/bus/pci/devices/<bus>/numa_node`; the nearest nodes next when it is full). Before, it landed where the loading
+thread happened to run, on some starts on the other socket, and one user decoded about 0.9 ms (3.5%) a token slower.
+A memory policy set at the start (`numactl --membind` or `--preferred`) is kept as it is.
 
 A model with n-gram embedding tables (Qwen4) can also keep those tables in host memory with `--ple-host on`; see
 [install.md](install.md).
@@ -196,7 +208,8 @@ Example:
 
 ```
 qml_serve --model /data/models/ds41/dense --store /data/qml/store \
-          --expert-store /data/models/ds41/store --engram /data/models/ds41/eng.bin --expert-store-cpu 22
+          --expert-store /data/models/ds41/store --engram /data/models/ds41/eng.bin --expert-store-cpu 22 \
+          --embed-model /data/models/bge-m3-f16.gguf
 ```
 
 ## 5. Reading the start-up log
@@ -217,9 +230,10 @@ Checks to make after a start with these options:
 
 | Device | Model | Settings | Result |
 |---|---|---|---|
-| 2 x B200 | Amazon Ergo 1.1T (64 layers, 256 MXFP4 experts a layer, 575 GB of experts; most of them in host memory) | `--gpus 2 --expert-host on --expert-peer on` | 27.2 ms/token (36.8 tok/s) for one user; 61.0 tok/s for 4 users; first token of a 465-token prompt 1.95 s |
+| 2 x H200 | Amazon Ergo 1.1T (575 GB of experts; the host memory limit of 480 GiB held 456 GB of them, so the engine kept the experts of 13 layers, 118.7 GB, on the GPUs) | `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096` | 53.4 ms/token (18.7 tok/s, median time between tokens) for one user; 25.9 tok/s for 4 users with one prompt that differs only in a request number (temperature 0, 2026-12-17); first token of a 465-token prompt 3.4 s |
+| 2 x B200 | Amazon Ergo 1.1T (64 layers, 256 MXFP4 experts a layer, 575 GB of experts; most of them in host memory) | `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096` | 24.8-25.0 ms/token (40 tok/s) for one user; 36-40 tok/s for 4 users with different prompts (98.6-111.9 ms a step, typically 105 ms: with `--batch-invariant off` the answers, and so the experts used, differ from run to run; 62-64 tok/s when the 4 prompts are the same text, as the users then route to the same experts); with `--expert-host on` and the default batches 26.4 ms/token and 34-36 tok/s (temperature 0, 2026-12-17); first token of a 465-token prompt 1.95 s |
 | 2 x B200 | DeepSeek-V4.1-Flash (every expert on the two GPUs, tensor parallel) | `--expert-store … --engram … --gpus 2` | 5.64-5.67 ms/token (177 tok/s) for one user; first token of a 4,982-token prompt 7.1 s |
-| 2 x B200 | DeepSeek-V4.1-Flash with DSpark | `--expert-store … --engram … --gpus 2 --mtp-tokens 5` | 3.24-3.53 ms/token (283-309 tok/s) for one greedy user, 2.39 tokens a step |
+| 2 x B200 | DeepSeek-V4.1-Flash with DSpark | `--expert-store … --engram … --gpus 2 --mtp-tokens 5` | 3.29-3.53 ms/token (283-304 tok/s, by the answer; 2.68 ms/token mean over 12 other prompts) for one greedy user, 2.27-2.62 tokens a step |
 | H200 | DeepSeek-V4.1-Flash (experts in GPU memory and host memory, filled from the LMDB store) | `--expert-store … --engram …` | 12.7 ms/token (78 tok/s) for one user; 11.1 ms/token (90 tok/s) with `--expert-store-cpu 22` |
 
 ## 7. Choosing settings

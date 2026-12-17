@@ -1,12 +1,136 @@
 <!--
 SPDX-License-Identifier: AGPL-3.0-only
-Copyright (c) 2026 Korea Platform Service Technology Co., Inc. All rights reserved.
+Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 -->
 # Install and run
 
 Everything needed to build qml-engine, start it and use it: requirements (with host memory per device and model), the
 build, the first start, the conversation memory (TAWT, RIG) and its defaults, the first requests, and every option of
 `qml_serve`. The other manuals explain single features in more depth (see [README.md](README.md)).
+
+## Run: options and examples
+
+```
+qml_serve --model MODEL --store STORE_DIR [options]
+```
+
+The main options. TAWT and RIG, the conversation memory, are on by default; the values below are the defaults.
+
+| Group | Option | Default | Meaning |
+|---|---|---|---|
+| Required | `--model F\|DIR` | | the model: a GGUF file or a Hugging Face folder |
+| Required | `--store DIR` | | the session store (conversations, KV cache, memory index); a local disk, the folder must exist |
+| TAWT | `--window N` | `--ctx` | a conversation that passes N tokens has its front moved to the archive; `0` = TAWT off |
+| TAWT | `--tawt-keep N` | half the window | tokens kept in the context after archiving |
+| RIG | `--embed-model F\|none` | `bge-m3-f16.gguf` next to the model | the embedding model of memory search; `none` = RIG off |
+| RIG | `--rig-k N` | `3` | archived turns put back in front of a question, at most (1 .. 32) |
+| RIG | `--rig-budget N` | `1024` | tokens of those turns, at most |
+| RIG | `--rig-scope chat\|user` | `chat` | search the chat's own earlier turns, or every chat of the user |
+| RIG | `--rig-long-turn skip\|part\|whole` | `skip` | a recalled turn longer than `--rig-budget` |
+| Sessions | `--slots N` | `4` | sessions on the GPU at once (users decoding together) |
+| Sessions | `--ctx N` | the model's trained length | context length of a session |
+| Network | `--host H`, `--port P` | `127.0.0.1`, `8080` | listen address; another address needs `--api-key-file` |
+| Network | `--api-key-file F` | none | API keys, one per line |
+| Network | `--auth gateway --gateway-secret-file F` | | behind the web UI in `ui/` (accounts, personal keys) |
+| Large models | `--expert-host on\|lend\|hybrid` | `off` | MoE experts in host memory with a GPU cache: a model larger than the GPU runs |
+| Large models | `--ple-host on\|file` | `off` | per-layer embedding tables (Qwen4: n-gram tables, about 20 GB) in host memory or read from the model file; Qwen4-35B-A3B Q8_0 on a 48 GB GPU needs `on` |
+| Large models | `--gpus N` | `1` | the model's layers split over N GPUs |
+| Speed | `--mtp-tokens N` | `0` | tokens proposed per step by the model's own multi-token prediction layer |
+| Speed | `--batch-invariant on\|off` | `on` | `off`: faster kernels; a request's result may then depend on the other requests of its batch |
+| Tools | `--mcp-config F` | none | tool servers (weather, news, files) the model may call |
+| Logging | `--log-file F` | stderr | engine and server log |
+
+`qml_serve --help` prints every option with its default.
+
+Two samples on one machine: a plain local run, and the same model with the conversation memory (TAWT and RIG).
+Both answer on `http://127.0.0.1:8080/v1` (any OpenAI client) and need nothing else from the client.
+
+**Sample 1. Plain local run (conversation memory off)**
+
+```
+mkdir -p store
+build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --ctx 8192 \
+                --window 0 --embed-model none
+```
+
+| Parameter | Value | Meaning |
+|---|---|---|
+| `--model` | `models/Qwen3-8B-Q8_0.gguf` | the model file |
+| `--store` | `./store` | the session store (the folder must exist) |
+| `--ctx` | `8192` | tokens a session holds |
+| `--window` | `0` | TAWT off: nothing is archived; a conversation has to fit in `--ctx` |
+| `--embed-model` | `none` | RIG off: no turn is indexed or put back |
+
+```
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "qwen3", "messages": [{"role": "user", "content": "What is the capital of France?"}]}'
+```
+
+**Sample 2. The same model with TAWT and RIG**
+
+```
+hf download CompendiumLabs/bge-m3-gguf bge-m3-f16.gguf --local-dir models   # once, 1.2 GB
+build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --ctx 4096 \
+                --window 4096 --tawt-keep 2048 --tawt-repair-first 1 --tawt-archive-first 1 \
+                --embed-model models/bge-m3-f16.gguf --rig-k 3 --rig-budget 1024 --rig-scope chat \
+                --rig-long-turn skip --rig-cache-mb 1024
+```
+
+| Parameter | Value | What happens |
+|---|---|---|
+| `--ctx` | `4096` | a session holds at most 4,096 tokens (small, so that the memory is seen working soon) |
+| `--window` | `4096` | TAWT: when a conversation would pass 4,096 tokens, its oldest turns are moved, whole, to the archive in the store |
+| `--tawt-keep` | `2048` | TAWT: about 2,048 tokens of the newest turns stay in the context after the move |
+| `--tawt-repair-first` | `1` | TAWT: before a turn the session's context is repaired from the stored conversation |
+| `--tawt-archive-first` | `1` | TAWT: a session that will pass the window is archived right after its turn, so the next question does not wait |
+| `--embed-model` | `models/bge-m3-f16.gguf` | RIG: every finished turn is indexed with this embedding model and by its words |
+| `--rig-k` | `3` | RIG: at most 3 archived turns that match a new question are put back in front of it |
+| `--rig-budget` | `1024` | RIG: those turns take at most 1,024 tokens |
+| `--rig-scope` | `chat` | RIG: only the same chat's earlier turns are searched (`user`: every chat of the user) |
+| `--rig-long-turn` | `skip` | RIG: an archived turn longer than 1,024 tokens is left out (`part`, `whole`) |
+| `--rig-cache-mb` | `1024` | RIG: search vectors kept in host memory, MiB |
+
+These are the default values for `--ctx 4096`: `build/qml_serve --model ... --store ... --ctx 4096` with
+`bge-m3-f16.gguf` next to the model runs the same way. The start log shows `RIG embedding encoder ...`.
+
+```
+# 1. a fact; the answer's "qml" object gives the session_id (here 5)
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "qwen3", "messages": [{"role": "user", "content": "My room code is K-4417."}]}'
+
+# 2. long answers in that session until "qml" shows archived_tokens above 0 (TAWT archived the first turn)
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "qwen3", "session_id": "5", "messages": [{"role": "user", "content": "Explain the history of the printing press in 600 words."}]}'
+
+# 3. the archived fact: "qml" shows injected_tokens above 0 and the answer is K-4417 (RIG put the turn back)
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "qwen3", "session_id": "5", "messages": [{"role": "user", "content": "What was my room code?"}]}'
+```
+
+Measured with Qwen3-8B: the fifth long answer showed `archived_tokens` 1,765, the question after it `injected_tokens`
+92 and "Your room code is K-4417."
+
+Other setups (the memory parameters as in Sample 2, here only `--embed-model` given):
+
+```
+# a server for other programs on the network, 8 users, API keys
+build/qml_serve --model models/qwen3-32b-Q8_0.gguf --store /data/qml/store --embed-model models/bge-m3-f16.gguf \
+          --host 0.0.0.0 --port 8080 --api-key-file /etc/qml/api-keys --slots 8 --ctx 32768
+
+# a MoE model larger than a 24 GB GPU: experts in host memory
+build/qml_serve --model models/Qwen4-35B-A3B-Q8_0.gguf --store ./store --embed-model models/bge-m3-f16.gguf \
+          --slots 1 --ctx 8192 --expert-host on --ple-host file
+
+# two GPUs
+build/qml_serve --model models/moe-large --store ./store --embed-model models/bge-m3-f16.gguf \
+          --gpus 2 --expert-host lend --expert-peer on --slots 4 --ctx 32768
+```
+
+A response shows what the memory did in its `qml` object: `archived_tokens` (TAWT) and `injected_tokens` (RIG);
+`RIG off: ...` in the start log means the embedding model was not found.
+
+Building is in section 1 (step by step) and section 3; how TAWT and RIG work and how to see them work: section 5;
+every option: section 8.
 
 ## 1. Step by step
 
@@ -43,7 +167,10 @@ nvcc --version          # must say release 13.x
 On a Jetson the CUDA Toolkit comes with JetPack: check `nvcc --version` under `/usr/local/cuda/bin`.
 
 If `nvcc --version` shows an older release, an old toolkit comes first in the path (for example `/usr/bin/nvcc`): put
-the CUDA 13 `bin` folder first, or pass `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc` in step 3.
+the CUDA 13 `bin` folder first, or pass `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc
+-DCUDAToolkit_ROOT=/usr/local/cuda-13.0` in step 3. Give both when an older toolkit is installed from the system
+packages (`nvidia-cuda-toolkit`): without `CUDAToolkit_ROOT` CMake can pick its old `libcudart.so` and the link fails
+with `undefined reference to __cudaLaunchKernel`.
 
 Optional: cuDNN 9 with its frontend headers (faster prompt processing), and `libpq-dev` (PostgreSQL store). Section 2
 lists every requirement.
@@ -57,9 +184,10 @@ cmake --build build
 ls build/qml_serve                                                          # the server program
 ```
 
-Build from the whole checkout: CMake also reads `docs/qml-openapi.yaml` and the `test/` sources. A build takes about
+Build from the whole checkout: CMake also reads `docs/qml-openapi.yaml`. A build takes about
 2 minutes on 48 cores and up to 30 minutes on a small machine. With little memory on the machine,
-limit the parallel jobs: `cmake --build build -j 4`.
+limit the parallel jobs: `cmake --build build -j 4`. The build prints compiler warnings (most of them
+`-Wuseless-cast`); they are expected. The build succeeded when `build/qml_serve` exists.
 
 ### Step 4. Get a model and the memory model
 
@@ -76,16 +204,23 @@ hf download CompendiumLabs/bge-m3-gguf bge-m3-f16.gguf --local-dir models      #
 With an older `huggingface_hub`, use `huggingface-cli download` with the same arguments.
 
 Without `bge-m3-f16.gguf` the server still runs; only RIG is off. Larger models and models larger than the GPU:
-[convert.md](convert.md), [multi-gpu.md](multi-gpu.md); host memory: section 2.4.
+[convert.md](convert.md), [multi-gpu.md](multi-gpu.md); host memory: section 2.4. Models with per-layer embedding
+tables (Qwen4-35B-A3B: about 20 GB of n-gram tables) need `--ple-host on` (or `file`) on GPUs smaller than their weights:
+Qwen4-35B-A3B Q8_0 on a 48 GB GPU stops at start without it (`QML_ERR_NO_MEMORY ... no device memory is left for the
+KV pool`, 55.9 GiB of weights) and starts with it (35.6 GiB on the GPU).
 
 ### Step 5. Start the server for yourself
 
 ```
 mkdir -p store
-build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store
+build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store \
+                --embed-model models/bge-m3-f16.gguf --rig-k 3 --rig-budget 1024 --rig-scope chat
 ```
 
-The store folder must exist; the server does not make it. Leave the server running. It listens on `127.0.0.1:8080` and accepts any request from this machine without a key. In a second
+The conversation memory options are written out here with their default values: TAWT is on with the window equal to
+the context (`--window`, `--tawt-keep` half of it) and RIG uses the embedding model of step 4 (section 5). They may be
+left out: the server finds `bge-m3-f16.gguf` next to the model by itself. The start log shows `RIG embedding encoder
+...`; `RIG off: ...` means the embedding model was not found. The store folder must exist; the server does not make it. Leave the server running. It listens on `127.0.0.1:8080` and accepts any request from this machine without a key. In a second
 terminal:
 
 ```
@@ -122,7 +257,8 @@ folder the server starts in (a tool program that is not found gives only a WARN 
 ```
 
 ```
-build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --mcp-config mcp.json
+build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --mcp-config mcp.json \
+                --embed-model models/bge-m3-f16.gguf
 ```
 
 On a server for yourself (step 5: no key file, `127.0.0.1`) every tool of `mcp.json` is allowed at once. Ask
@@ -143,7 +279,7 @@ echo "user key: $KEY"; echo "administrator key: $ADMIN"
 
 ```
 build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --mcp-config mcp.json \
-                --host 0.0.0.0 --api-key-file keys.txt
+                --embed-model models/bge-m3-f16.gguf --host 0.0.0.0 --api-key-file keys.txt
 ```
 
 `0.0.0.0` opens the port on every network address of the machine. On a machine with a public address, put a firewall
@@ -170,7 +306,7 @@ the web UI, by a shared secret:
 ```
 openssl rand -hex 32 > gw.secret && chmod 600 gw.secret
 build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --mcp-config mcp.json \
-                --auth gateway --gateway-secret-file gw.secret
+                --embed-model models/bge-m3-f16.gguf --auth gateway --gateway-secret-file gw.secret
 ```
 
 On a Jetson AGX Orin 32 GB add the options of [devices.md](devices.md) section 4 (for example `--expert-host on
@@ -205,8 +341,9 @@ A forgotten password (also the administrator's) is set again on this machine, wi
 login of that account ends at its next request:
 
 ```
-cd ui && ./run.sh --reset-password admin                              # prints a new temporary password once
-cd ui && ./run.sh --reset-password admin --password-file /path/to/new.pw
+cd ui
+./run.sh --reset-password admin                                       # prints a new temporary password once
+./run.sh --reset-password admin --password-file /path/to/new.pw       # or: the password from a file
 ```
 
 Inside a container (Docker, WSL2 with Docker Desktop) the web UI is reached from the host only through a published
@@ -334,8 +471,6 @@ the libraries found outside the system folders through their run path, so they r
 | `QML_CUDNN_INCLUDE_DIR`, `QML_CUDNN_LIB`, `QML_CUDNN_FE_DIR` | found | the folder of `cudnn.h`, the file `libcudnn.so.9` and the folder of `cudnn_frontend.h` as found by the search above; give them directly when the search does not find them |
 | `LMDB_LIB`, `LMDB_INCLUDE` | found by CMake | the LMDB library file and the folder of `lmdb.h`, when LMDB is not in a standard place |
 | `QML_CUDA_LINEINFO` | `ON` | source line tables in the GPU code, for profilers. No run-time cost; larger binaries |
-| `QML_TEST_MODEL_DIR_DEFAULT` | `<source>/../models` | model folder of the tests when `QML_TEST_MODEL_DIR` is not set at test time |
-| `QML_FUZZ` | `OFF` | development: build the parser fuzz targets with clang, AddressSanitizer and UndefinedBehaviorSanitizer |
 
 The libraries of section 1.3 are found with the standard CMake modules (`OpenSSL`, `SQLite3`, `PostgreSQL`,
 `CUDAToolkit`); their usual variables such as `OPENSSL_ROOT_DIR` or `CMAKE_PREFIX_PATH` apply.
@@ -405,8 +540,8 @@ qml_serve --model M.gguf|HF_DIR --store DIR [options]
   network file system.
 - `qml_serve --help` prints every option with its meaning and default. `qml_serve --options` prints one line per option
   (name, value form, default, kind, example, meaning), tab separated.
-- An unknown option, a value out of range, or options that need each other but are given alone stop the start with a
-  message. Options that do nothing without another option are reported as warnings at start.
+- An unknown option, or options that need each other but are given alone, stop the start with a message. Numbers are
+  taken as given (only `--rig-k` is clamped to 1 .. 32): check them against the tables below. Options that do nothing without another option are reported as warnings at start.
 - The start log names the options given.
 - `SIGINT` / `SIGTERM` stop the server gracefully: running turns are closed and stored.
 - Without `--api-key-file` (key authentication), the server only accepts `--host` values on the loopback address
@@ -419,7 +554,7 @@ Two ways to run it:
 | What runs | `qml_serve` alone | `qml_serve` + the web UI in `ui/` ([web-ui.md](web-ui.md)) |
 | Engine address | `--host 127.0.0.1` | `--host 127.0.0.1` (only the web UI reaches it) |
 | Login, keys | none | sign-up and login in the web UI, personal API keys |
-| Engine options | `--model --store` | `--model --store --auth gateway --gateway-secret-file F` |
+| Engine options | `--model --store` (TAWT and RIG on by default, section 5) | `--model --store --auth gateway --gateway-secret-file F` |
 
 ## 5. Conversation memory: TAWT and RIG
 
@@ -431,14 +566,43 @@ and need nothing in the request. How they work inside: [memory.md](memory.md).
 | TAWT | When a conversation would pass the context (`--ctx`), the front of its history is moved to the archive and half the window stays | on, window = `--ctx`, `--tawt-keep` half the window | nothing | `--window 0` |
 | RIG | Every finished turn is indexed; for a new question, matching archived turns are put back in front of it | on: at most 3 turns (`--rig-k 3`) and 1,024 tokens (`--rig-budget 1024`) a turn, from the same chat (`--rig-scope chat`) | the embedding model: `bge-m3-f16.gguf` next to the model, or `--embed-model F` | `--embed-model none` |
 
+At start the log names the memory model (`RIG embedding encoder ...`). The lines just before it, `no model spec for
+architecture 'bert'` and `tensors without a role`, are expected for bge-m3 and are not errors. Some chat templates
+(Qwen4) print `Failed to generate tool call example: Value is not callable: null ...` with template lines at start:
+the template checker's own test of a tool call example; tool calls work. TAWT writes a line
+(`TAWT archive first ...`) only when it moves a part of a conversation.
+
 The options of both are in section 8.5. A response shows what happened in its `qml` object: `archived_tokens` (moved to
 the archive before this turn) and `injected_tokens` (put back by RIG).
 
-To see both work, start with a small context and talk past it:
+To see both work, start with a small context and talk past it. Every parameter of both functions is written out
+with the value it has in this run (they are the defaults for `--ctx 4096`):
 
 ```
-build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --ctx 4096
+build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --ctx 4096 \
+                --window 4096 --tawt-keep 2048 --tawt-repair-first 1 --tawt-archive-first 1 \
+                --embed-model models/bge-m3-f16.gguf --rig-k 3 --rig-budget 1024 --rig-scope chat \
+                --rig-long-turn skip --rig-cache-mb 1024
 ```
+
+What each parameter does in this run:
+
+| Parameter | Value here | What happens |
+|---|---|---|
+| `--ctx` | `4096` | a session holds at most 4,096 tokens in the GPU's KV cache |
+| `--window` | `4096` | when a conversation would pass 4,096 tokens, TAWT moves its front (the oldest turns, whole) to the archive in the store |
+| `--tawt-keep` | `2048` | after the move about 2,048 tokens of the newest turns stay in the context; the rest is archived, not deleted |
+| `--tawt-repair-first` | `1` | before a turn, the session's context is repaired from the stored conversation (for example after a restart or an archive move) |
+| `--tawt-archive-first` | `1` | a session that will pass the window is archived right after its turn, so the next question does not wait for it |
+| `--embed-model` | `bge-m3-f16.gguf` | every finished turn is indexed with this embedding model (and by its words); without it RIG is off |
+| `--rig-k` | `3` | for each new question at most 3 archived turns that match it are put back in front of it |
+| `--rig-budget` | `1024` | those turns take at most 1,024 tokens of the context |
+| `--rig-scope` | `chat` | only the earlier turns of the same chat are searched (`user`: every chat of the same user) |
+| `--rig-long-turn` | `skip` | an archived turn longer than 1,024 tokens is left out (`part`: its part that matches best; `whole`: all of it when there is room) |
+| `--rig-cache-mb` | `1024` | memory-search vectors kept in host memory, MiB |
+
+Turns still in the context are never put back again, and the turns RIG puts back are the archived turns as they were,
+oldest first, without added text.
 
 1. Send a fact in the first turn without a session: `"My room code is K-4417."`. Keep the `session_id` of the answer.
 2. With that `session_id`, ask for long answers (for example "Explain the history of the printing press in 600 words")
@@ -475,34 +639,9 @@ print(r.choices[0].message.content)
 
 ## 7. Tests
 
-The tests are registered with CTest and run in the build folder:
+The test suite of the engine is kept in the development tree and is not part of this release. Check a build with the
+first requests of section 6.
 
-```
-ctest --test-dir build
-ctest --test-dir build -R m5_store          # one test by name
-ctest --test-dir build --output-on-failure
-```
-
-| Kind | Examples | Needs |
-|---|---|---|
-| Tests without a model | `m0_common_identity`, `m5_store`, `m7_sched`, `auth`, `grammar`, `cpu_tiers`, `bus_topic` | CPU only |
-| GPU tests without a model | `m2_kv_pool`, `tensor_kernels` | a GPU |
-| Model tests | `m1_gguf_model`, `m7_engine`, `m7_server`, `embed_bge_m3`, `vision_gemma3`, `arch_models` | a GPU and the model files |
-| Fuzz input replay | `fuzz_<name>` | nothing; replays the stored inputs of the parser fuzz targets |
-| cuDNN check | `attention_sdpa` | cuDNN; reported as skipped in a build without it |
-
-Model tests read their models from the folder in the environment variable `QML_TEST_MODEL_DIR`, else from
-`QML_TEST_MODEL_DIR_DEFAULT` (section 3.2). A model test whose file is missing is skipped, not failed.
-
-```
-QML_TEST_MODEL_DIR=/data/models ctest --test-dir build
-```
-
-Notes:
-
-- Tests that open a store write it into the build folder. Some model tests write large stores; keep enough free disk
-  space (tens of GB for a full run with models) or run the tests one at a time and delete the stores between them.
-- Run the tests when no other GPU program is using the GPU; model tests need most of the GPU memory.
 ## 8. Options
 
 The tables list the options for operation. Options the program marks as experiment, reproduction, compatibility or
@@ -525,6 +664,8 @@ development are left out; `qml_serve --help` lists them by kind.
 | `--model-spec-dir D` | built-in only | model spec files added to or replacing the built-in ones |
 | `--chat-spec-dir D` | built-in only | chat format spec files added to or replacing the built-in ones |
 | `--backend cuda\|cpu` | `cuda` | compute backend; models run on `cuda` only |
+| `--threads N` | all hardware threads | threads of the CPU backend (as `QML_CPU_THREADS`) |
+| `--train-expert-dir DIR` | none | folder of work records kept as training data ([storage.md](storage.md)); none = off |
 
 ### 8.2 Network and authentication
 
@@ -569,8 +710,8 @@ The four `--kek-pkcs11-*` options go together. `--kek-file` and `--kek-pkcs11-mo
 |---|---|---|
 | `--slots N` | `4` | sessions resident on the GPU at once |
 | `--ctx N` | the model's trained length | context length of a session |
-| `--batch N` | `8192` on GPUs of 80 GiB or more, else `512` | tokens per pass while sessions decode |
-| `--prefill-batch N` | `8192` on GPUs of 80 GiB or more, else `2048` | tokens per pass while nothing decodes |
+| `--batch N` | `8192` on GPUs of 80 GiB or more (the `--prefill-batch` value, at least 512, when that is given), else `512` | tokens per pass while sessions decode |
+| `--prefill-batch N` | `8192` on GPUs of 80 GiB or more; else `4096` with `--expert-host`, `2048` without | tokens per pass while nothing decodes |
 | `--max-queued N` | `64` | queued requests per tenant at most; `0` = no limit |
 | `--kv-wait-ms N` | `30000` | a request the KV pool cannot hold waits up to N ms, then ends with HTTP 503; `0` = no wait |
 | `--stall-ms N` | `0` | a streamed chat that produced a token and then none for N ms is stopped; `0` = off |
@@ -595,7 +736,7 @@ The four `--kek-pkcs11-*` options go together. `--kek-file` and `--kek-pkcs11-mo
 | `--engram PATH` | none | DeepSeek-V4.1: its engram hash table; needs `--expert-store` |
 | `--expert-store-cpu N` | `0` | with `--expert-store`: N CPU workers compute the experts held in host memory (needs AVX-512 BF16) |
 
-`--expert-store` cannot be combined with `--expert-host` or with `--gpus` above 1. Details and sizing:
+`--expert-store` cannot be combined with `--expert-host` or with `--gpus` above 2 (`--gpus 2` runs it with tensor parallelism). Details and sizing:
 [multi-gpu.md](multi-gpu.md); the DeepSeek-V4.1 files: [convert.md](convert.md).
 
 On a GPU that shares its memory with the CPU (Jetson AGX Orin) `--expert-host` makes no GPU cache: the GPU reads the
@@ -647,6 +788,8 @@ ctx 32768; the device and its options in [devices.md](devices.md)):
 | `--knowledge-query turn\|history` | `history` | reference data of a follow-up question: also try the session's last question that selected records |
 
 When no embedding model is found, the start log says that memory search is off and which memory options do nothing.
+When the file given by `--embed-model` cannot be read, the log has a warning `RIG off: embedding model ...` and the
+server runs without memory search.
 Details: [memory.md](memory.md).
 
 ### 8.6 Tools
@@ -666,6 +809,7 @@ Tool server configuration and tool policies: [tools.md](tools.md).
 |---|---|---|
 | `--n-predict N` | `0` | tokens per answer when the request names none; `0` or `-1` = until the end of the turn |
 | `--system TEXT` | none | system text of sessions whose requests bring none (up to 1023 bytes) |
+| `--image-model DIR`, `--music-model DIR` | none | on a video model's server: picture and music models beside it ([generation.md](generation.md)) |
 | `--date-line on\|off` | `on` | today's date in the system text of models whose template has none |
 | `--mtp-tokens N` | `0` | tokens the model's own multi-token prediction layer proposes per decode step (`0` or `1`; `5`: DeepSeek-V4.1 DSpark drafts with `--expert-store` and `--gpus 2`, see [multi-gpu.md](multi-gpu.md) 4) |
 | `--block-char-china on\|off\|auto` | `off` | keep Han ideographs and kana out of answers (`auto`: unless the question uses them) |
@@ -697,6 +841,12 @@ The log level is set with `QML_LOG_LEVEL` (section 9).
 | `QML_CHAT_SPEC_DIR` | built-in only | as `--chat-spec-dir` |
 | `QML_TEXT_DIR` | built-in texts | folder whose `ko.json` / `en.json` replace keys of the texts the model reads |
 | `QML_PREFIX_MAP` | `1` | `0`: each new session copies the shared system prefix instead of mapping it read-only |
+| `QML_SWA_RING` | `1` | `0`: sliding-window layers keep their KV in the session's span instead of a ring |
+| `QML_DS2_ABSORB` | `1` | `0`: older DeepSeek-V2 GGUF files keep K / V per head instead of the absorbed (MLA) form |
+| `QML_DEC_GPU_SAMPLE` | the GPU table (`1` on sm89, sm90, sm100) | `1`: decode steps choose the next token on the GPU (same token for any batch) when no request asks for logprobs, a grammar, a penalty or several answers |
+| `QML_DEC_OVERLAP` | the GPU table (`0`) | `1`: with GPU sampling, a decode step queues the next step before its tokens are read |
+| `QML_DEC_BF16_MMA` | the GPU table (`0`) | `1`: BF16 weights of decode steps on BF16 tensor cores for any number of sequences (faster with many users; answers keep the same token for any batch but differ in bits from `0`). The BF16 speeds of the README were measured with `1` ([devices.md](devices.md) section 5) |
+| `QML_DEC_EXPERT_MAJOR`, `QML_DEC_INT8_MMA`, `QML_DEC_INT8_MMA_ORDER` | the GPU table | tuning of the decode matrix multiplies by the number of sequences; leave unset unless comparing |
 | `QML_REQ_TRACE` | unset | `1`: one log line per request with the time of each stage (holds the session id) |
 | `CUDA_VISIBLE_DEVICES` | all GPUs | standard CUDA variable: which GPUs the process sees |
 
@@ -766,12 +916,17 @@ qml_cli --server http://127.0.0.1:8080 --api-key-file /etc/qml/client.key --temp
 ```
 ## 11. Example command lines
 
+Every example below runs with the conversation memory on: TAWT with the window equal to `--ctx`, and RIG with
+`--embed-model` (written out; the default is `bge-m3-f16.gguf` next to the model, `--rig-k 3 --rig-budget 1024
+--rig-scope chat`).
+
 One GPU, a GGUF model, API keys, reachable from the network:
 
 ```
 qml_serve --model /data/models/qwen3-32b/qwen3-32b-Q8_0.gguf --store /data/qml/store \
           --host 0.0.0.0 --port 8080 --api-key-file /etc/qml/api-keys \
-          --slots 8 --ctx 32768 --log-file /var/log/qml/qml.log
+          --slots 8 --ctx 32768 --log-file /var/log/qml/qml.log \
+          --embed-model /data/models/bge-m3-f16.gguf
 ```
 
 A Hugging Face folder (the first start writes a weight image; see [convert.md](convert.md)), with its vision file:
@@ -779,7 +934,7 @@ A Hugging Face folder (the first start writes a weight image; see [convert.md](c
 ```
 qml_serve --model /data/models/Qwen3-VL-30B-A3B-Instruct --store /data/qml/store \
           --image-dir /data/qml/images --vision /data/models/Qwen3-VL-30B-A3B-Instruct/mmproj-F16.gguf \
-          --slots 4 --ctx 16384
+          --slots 4 --ctx 16384 --embed-model /data/models/bge-m3-f16.gguf
 ```
 
 A large MoE model on a GPU smaller than the model: experts in host memory with a GPU expert cache, per-layer
@@ -787,14 +942,15 @@ embedding tables read from the model file:
 
 ```
 qml_serve --model /data/models/moe/model-Q8_0-00001-of-00002.gguf --store /data/qml/store \
-          --ctx 8192 --expert-host on --ple-host file
+          --ctx 8192 --expert-host on --ple-host file --embed-model /data/models/bge-m3-f16.gguf
 ```
 
 Two GPUs: the layers split over both GPUs, experts in host memory, missing experts fetched over both PCIe links:
 
 ```
 qml_serve --model /data/models/moe-large --store /data/qml/store \
-          --gpus 2 --expert-host on --expert-peer on --slots 4 --ctx 32768
+          --gpus 2 --expert-host on --expert-peer on --slots 4 --ctx 32768 \
+          --embed-model /data/models/bge-m3-f16.gguf
 ```
 
 Sizing and the choice between these setups: [multi-gpu.md](multi-gpu.md).

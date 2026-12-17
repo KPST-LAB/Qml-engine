@@ -1,6 +1,6 @@
 <!--
 SPDX-License-Identifier: AGPL-3.0-only
-Copyright (c) 2026 Korea Platform Service Technology Co., Inc. All rights reserved.
+Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 -->
 # Tools
 
@@ -280,7 +280,7 @@ A chat request may bring OpenAI's MCP tool object in `tools[]`:
      | python3 tools/mcp/diagram.py
    ```
 
-   A good result has `"isError": false`. `python3 tools/mcp/test_calc.py` checks `calc`.
+   A good result has `"isError": false`.
 4. Through the engine: start `qml_serve` with `--mcp-config`, then `GET /v1/qml/me` must list the tools.
 5. Call one tool directly: `POST /v1/qml/tools/weather__forecast/call` with `{"arguments": {"place": "Seoul"}}`.
    The answer is `{name, content, is_error, ms, outputs?}`; 403 means the tool policy does not allow it.

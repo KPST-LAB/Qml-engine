@@ -1,6 +1,6 @@
 <!--
 SPDX-License-Identifier: AGPL-3.0-only
-Copyright (c) 2026 Korea Platform Service Technology Co., Inc. All rights reserved.
+Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 -->
 # Devices
 
@@ -13,7 +13,7 @@ are in the README (section 3); building is in [install.md](install.md), models l
 | Device | GPUs | SMs | GPU memory | Memory bandwidth | Host link (one way) | CPU | Host memory |
 |---|---|---|---|---|---|---|---|
 | NVIDIA B200 | 2, NVLink (NV18, 776 GB/s measured GPU to GPU) | 148 | 180 GB | 8,000 GB/s | PCIe 5.0 x16, 63 GB/s | Intel Xeon 6960P (AVX-512) | 2.2 TB |
-| NVIDIA H200 | 1 | 132 | 141 GB | 4,800 GB/s | PCIe 5.0 x16, 63 GB/s | Intel Xeon Platinum 8570 (AVX-512, AMX) | |
+| NVIDIA H200 | 1; or 2, NVLink (NV18) | 132 | 141 GB each | 4,800 GB/s | PCIe 5.0 x16, 63 GB/s | Intel Xeon Platinum 8570 (AVX-512, AMX) | |
 | NVIDIA RTX A6000 | 2 (one used in the tests) | 84 | 48 GB | 768 GB/s | PCIe 4.0 x16, 31.5 GB/s | AMD EPYC 9224, 24 cores (AVX-512) | |
 | NVIDIA RTX 4090 | 1 | 128 | 24 GB | 1,008 GB/s | PCIe 3.0 x16, 15.8 GB/s | Intel Core i7-5820K (AVX2) | 62 GB |
 | NVIDIA RTX 4070 Laptop | 1 | 36 | 8 GB | 256 GB/s | PCIe 4.0 x8, 11.7 GB/s measured | Intel Core i9-13905H (AVX2) | 31 GB (WSL2) |
@@ -38,12 +38,17 @@ one device library `libqml_device_<kind>.so`. An engine refuses a GPU of another
 
 | Device | Models tested | Options |
 |---|---|---|
-| 2 x B200 | Amazon Ergo 1.1T, DeepSeek-V4.1-Flash, Qwen4-35B-A3B, Llama 3.1 70B | Ergo: `--gpus 2 --expert-host on --expert-peer on` (or `--expert-host lend`); DeepSeek-V4.1: `--gpus 2` with the expert store, `--mtp-tokens 5` for speculative decoding |
+| 2 x H200 | Amazon Ergo 1.1T | `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096`; the host had 480 GiB for the engine, so it kept 13 layers' experts on the GPUs by itself |
+| 2 x B200 | Amazon Ergo 1.1T, DeepSeek-V4.1-Flash, Qwen4-35B-A3B, Llama 3.1 70B | Ergo: `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096`; DeepSeek-V4.1: `--gpus 2` with the expert store, `--mtp-tokens 5` for speculative decoding |
 | H200 | Gemma 4 31B, Qwen4-35B-A3B (with next-token prediction), Qwen3-30B-A3B, DeepSeek-V4.1-Flash, video / image / music generation | DeepSeek-V4.1: `--expert-store` with `--expert-store-cpu 22` |
 | RTX A6000 | Qwen4-35B-A3B Q8_0, all weights on the GPU | |
 | RTX 4090 | Qwen4-35B-A3B Q8_0 with its experts in host memory, Qwen3.5-35B-A3B, smaller models | one user: `--slots 1 --expert-host on --ple-host file`; several users or a full host: `--expert-host hybrid` (one host-memory budget for the experts and the n-gram tables) |
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | `--expert-host lend --ple-host file --batch 256 --prefill-batch 1024` |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | see section 4 |
+
+The conversation memory (TAWT and RIG) is on with the option sets above: give the embedding model with
+`--embed-model bge-m3-f16.gguf` or put it next to the model ([install.md](install.md) section 5). The Jetson AGX Orin
+32 GB has no memory left for the embedding model (section 4): TAWT stays on there, RIG needs the 64 GB model.
 
 ## 4. Jetson AGX Orin 32 GB: memory limits
 
@@ -66,3 +71,31 @@ one user, 256-token answers):
 
 The NVMe disk of the test device sometimes loses a completion until its 30 s timeout (`nvme ... I/O tag ... timeout,
 completion polled` in the kernel log); with `--ple-host file` an answer that meets one takes those 30 s longer.
+
+## 5. How the speeds in the README were measured
+
+One user: one request with a fixed prompt and a fixed answer length, the decode time divided by the generated tokens
+after the first (the engine's own `qml.decode_ms`). Concurrent: that many requests at once, all generated tokens divided
+by the time until the last one ends. Temperature 0 unless named; the engine runs alone on the GPU; no profiler.
+
+| Device | Model | Engine options and environment | Requests | Checked |
+|---|---|---|---|---|
+| 2 x B200 | Amazon Ergo 1.1T | `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096 --slots 4 --ctx 4096 --batch-invariant off` | 1 user; 4 users with 4 different prompts; 256-token answers | 2026-12-17 |
+| 2 x H200 | Amazon Ergo 1.1T | `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096 --slots 4 --ctx 4096 --batch-invariant off`; host memory limit 480 GiB; built without the cuDNN frontend | streamed completions, temperature 0, 256-token answers to a 465-token prompt; 1 user: the median time between tokens; 4 users: the same prompt with only a request number different (not 4 different prompts) | 2026-12-17 |
+| B200 | Qwen4-35B-A3B BF16 | `QML_DEC_BF16_MMA=1`; `--slots 64 --ctx 4096 --batch 8192 --batch-invariant off` | 1, 32 and 64 users | 2026-12-16 |
+| 2 x B200 | DeepSeek-V4.1-Flash | `--expert-store … --engram … --gpus 2 --slots 8 --ctx 32768`; speculative decoding `--mtp-tokens 5` | 1 user, English and Korean prompts | 2026-12-16 |
+| B200 | Llama 3.1 70B Q4_K_M | `--slots 4 --ctx 8192 --batch-invariant off --embed-model none` | 1 user | 2026-12-16 |
+| H200 | Qwen4-35B-A3B BF16 | `QML_DEC_BF16_MMA=1`; `--slots 12 --ctx 65536 --batch 8192 --batch-invariant off --ple-host on --block-char-china on --mtp-tokens 1` | 1 user (2026-12-16); 8 and 32 users (2026-12-09) | 2026-12-16 |
+| H200 | DeepSeek-V4.1-Flash | `--expert-store … --engram … --slots 8 --ctx 32768`; `--expert-store-cpu 22` for the second value | 1 user | 2026-12-14 |
+| H200 | Gemma 4 31B BF16 | `QML_DEC_BF16_MMA=1`; `--slots 12 --ctx 65536 --batch-invariant off --prefill-batch 1280` | 1 user | 2026-12-15 |
+| RTX A6000 | Qwen4-35B-A3B Q8_0 | `--ple-host on --slots 8 --ctx 16384` | 1 user (400-token answer), 8 users | 2026-12-16 |
+| RTX 4090 | Qwen4-35B-A3B Q8_0 | `--slots 1 --ctx 4096 --expert-host on --ple-host file` | 1 user, 400-token answer, thinking off | 2026-12-16 |
+| RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | `--slots 1 --ctx 4096 --expert-host lend --ple-host file --batch 256 --prefill-batch 1024` | 1 user, 256-token answers in English and Korean | 2026-12-16 |
+| Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | section 4 | 1 user, 256-token answers | 2026-12-16 |
+
+With the model's own sampling (temperature 1.0 and its top_p / top_k) one user decodes 0.2-0.3 ms a token slower on
+the GPUs above (the token is chosen on the GPU). Models whose defaults give no top_k (Amazon Ergo: top_p 0.99, top_k 0)
+take the top-p bound over the ids near the largest logits; Amazon Ergo on two B200 samples about 2-3 ms a token slower
+than at temperature 0 (seeded, 2026-12-17).
+Concurrent numbers with sampling depend on the answers: answers that end early leave fewer requests running.
+

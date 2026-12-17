@@ -1,6 +1,6 @@
 <!--
 SPDX-License-Identifier: AGPL-3.0-only
-Copyright (c) 2026 Korea Platform Service Technology Co., Inc. All rights reserved.
+Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 -->
 # Model files and conversion
 
@@ -95,8 +95,7 @@ The conversion takes the checkpoint shard by shard: each shard's experts and eng
 tensors into a dense-only shard, so the disk never has to hold the whole checkpoint at once (48 shards, about 510 GB, about
 6 s a shard to convert after download). Every expert of one shard was checked byte for byte against the source.
 
-The tools for this step are in the test tree of the source repository today (`ds41_h200_store`, `fetch_convert.py`,
-`ds41_prep.py`); they will move to a supported tool before the source release.
+The tools for this step are not part of this release.
 
 Run:
 

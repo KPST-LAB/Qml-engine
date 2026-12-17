@@ -1,6 +1,6 @@
 <!--
 SPDX-License-Identifier: AGPL-3.0-only
-Copyright (c) 2026 Korea Platform Service Technology Co., Inc. All rights reserved.
+Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 -->
 # The web UI
 
@@ -29,15 +29,16 @@ no packages to install. The one exception is `psycopg2`, needed only when the ac
 One person:
 
 ```
-qml_serve --model M.gguf --store /data/store --mcp-config mcp.json
+qml_serve --model M.gguf --store /data/store --mcp-config mcp.json --embed-model bge-m3-f16.gguf
 ```
 
 A server for many people. The engine trusts only the web UI's signed identity (gateway authentication,
 [accounts.md](accounts.md)):
 
 ```
-qml_serve --model M.gguf --store /data/store --mcp-config mcp.json --auth gateway --gateway-secret-file gw.secret
-ui/run.sh --host 0.0.0.0 --port 8120
+qml_serve --model M.gguf --store /data/store --mcp-config mcp.json --embed-model bge-m3-f16.gguf \
+          --auth gateway --gateway-secret-file gw.secret
+ui/run.sh --host 0.0.0.0 --port 8120     # run.sh works in the ui folder: paths of ui/config.json are read from there
 ```
 
 Step by step (keys, secret, first login): [install.md](install.md) section 1, step 8. All `qml_serve` options: [install.md](install.md) section 8.
@@ -70,7 +71,7 @@ At start the log shows the listen address and the engines, for example
 ```json
 {"host": "127.0.0.1", "port": 8120, "tenant": "default", "signup": "approve",
  "engines": [{"id": "engine1", "title": "QML", "url": "http://127.0.0.1:8080",
-              "auth": "gateway", "secret_file": "gw.secret"}]}
+              "auth": "gateway", "secret_file": "../gw.secret"}]}
 ```
 
 | Key | Meaning | Default |
@@ -82,6 +83,7 @@ At start the log shows the listen address and the engines, for example
 | `admin_password_file` | File whose first line is the first administrator's password (section 4) | a random temporary password |
 | `month_token_limit` | Monthly token limit shown on the usage screen; `0` = not shown | not shown |
 | `var` | Folder for the web UI's own data | `var` |
+| `detached_limit_s` | A request still running this many seconds after its browser left is stopped | `1800` |
 | `engines[]` | The engines the web UI relays to (below) | required |
 
 Each entry of `engines[]`:
