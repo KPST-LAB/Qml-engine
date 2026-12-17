@@ -250,6 +250,8 @@ struct qml_exec
     void *                     runner_kb = nullptr;   // k_b of an older deepseek2 GGUF (attn_kv_b split at load, split_kv_b)
     void *                     runner_ple = nullptr;  // per-layer embedding of kind QML_PLE_NGRAM: each such layer's multipliers, table
                                                       // sizes and first rows, id history and conv history of every slot (ple_alloc)
+    std::vector<uint8_t *>     ple_hist_at, ple_conv_at;  // per such layer: its id history and conv history, state row 0
+    uint64_t                   ple_h_nb = 0, ple_c_nb = 0;  // bytes of one state row of them (ple_io)
     bool                       ba_regrouped = false;  // Qwen3-Next: value heads grouped by key head (regroup_ba, head_map 1)
     // weights the runner reads in another type or joined (wconv_plan): their device copies, and per copy the model tensor (its
     // file bytes in the host arena), the kind and the second tensor of a join
@@ -444,6 +446,35 @@ void io_copy(void * dst, const void * src, uint64_t n, cudaMemcpyKind kind)
     else
         cudaMemsetAsync(dst, 0, n, s);
     cudaStreamSynchronize(s);
+}
+
+//------------------------------------------------------------
+//Func : ple_io
+//one slot's row of every n-gram per-layer embedding layer's id history, then conv history, to or from host memory (after the
+//device's work so far); the slot's row in the half its state is in (rs_half), as rs_io
+//  in: x; slot; get (out) — host bytes to fill (ple_bytes of them), or NULL; set — host bytes to write
+// out: none
+//------------------------------------------------------------
+void ple_io(const qml_exec * x, uint32_t slot, uint8_t * get, const uint8_t * set)
+{
+    const uint64_t row = slot + (x->rs_half.empty() ? 0u : x->rs_half[slot] * x->n_slots);
+    io_wait();
+    for (size_t p = 0; p < x->ple_hist_at.size(); p++)
+    {
+        uint8_t * h = x->ple_hist_at[p] + row * x->ple_h_nb, * c = x->ple_conv_at[p] + row * x->ple_c_nb;
+        if (get)
+        {
+            io_copy(get, h, x->ple_h_nb, cudaMemcpyDeviceToHost);
+            io_copy(get + x->ple_h_nb, c, x->ple_c_nb, cudaMemcpyDeviceToHost);
+            get += x->ple_h_nb + x->ple_c_nb;
+        }
+        else
+        {
+            io_copy(h, set, x->ple_h_nb, cudaMemcpyHostToDevice);
+            io_copy(c, set + x->ple_h_nb, x->ple_c_nb, cudaMemcpyHostToDevice);
+            set += x->ple_h_nb + x->ple_c_nb;
+        }
+    }
 }
 
 //------------------------------------------------------------
@@ -1171,6 +1202,7 @@ void runner_close(qml_exec * x)
     qml_kv_pool_destroy(x->ring_pool), x->ring_pool = nullptr, x->runner_ring = nullptr;
     cudaFree(x->runner_kb), x->runner_kb = nullptr;
     cudaFree(x->runner_ple), x->runner_ple = nullptr;
+    x->ple_hist_at.clear(), x->ple_conv_at.clear(), x->ple_h_nb = x->ple_c_nb = 0;
     x->ring_r = 0;
     x->ring_row.clear();
     x->rs_half.clear();
@@ -2336,8 +2368,8 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
     {
         // per-layer embedding of kind QML_PLE_NGRAM: per such layer (p-th in layer order) the multipliers (seed + 10007 p, SplitMix64,
         // odd), the tables' sizes (the (p tables + j + 1)-th prime after ple_vocab_base - 1) and first rows (int64), the slots' id
-        // history (end-of-text ids) and conv history (zero) in runner_ple. Not part of the stored state yet: the exec refuses state
-        // saves and loads of such a model (state_ok)
+        // history (end-of-text ids) and conv history (zero) in runner_ple. Both are part of the stored state (ple_io); copies,
+        // cuts and rewinds of a slot's state are still refused for such a model
         const uint32_t N = h.ple_ngram, T = (N - 1) * h.ple_heads, H = N - 1, nE = h.mhc_n_stream * h.n_embd;
         const uint64_t cst = QML_CAST(uint64_t, nE) * (h.ple_conv - 1) * N * 4 * n_rows;
         const uint64_t per = (N + 2 * QML_CAST(uint64_t, T)) * 8 + (QML_CAST(uint64_t, H) * n_rows * 4 + 255) / 256 * 256 + cst;
@@ -2377,6 +2409,8 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
             L[l].ple_mult = QML_PTR_CAST(const int64_t *, b), L[l].ple_sizes = L[l].ple_mult + N, L[l].ple_offs = L[l].ple_sizes + T;
             L[l].ple_hist = QML_PTR_CAST(int32_t *, b + v.size() * 8);
             L[l].ple_conv_state = QML_PTR_CAST(float *, b + v.size() * 8 + (QML_CAST(uint64_t, H) * n_rows * 4 + 255) / 256 * 256);
+            x->ple_hist_at.push_back(QML_PTR_CAST(uint8_t *, L[l].ple_hist)), x->ple_conv_at.push_back(QML_PTR_CAST(uint8_t *, L[l].ple_conv_state));
+            x->ple_h_nb = QML_CAST(uint64_t, H) * 4, x->ple_c_nb = cst / n_rows;
             p++;
         }
     }
@@ -3695,6 +3729,7 @@ uint64_t qml_exec_state_bytes(const qml_exec_t * x)
             n += rs_bytes(y, 0) + rs_bytes(y, 1);
     if (x->ring_r)
         n += QML_CAST(uint64_t, x->m->hparams.n_swa - 1) * ring_row_bytes(x);
+    n += x->ple_hist_at.size() * (x->ple_h_nb + x->ple_c_nb);   // n-gram per-layer embedding histories (ple_io)
     return n;
 }
 
@@ -3713,8 +3748,6 @@ qml_status_t qml_exec_state_save(qml_exec_t * x, uint32_t slot, void * dst, uint
         return QML_OK;
     }
     qml_exec_step_wait(x);
-    if (x->runner_ple)                                  // the per-layer embedding's histories are not in the stored state yet
-        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "state of a per-layer embedding of kind ngram: not stored yet");
     if ((!x->n_rec && !x->ring_r) || slot >= x->n_slots || bytes != qml_exec_state_bytes(x) || x->rs_pos[slot] < 0)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_INVALID_ARG), "state save: slot %u, %llu bytes", slot, QML_CAST(unsigned long long, bytes));
     *pos = x->rs_pos[slot];
@@ -3753,8 +3786,6 @@ qml_status_t qml_exec_state_save_at(qml_exec_t * x, uint32_t slot, int32_t pos, 
         return QML_OK;
     }
     qml_exec_step_wait(x);
-    if (x->runner_ple)                                  // the per-layer embedding's histories are not in the stored state yet
-        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "state of a per-layer embedding of kind ngram: not stored yet");
     if (bytes != qml_exec_state_bytes(x) || !qml_exec_state_can(x, slot, pos, owner))
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_INVALID_ARG), "state save: slot %u at %d (states at %d), %llu bytes", slot, pos,
                              slot < x->n_slots ? x->rs_pos[slot] : -1, QML_CAST(unsigned long long, bytes));
@@ -3795,6 +3826,8 @@ qml_status_t qml_exec_state_save_at(qml_exec_t * x, uint32_t slot, int32_t pos, 
                             memset(at, 0, rb);
                 }
     }
+    if (!x->ple_hist_at.empty())
+        ple_io(x, slot, at, nullptr);                          // the n-gram per-layer embedding histories last
     return QML_OK;
 }
 
@@ -3816,8 +3849,6 @@ qml_status_t qml_exec_state_load(qml_exec_t * x, uint32_t slot, const void * src
         return QML_OK;
     }
     qml_exec_step_wait(x);
-    if (x->runner_ple)                                  // the per-layer embedding's histories are not in the stored state yet
-        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "state of a per-layer embedding of kind ngram: not stored yet");
     if ((!x->n_rec && !x->ring_r) || slot >= x->n_slots || bytes != qml_exec_state_bytes(x) || pos < 0)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_INVALID_ARG), "state load: slot %u, %llu bytes", slot, QML_CAST(unsigned long long, bytes));
     const uint8_t * at = QML_PTR_CAST(const uint8_t *, src);
@@ -3857,6 +3888,8 @@ qml_status_t qml_exec_state_load(qml_exec_t * x, uint32_t slot, const void * src
         for (int32_t k = k0; k < pos; k++)
             rr[QML_CAST(size_t, k % R)] = k;
     }
+    if (!x->ple_hist_at.empty())
+        ple_io(x, slot, nullptr, at);                          // the n-gram per-layer embedding histories last
     x->rs_pos[slot] = pos;
     x->rs_owner[slot] = owner;
     return QML_OK;
@@ -3877,8 +3910,8 @@ qml_status_t qml_exec_state_copy(qml_exec_t * x, uint32_t src, uint32_t dst, uin
         return QML_OK;
     }
     qml_exec_step_wait(x);
-    if (x->runner_ple)                                  // the per-layer embedding's histories are not in the stored state yet
-        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "state of a per-layer embedding of kind ngram: not stored yet");
+    if (x->runner_ple)                                  // the per-layer embedding's histories: saved and loaded only (ple_io)
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "state of a per-layer embedding of kind ngram: saved and loaded only");
     if (!x->n_rec && !x->ring_r)
         return QML_OK;
     if (src >= x->n_slots || dst >= x->n_slots || x->rs_pos[src] < 0)
@@ -3971,8 +4004,8 @@ qml_status_t qml_exec_state_cut(qml_exec_t * x, uint32_t slot, uint32_t a, uint3
     if (x->ds41)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "DeepSeek-V4.1: its states are not stored or moved");
     qml_exec_step_wait(x);
-    if (x->runner_ple)                                  // the per-layer embedding's histories are not in the stored state yet
-        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "state of a per-layer embedding of kind ngram: not stored yet");
+    if (x->runner_ple)                                  // the per-layer embedding's histories: saved and loaded only (ple_io)
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "state of a per-layer embedding of kind ngram: saved and loaded only");
     if ((!x->n_rec && !x->ring_r) || !L)
         return QML_OK;
     if (slot >= x->n_slots || x->rs_owner[slot] != owner || x->rs_pos[slot] < QML_CAST(int32_t, a + L))
@@ -4049,8 +4082,8 @@ qml_status_t qml_exec_state_rewind(qml_exec_t * x, uint32_t slot, int32_t pos, u
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "DeepSeek-V4.1: back to %d not kept", pos);
     }
     qml_exec_step_wait(x);
-    if (x->runner_ple)                                  // the per-layer embedding's histories are not in the stored state yet
-        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "state of a per-layer embedding of kind ngram: not stored yet");
+    if (x->runner_ple)                                  // the per-layer embedding's histories: saved and loaded only (ple_io)
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "state of a per-layer embedding of kind ngram: saved and loaded only");
     if (!x->n_rec && !x->ring_r)
         return QML_OK;
     if (slot >= x->n_slots || x->rs_owner[slot] != owner || x->rs_pos[slot] < pos || pos < 0 || (x->n_rec && pos != x->rs_pos[slot]) ||

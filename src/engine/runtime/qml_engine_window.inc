@@ -90,6 +90,79 @@ qml_status_t answer_rewind(qml_engine * e, req_t * q)
 }
 
 //------------------------------------------------------------
+//Func : tawt_cut_log
+//TAWT for a session that holds no KV and computes all its rows this turn (restore_slot gave REBUILD: no stored KV, e.g. a
+//session that left its slot before a capture): the window plan of tawt_cut, the history between the system prefix and the
+//kept tail to the archive and the log trimmed (as tawt_cut does), then the kept rows and the turn's rows renumbered on the
+//host; nothing moves on the device, the turn's prefill computes the kept rows. Before, such a turn failed with "context full"
+//(400) since tawt_cut needs the KV complete (Qwen4-35B-A3B and RTX 4090, iso.py with --slots 2 --ctx 4096: 11 of 72)
+//  in: e; s — slot (n_kv 0, tail_rows the whole log); q — request; rows (in/out) — the turn's rows; W — window; reserve
+// out: QML_OK (cut done or nothing to cut), store errors
+//------------------------------------------------------------
+qml_status_t tawt_cut_log(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_token_rec_t> & rows, uint32_t W, uint32_t reserve)
+{
+    const uint32_t n = QML_CAST(uint32_t, s.rows.size());
+    uint32_t P = 0, c = 0;
+    if (!qml_window_plan(s.rows.data(), n, W, QML_CAST(uint32_t, rows.size()), reserve, e->p.tawt_keep, &P, &c) || c <= P)
+        return QML_OK;                                         // the new turn alone does not fit, or no history to cut
+    std::string raw, text;
+    char piece[512];
+    for (uint32_t i = P; i < c; i++)
+    {
+        if (s.rows[i].flags & QML_TOK_RECALLED)
+            continue;                                          // a recalled copy: its source is in the archive already
+        int32_t k = qml_token_piece(e->tok, s.rows[i].token_id, 0, piece, sizeof piece);
+        if (k > 0)
+            raw.append(piece, QML_CAST(size_t, k));
+    }
+    qml_utf8_sanitize(QML_PTR_CAST(const uint8_t *, raw.data()), raw.size(), text);
+    qml_persist_flush(e->per, s.owner);
+    qml_status_t r = answer_rewind(e, q);
+    if (r != QML_OK)
+        return r;
+    r = e->store->ops->log_trim_to_archive(e->store, &s.id, s.epoch, QML_CAST(int32_t, c), text.c_str());
+    if (r != QML_OK)
+    {
+        qml_log(QML_LOG_WARN, "engine", "TAWT archive of %s failed: %s", s.id.session_id, qml_last_error_detail());
+        return r;
+    }
+    qml_kv_l2_drop(e->l2, s.owner);
+    const uint32_t M = c - P;
+    s.rows.erase(s.rows.begin() + P, s.rows.begin() + c);
+    for (size_t i = P; i < s.rows.size(); i++)
+        s.rows[i].pos -= QML_CAST(int32_t, M);
+    {
+        // recalled turns that left the log may be put in again (as tawt_cut)
+        const int64_t first_turn = s.rows.size() > P ? s.rows[P].turn_no : INT64_MAX;
+        size_t w = 0;
+        for (size_t k = 0; k < s.injected.size(); k++)
+            if (k >= s.injected_turn.size() || s.injected_turn[k] >= first_turn)
+            {
+                s.injected[w] = s.injected[k];
+                if (k < s.injected_turn.size())
+                    s.injected_turn[w] = s.injected_turn[k];
+                w++;
+            }
+        s.injected.resize(w);
+        s.injected_turn.resize(std::min(w, s.injected_turn.size()));
+        s.recalled.erase(std::remove_if(s.recalled.begin(), s.recalled.end(), [&](const std::pair<int64_t, std::string> & x) {
+                             return x.first < first_turn;
+                         }),
+                         s.recalled.end());
+    }
+    for (qml_token_rec_t & x : rows)
+        x.pos -= QML_CAST(int32_t, M);
+    s.tail_rows = QML_CAST(uint32_t, s.rows.size());
+    q->res.n_archived += M;
+    qml_tm_write_begin(e->tm, q->tms);
+    q->tms->archive_tokens += M;
+    qml_tm_write_end(e->tm, q->tms);
+    qml_tm_event(e->tm, QML_TM_EV_TAWT, &s.id, M, QML_CAST(int64_t, s.rows.size() - P));
+    qml_log(QML_LOG_INFO, "engine", "TAWT: session %s without KV: %u of %u rows archived, %zu kept", s.id.session_id, M, n, s.rows.size());
+    return QML_OK;
+}
+
+//------------------------------------------------------------
 //Func : tawt_cut
 //TAWT, kept-KV form: the history between the
 //system prefix and the kept tail goes to the archive (store renumbers the
@@ -110,6 +183,8 @@ qml_status_t tawt_cut(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_tok
     uint32_t W = window_of(e, q);
     const uint32_t n = QML_CAST(uint32_t, s.rows.size());
     const uint32_t reserve = reserve_of(e, req_np(e, q->r), W);
+    if (W && !first && n && !s.n_kv && s.tail_rows == n && !s.repair && n + rows.size() + reserve > W)
+        return tawt_cut_log(e, s, q, rows, W, reserve);      // no KV (a REBUILD restore): the log alone is cut
     if (!W || s.n_kv != n)
         return QML_OK;
     if (n + rows.size() + reserve <= W)

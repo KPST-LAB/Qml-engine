@@ -7355,6 +7355,12 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
             // storage buffers, router plans): Qwen4-35B-A3B Q8_0 grew by 565 MiB over passes of 75 to 4,035 rows after the cache
             (void)stage;
             xkeep = (QML_CAST(uint64_t, p->weight_cache_mb) << 20) + (QML_CAST(uint64_t, 1024) << 20);
+            // a context longer than those rows: a pass late in a long chat attends over more entries than the runner's sizing at
+            // the pass's own length takes, its attention partials up to the runner's limit (640 MiB) besides the 1 GiB (2 x
+            // B200 Amazon Ergo, --ctx 16384, 12 users on 4 slots: passes of 542 rows found no memory for the partials and then
+            // none for a matmul plan, HTTP 500, after the cache had taken the rest)
+            if (e->p.max_ctx > rows)
+                xkeep += QML_CAST(uint64_t, 640) << 20;
             // the vision encoder is made after the runner (its weights, as the file holds them, and its plans and image rows):
             // without room left for it the open failed after the cache took the memory (Qwen4-35B-A3B Q8_0 with its mmproj,
             // RTX 4090). That room is the cache's too: its last slots of so many bytes are lent to the encoder

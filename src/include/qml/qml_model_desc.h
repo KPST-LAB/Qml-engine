@@ -35,6 +35,8 @@ typedef enum
     QML_MIX_ATTN = 0, // softmax attention over KV rows (MHA / GQA / MQA)
     QML_MIX_GDN  = 1, // gated delta net: fixed-size state, no KV rows
     QML_MIX_MLA  = 2, // attention over latent KV rows (V part of the K row, decoupled RoPE part)
+    QML_MIX_PLE_NGRAM = 3, // a state only (qml_state_layer_t.kind), no layer's mixer: the n-gram per-layer embedding of a layer
+                           //   (id history int32 [ple_ngram - 1], then conv history F32: conv_bytes)
 } qml_mixer_kind_t;
 
 //------------------------------------------------------------

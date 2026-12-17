@@ -1073,7 +1073,11 @@ static qml_status_t capture_int8(qml_materializer * m, uint32_t slot, uint32_t p
 //------------------------------------------------------------
 static qml_status_t capture_raw(qml_materializer * m, uint32_t slot, uint32_t pos0, uint32_t n, uint64_t stride, uint64_t bpt, uint8_t * dst)
 {
-    if (!m->host && m->caps && m->caps->n > 0 && stride <= k_cap_bytes)
+    // a pool split over GPUs (qml_serve --gpus) has no one device address for a token's rows (qml_kv_pool_dev_rows refuses):
+    // its rows come by qml_kv_pool_copy_out, which takes each GPU's bytes from its own pool. Before, every capture of such a
+    // pool failed and no session's KV was stored (Ergo on 2 x B200: every restore a REBUILD)
+    void * one = nullptr;
+    if (!m->host && m->caps && m->caps->n > 0 && stride <= k_cap_bytes && qml_kv_pool_dev_rows(m->pool, slot, pos0, 0, 0, &one) == QML_OK)
     {
         cap_hold_t c(m->caps);
         // the page-locked buffer in two halves: the next piece comes from the GPU while the last one is copied out

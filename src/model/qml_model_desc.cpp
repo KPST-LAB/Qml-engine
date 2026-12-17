@@ -243,6 +243,20 @@ extern "C" qml_status_t qml_model_desc_build(const qml_model_base_t * m, qml_dty
         off += QML_CAST(uint64_t, k.k_bytes) + k.v_bytes;
         kv.push_back(k);
     }
+    // n-gram per-layer embedding (Qwen4): per layer with tables, its id history and conv history (qml_exec ple_io), after the
+    // recurrent states. A model of this kind had no stored states before (the executor refused them): its fingerprint changes
+    if (h.ple_kind == QML_PLE_NGRAM && h.ple_ngram >= 2 && h.ple_heads && h.mhc_n_stream && h.ple_conv >= 2)
+        for (uint32_t l = 0; l < h.n_layer; l++)
+            if ((h.ple_layer_mask ? l < 64 && ((h.ple_layer_mask >> l) & 1) : true) && has(m, QML_ROLE_PLE_TABLE, QML_CAST(int32_t, l)))
+            {
+                qml_state_layer_t s;
+                memset(&s, 0, sizeof s);
+                s.layer = QML_CAST(uint16_t, l);
+                s.kind = QML_MIX_PLE_NGRAM;
+                s.conv_bytes = h.mhc_n_stream * h.n_embd * (h.ple_conv - 1) * h.ple_ngram * 4;
+                s.bytes = QML_CAST(uint64_t, h.ple_ngram - 1) * 4 + s.conv_bytes;
+                st.push_back(s);
+            }
     out->layers = copy_of(L);
     out->kv = copy_of(kv);
     out->states = copy_of(st);
