@@ -38,11 +38,11 @@ typedef struct
     // fields added later go here
     uint32_t prompt_style; // 0: "In: ...?\nOut:" and the empty token 29871 (Llama 2); 1: Vicuna v1.5 chat, the answer may start
                            //    with reasoning (ECoT: "TASK: ... ACTION:" then the action tokens and EOS)
-    uint32_t oft;          // 1: OpenVLA-OFT (2026-10-29): one pass of bidirectional attention over the prompt, chunk x action_dim
+    uint32_t oft;          // 1: OpenVLA-OFT: one pass of bidirectional attention over the prompt, chunk x action_dim
                            //    empty action rows and a stop token; the action head reads their last hidden state (qml_vla_chunk)
     uint32_t chunk;        // actions per pass (OFT 8, else 1)
     uint32_t proprio_dim;  // robot state values the projector takes (OFT 8; 0: none); flow: the robot state values
-    uint32_t flow;         // 1: a flow matching policy (SmolVLA, 2026-10-30): the whole model here (qml_vla_flow), no language
+    uint32_t flow;         // 1: a flow matching policy (SmolVLA): the whole model here (qml_vla_flow), no language
                            //    model of the engine; n_rows / n_embd are its image rows and width, chunk its actions per call
     uint32_t steps;        // flow: Euler steps per call
     uint32_t cameras;      // images per call (flow: the checkpoint's cameras; OpenVLA 1; OFT 0 = 1 to 4)

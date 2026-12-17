@@ -300,7 +300,7 @@ qml_status_t block_decrypt(const uint8_t * dek, uint64_t owner_hash, int kind, i
 
 //------------------------------------------------------------
 //Func : block_open
-//rows of an encrypted token block: 24-byte rows, or the 16-byte rows of a block sealed before 2026-10-11 (uint16
+//rows of an encrypted token block: 24-byte rows, or the 16-byte rows of a block sealed earlier (uint16
 //turn numbers, store/qml_token_rec_v1.h), converted; the plaintext size tells them apart (n > 0)
 //  in: dek; owner_hash; kind; seq0; n — rows; body, bytes; out — rows appended
 // out: QML_OK, QML_ERR_INTEGRITY, QML_ERR_FORMAT
@@ -3442,7 +3442,7 @@ qml_status_t a_log_append(qml_store_t * s, const qml_identity_t * id, int64_t ep
 //Func : prune_stale
 //prune_stale: the session's superseded segments (STALE) go now with their payloads. A session that keeps cutting
 //(TAWT) writes a new CHECKPOINT every few turns; left for the sweep (every 5 minutes) the old ones grew its file by
-//its whole KV each time (web UI run, 2026-10-09: 25 GB for one session over 1,000 turns). Only the owner writes a
+//its whole KV each time (web UI run: 25 GB for one session over 1,000 turns). Only the owner writes a
 //session's segments and its restores do not overlap its captures, so nothing reads them; a reader that did would
 //find the row gone and compute the KV instead. Other sessions' rows stay for the sweep
 //  in: s — store; owner — session

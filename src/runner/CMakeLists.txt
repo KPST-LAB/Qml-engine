@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
-# src/runner/CMakeLists.txt — libqml_runner (split from src/CMakeLists.txt 2026-12-14; the layers: src/CMakeLists.txt)
+# src/runner/CMakeLists.txt — libqml_runner (split from src/CMakeLists.txt; the layers: src/CMakeLists.txt)
 
 add_library(qml_runner_obj OBJECT qml_runner.cpp qml_runner_cpu.cpp)
 # --expert-host-cpu's workers: every fp32 step rounded on its own, as the decode kernels' __fadd_rn / __fmul_rn (no contraction into fma)

@@ -48,7 +48,7 @@ typedef struct
     uint32_t live_cut;         // 1 (default) = the asking session's live rows (turn >= live_min_turn, in its context)
                                // are ranked with the others and go in as records as well (not the last exchange): among
                                // dozens of facts of one sentence form in the context the model answers another one's
-                               // (Memory Stress, Qwen3-30B; llama.cpp the same), next to the question the right one.
+                               // (the memory test, Qwen3-30B; llama.cpp the same), next to the question the right one.
                                // And when the question has identifiers (words with a number: "해솔2", "EPH9DU") and
                                // some row has one, rows with none are left out ("해솔5" for "해솔2", unrelated turns).
                                // 0 = live rows left out of the ranking and no row left out (the conversation search tool)
@@ -64,7 +64,7 @@ typedef struct
     uint32_t skip_live;        // RIG as TAWT logic (--rig-blocks turn): rows still in this session's context are no
                                // candidates at all (not ranked, not counted for the identifier rule or the threshold):
                                // only archived turns come back. Ranked in, the earlier questions of the same form took
-                               // every place in both lists and raised the gate (web UI memstress run 4, H200: 41 / 300)
+                               // every place in both lists and raised the gate (a memory test through the web UI, H200: 41 / 300)
     uint32_t no_filter;        // 1 = no identifier filter and no relevance threshold (qml_serve --rig-filter off): the rows
                                // rank by embedding + BM25 alone, as the qml-router recall of its 20,000-turn test
     uint32_t lexical_only;     // 1 = the qml-router recall of its 20,000-turn test and the multi-agent runs as it was: every
@@ -100,7 +100,7 @@ typedef struct
     int64_t  created_us;
     float    score;            // fused rank score; -1 = a row of the question's segment (segments)
     uint32_t reserved;
-    int64_t  turn_no;          // int64 since 2026-10-11
+    int64_t  turn_no;          // int64
 } qml_rig_hit_t;
 
 QML_PACK_END

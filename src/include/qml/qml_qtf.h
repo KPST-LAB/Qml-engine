@@ -17,7 +17,7 @@
 //   int64_t  turn_no[n_tokens]    (8-byte aligned: the header and the two int32 columns end on 8)
 //   uint8_t  role[n_tokens]       qml_turn_role_t
 //   uint8_t  flags[n_tokens]      QML_TOK_* bits
-// "QTF1" (before 2026-10-11) had a uint16_t turn_no column; QTF is built in memory only, so no QTF1 is read.
+// "QTF1" had a uint16_t turn_no column; QTF is built in memory only, so no QTF1 is read.
 //
 // Token ids are meaningful only under one tokenizer, so the header
 // carries the vocabulary fingerprint; a QTF from another tokenizer is
@@ -30,7 +30,7 @@
 
 QML_EXTERN_C_BEGIN
 
-#define QML_QTF_MAGIC 0x32465451u // "QTF2": int64 turn numbers (2026-10-11; "QTF1" had uint16)
+#define QML_QTF_MAGIC 0x32465451u // "QTF2": int64 turn numbers ("QTF1" had uint16)
 
 //------------------------------------------------------------
 //Type : qml_turn_role_t
@@ -111,7 +111,7 @@ typedef struct
 
 //------------------------------------------------------------
 //Type : qml_token_rec_t
-//row form of one QTF element (SQLite qml_token_log row). 24 bytes since 2026-10-11 (int64 turn_no
+//row form of one QTF element (SQLite qml_token_log row). 24 bytes (int64 turn_no
 //at the end); the 16-byte form before it (uint16 turn_no after token_id) is read from older encrypted
 //token blocks and QSF files only (store/qml_token_rec_v1.h)
 //------------------------------------------------------------

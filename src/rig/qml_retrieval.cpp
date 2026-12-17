@@ -1797,7 +1797,7 @@ qml_status_t qml_rig_select(qml_store_t * s, qml_embedder_t * e, qml_rig_cache_t
         // no candidate at all: no embedding (it runs one question at a time and made concurrent turns wait,
         // chat_check users). Live rows are candidates too (live_cut): a conversation wholly in the context still has
         // its matching turns put next to the question; returning here whenever nothing was outside the context kept
-        // every long-context model (no TAWT yet) from any record (Memory Stress across models, Llama-3.1-8B 16 of 30)
+        // every long-context model (no TAWT yet) from any record (the memory test across models, Llama-3.1-8B 16 of 30)
         if (cand.empty() || (!p->live_cut && !outside))
             return QML_OK;
         // the candidates put without a vector get theirs now; the relevance threshold is measured on rows with one
@@ -1872,9 +1872,9 @@ qml_status_t qml_rig_select(qml_store_t * s, qml_embedder_t * e, qml_rig_cache_t
     if (fq && *fq)
     {
         // the context's rows come back from the word index too and are dropped below: asked for on top of lex_k, so
-        // they do not take the places of archived rows (memstress run 4: 300 questions of one form in the context).
+        // they do not take the places of archived rows (a memory test: 300 questions of one form in the context).
         // session_only: the word index is searched inside the session (the index is tagged by scope; a scope-wide
-        // top-k was filled by 200 kept question rows of an older session, H200 2026-10-13, and the session got no row)
+        // top-k was filled by 200 kept question rows of an older session, H200, and the session got no row)
         const size_t lex_k = p->lex_k + std::min<size_t>(n_live, 1024);
         std::vector<int64_t> ids(lex_k);
         int n = 0;
@@ -1915,11 +1915,11 @@ qml_status_t qml_rig_select(qml_store_t * s, qml_embedder_t * e, qml_rig_cache_t
     free(fq);
     // 2b. rows with every identifier of the question (an AND query of them: "하늘12"), ranked in first. Questions of
     // one form asked before (answered from memory: the user's text alone) share the form's words and filled the word
-    // and meaning lists once the window had archived them (Memory Stress with questions and answers kept, Qwen3-30B:
+    // and meaning lists once the window had archived them (the memory test with questions and answers kept, Qwen3-30B:
     // from question 253 the fact's row was in neither list, five other names' questions went in, 421 / 500); with
     // the fact's row in the list the identifier rule below leaves the others out. Only rows missing from both lists are
     // added (a row the lists have keeps its score: raised here, the same name's other turns passed the fused-score cut
-    // and went in next to a fact of the context, and the model answered another name's code: standard Memory Stress
+    // and went in next to a fact of the context, and the model answered another name's code: the standard memory test
     // 1,997 / 2,000), and a row only this query found goes in only above the relevance threshold
     std::unordered_set<int64_t> id_only;                       // rows found by the identifier query alone
     int64_t id_best = -1;                                      // the identifier query's best row
@@ -2069,14 +2069,14 @@ qml_status_t qml_rig_select(qml_store_t * s, qml_embedder_t * e, qml_rig_cache_t
     // identifiers of the question: its words with a number (a name's number, a code, a room, a year: "아라1", "EPH9DU",
     // "2024"). When some row has one, a row with none is about another one of the same form ("해솔5" for a question
     // about "해솔2") or about something else: left out. The meaning cannot tell such names apart, and next to the right
-    // record the model took the other's code or mixed two (Memory Stress: another person's code answered, a code cut
+    // record the model took the other's code or mixed two (the memory test: another person's code answered, a code cut
     // short; a value that changed answered as a blend of old and new among unrelated turns). A row of the same one
     // stays, also when its value changed (both go in; the block says to follow the newer). A question without one:
     // as before
     const std::unordered_set<std::string> qids = idents_of(question), qunits = units_of(question);
     // every identifier of the question (a date is three: "2021년 5월 11일" -> 2021, 5, 11): with any one enough, a record of
     // another day sharing the month or the day number stood next to the question and the model took its value over
-    // the fact it had, and repeated it when asked again (memcont_split years data, Llama-3.3-70B 101 / 120, Llama-3.1-8B
+    // the fact it had, and repeated it when asked again (a memory test with dates, Llama-3.3-70B 101 / 120, Llama-3.1-8B
     // forget 405 / 433: the misses were other days' values)
     auto has_id = [&](int64_t rid) {
         if (!words_of(rid))
@@ -2103,7 +2103,7 @@ qml_status_t qml_rig_select(qml_store_t * s, qml_embedder_t * e, qml_rig_cache_t
     auto is_ask = [&](int64_t rid) { return words_of(rid) && asks[rid]; };
     // the same question asked before: a turn answered from memory joins with the user's text only (commit_turn), so
     // its row is the question itself without an answer. Once archived it is the closest row to the question again, has
-    // its identifier, and set the gate for the fact's row while saying nothing (web UI memstress and memcont_split:
+    // its identifier, and set the gate for the fact's row while saying nothing (memory tests through the web UI:
     // "가람6 프로젝트의 배포 키는 무엇인가요?" injected alone, the model answered that the key was not given). Such a
     // row counts for nothing here and goes last
     auto same_q = [&](int64_t rid) {
@@ -2119,7 +2119,7 @@ qml_status_t qml_rig_select(qml_store_t * s, qml_embedder_t * e, qml_rig_cache_t
     // the fact asked about still in the context: a row of the context with the question's identifier (not the question
     // itself asked before) anchors the identifier rule as a row outside would, without going in itself. TAWT logic puts
     // nothing of the context next to the question, and without the anchor rows of the same form about others went in
-    // and the model took their value over the fact it had (memcont_split, Llama-3.3-70B: "라온4 팀의 출입 코드"
+    // and the model took their value over the fact it had (a memory test, Llama-3.3-70B: "라온4 팀의 출입 코드"
     // answered with 찬솔4's code, 6 of 6 misses). With the anchor those rows stay out, and nothing goes in: the answer
     // is in the context
     bool id_rows = false;
@@ -2155,10 +2155,10 @@ qml_status_t qml_rig_select(qml_store_t * s, qml_embedder_t * e, qml_rig_cache_t
     // the identifier query's best row (every identifier of the question, most of its words: the fact asked about) found
     // in a list already gets the identifier query's first place too. Kept as it was, it stood behind the same name's rows
     // about other things that only the identifier query found (places 0, 1, 2 of that query), one of them went in, and the
-    // fused-score cut left the fact out (Memory Stress 20,000 turns with the questions and answers kept, ctx 8192, Qwen4
+    // fused-score cut left the fact out (the memory test 20,000 turns with the questions and answers kept, ctx 8192, Qwen4
     // UD-Q4_K_XL on the RTX 4070 Laptop: the fact 22nd to 134th in the embedding list only, the archived questions of its
     // form on top; 494 / 500, every miss so). Only this row: raising every listed row put the same name's other turns in
-    // next to a fact of the context (standard Memory Stress 1,997 / 2,000, above). A question asked before is not raised
+    // next to a fact of the context (the standard memory test 1,997 / 2,000, above). A question asked before is not raised
     if (id_best >= 0 && id_best_listed && rows.count(id_best) && !same_q(id_best) && !is_ask(id_best))
     {
         score[id_best] += 1.0 / (k_rrf + 1.0);
@@ -2180,7 +2180,7 @@ qml_status_t qml_rig_select(qml_store_t * s, qml_embedder_t * e, qml_rig_cache_t
                     }), order.end());
     std::stable_partition(order.begin(), order.end(), [&](int64_t rid) { return !same_q(rid); });
     // a live turn that matches goes in as a record too, in front of the question: the model finds a fact among dozens
-    // of the same form in its context unreliably (Memory Stress, Qwen3-30B: another person's code of the same sentence
+    // of the same form in its context unreliably (the memory test, Qwen3-30B: another person's code of the same sentence
     // form answered; llama.cpp the same) and reliably when the line is next to the question (archived facts, injected so:
     // 47 / 47). Not the session's last exchange: it stands right before the question already
     int64_t last_live = 0;
@@ -2224,7 +2224,7 @@ qml_status_t qml_rig_select(qml_store_t * s, qml_embedder_t * e, qml_rig_cache_t
             continue;                                          // a question asked before, without its answer: says nothing
         // far below the best row in the fused score: a row in one list only (1 / 62) against one in both (2 / 61) is
         // left out; two rows the lists disagree on both stay. With a fixed count the 2nd to 5th rows were records of
-        // other days of the same year, and the model took their values (memcont_split years data, Llama-3.1-8B
+        // other days of the same year, and the model took their values (a memory test with dates, Llama-3.1-8B
         // 9 misses, all with 2 to 4 such rows next to the record)
         if (*out_n > 0 && score[order[i]] < 0.7 * score[order[0]])
             break;
@@ -2366,7 +2366,7 @@ qml_status_t qml_rig_block(qml_store_t * s, qml_rig_hit_t * hits, int * n, const
     });
     // the "latest" mark: on the newest line that holds a value - a word with a number that is not an identifier of the
     // question (a code, a number); none such: the last line. Without a mark the model answered a value that changed with
-    // the old one (Memory Stress, dates: 3 of 20); on the newest line whatever it says, a newer line about the same name
+    // the old one (the memory test, dates: 3 of 20); on the newest line whatever it says, a newer line about the same name
     // but something else ("the access card changes next month" for "the access code?") was answered (5 of 300)
     const std::unordered_set<std::string> qids = p->question ? idents_of(p->question) : std::unordered_set<std::string>();
     size_t mark = kept.size() - 1;

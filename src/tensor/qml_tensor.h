@@ -493,7 +493,7 @@ typedef struct
     uint64_t      mix_h_rs;
     const float * mix_a;
     float *       x_out;
-    // (appended 2026-12-10) gated kind: w_type QML_TENSOR_T_Q8_0R says w_down, w_inj and w_up are Q8_0R rows (any other value:
+    // gated kind: w_type QML_TENSOR_T_Q8_0R says w_down, w_inj and w_up are Q8_0R rows (any other value:
     // BF16 as above). A route of up to 64 rows reads them as they are; one of more rows first writes their bf16 values to
     // w_bf ([(2 rank + n) n E] bf16, 16-byte aligned: W_down, W_inj, W_up) and reads those (the same bits as bf16 weights)
     void *        w_bf;
@@ -529,7 +529,7 @@ typedef struct
     const int64_t *  sizes;        // [(ngram - 1) heads] table sizes (device)
     const int64_t *  offs;         // [(ngram - 1) heads] first rows (device)
     const void *     table;        // [rows of all tables][head_dim]
-    int              table_type;   // QML_TENSOR_T_BF16 or QML_TENSOR_T_F32 (QML_TENSOR_T_Q8_0 since 2026-12-10: GGUF qwen4exp)
+    int              table_type;   // QML_TENSOR_T_BF16 or QML_TENSOR_T_F32 (QML_TENSOR_T_Q8_0 GGUF qwen4exp)
     uint64_t         table_nb1;    // bytes per table row
     float *          out;          // [n_all][(ngram - 1) heads head_dim]
     // gate
@@ -543,7 +543,7 @@ typedef struct
     // lookup, with slot_dev: device, the slot whose hist row sequence s writes at slot_out_dev[s * slot_dev_stride], or NULL:
     // slot_dev's
     const uint32_t * slot_out_dev;
-    // lookup (appended 2026-12-10): the tables in host memory the GPU does not read (a file mapping): the rows' table rows
+    // lookup: the tables in host memory the GPU does not read (a file mapping): the rows' table rows
     // gathered by the host into a staging buffer (qml_tensor_ple_host_t; table unused), or NULL
     struct qml_tensor_ple_host * host;
 } qml_tensor_ple_t;
@@ -562,7 +562,7 @@ typedef struct qml_tensor_ple_host
     uint8_t *        rows;         // pinned mapped [max_rows][table_nb1]: the gathered rows
     uint8_t *        rows_dev;     // its device address
     uint64_t         max_rows;     // (pass rows) x (ngram - 1) heads at most
-    // (appended 2026-12-10) qml_tensor_ple_host_start: a host thread answers the gathering instead of a host function of the
+    // qml_tensor_ple_host_start: a host thread answers the gathering instead of a host function of the
     // stream (RTX 4090 Qwen4 Q8_0 decode 9.84 -> 9.74 ms/token). The lookup raises flags[0], the thread copies the rows and
     // sets flags[1] to it, a one-block kernel waits for that and copies the rows to rows_buf. All NULL: the host function
     uint32_t *       flags;        // pinned mapped [2]: the request and the answer (sequence numbers)
@@ -570,7 +570,7 @@ typedef struct qml_tensor_ple_host
     uint32_t *       seq_dev;      // device: the last request's sequence number
     uint8_t *        rows_buf;     // device [max_rows][table_nb1]: the rows the waiting kernel copies
     void *           thread;       // the thread (internal)
-    // (appended 2026-12-15, qml_serve --expert-host hybrid; fd 0 = none = as before) fd > 0: an open descriptor of the model
+    // (qml_serve --expert-host hybrid; fd 0 = none = as before) fd > 0: an open descriptor of the model
     // file behind table, the table's first row at byte file_off of it; the gathering then keeps no pages: each row from a row
     // cache of cache_rows rows (4-way sets, the row used least recently leaves; 0 = none), else from table as without it (the
     // pages of the missing rows asked for at once, then copied) and those pages let go (MADV_DONTNEED). The gatherings of
@@ -650,7 +650,7 @@ enum
 enum
 {
     QML_TENSOR_T_Q3_KR = 200,    // Q3_K: per 32 values 16 bytes of codes + 4 (byte b: value b low nibble, b + 16 high), d f16, two int8 scales
-    QML_TENSOR_T_Q8_0R = 201     // (appended 2026-12-10) Q8_0: a row of K values (K multiple of 256) as the K int8 values, then the K / 32
+    QML_TENSOR_T_Q8_0R = 201     // Q8_0: a row of K values (K multiple of 256) as the K int8 values, then the K / 32
                                  // f16 scales (K / 32 x 34 bytes a row); value i = int8[i] x d[i / 32]. The gated hyper-connection weights
                                  // on compute capability 8.x (qml_tensor_mhc_t.w_type), read as the bf16 values bf16_rn(q x d)
 };
@@ -671,7 +671,7 @@ enum
 {
     QML_TENSOR_T_IQ3_XXS = 18,   // 256 values in 98 bytes: d f16, 8-bit grid indices (4 magnitudes each), per 32 values signs and a 4-bit scale
     QML_TENSOR_T_IQ4_XS = 23,    // 256 values in 136 bytes: d f16, 6-bit scales per 32 values, 4-bit indices into 16 non-uniform levels
-    QML_TENSOR_T_IQ4_NL = 20     // (appended 2026-12-10) 32 values in 18 bytes: d f16, 4-bit indices into IQ4_XS's 16 levels (Q4_0's
+    QML_TENSOR_T_IQ4_NL = 20     // 32 values in 18 bytes: d f16, 4-bit indices into IQ4_XS's 16 levels (Q4_0's
                                  // layout); qml_tensor_embed_rows only (unsloth Qwen4 UD-Q4_K_XL token_embd)
 };
 
@@ -705,7 +705,7 @@ qml_tensor_status_t qml_tensor_repack(int type, const void * src, uint64_t nb1, 
 QML_API int qml_tensor_dequant_block(int type, uint32_t * bytes, uint32_t * values);
 
 //------------------------------------------------------------
-//Func : qml_tensor_dequant_experts_block (2026-12-09)
+//Func : qml_tensor_dequant_experts_block
 //  in: type — QML_TENSOR_T_*; bytes, values (out, may be NULL)
 // out: 1 when qml_tensor_dequant_bf16_experts / _at take the type: qml_tensor_dequant_block's types and IQ3_XXS, IQ4_XS
 //------------------------------------------------------------
@@ -724,7 +724,7 @@ QML_API qml_tensor_status_t qml_tensor_dequant_bf16(int type, const void * src, 
 //chosen experts of an expert tensor to bf16, in a given order: output matrix s = expert order[s] (rows_per rows each)
 //  in: type; src, nb1 — expert rows (expert e's first row at row e * rows_per); rows_per; k; order — device [n_order];
 //      n_order; dst — bf16 [n_order][rows_per][k]; st; slot, pool — the expert cache of --expert-host
-//      (qml_tensor_moe_dec_t.cache_slot and one of its pools, appended 2026-12-09): an expert slot[e] >= 0 is read from
+//      (qml_tensor_moe_dec_t.cache_slot and one of its pools): an expert slot[e] >= 0 is read from
 //      pool + slot[e] * pool_nb2 (0: rows_per nb1); NULL: none; stage — the other experts' rows on the device at their place
 //      in order ([n_order][rows_per][nb1], qml_tensor_moe_ffn copies them there), or NULL: read from src
 // out: status
@@ -875,15 +875,15 @@ typedef struct
     // aligned (taken by the H200 device block's flow of bf16 GEMM results, c_type QML_TENSOR_T_BF16, and by qml_tensor_moe_ffn;
     // the other blocks refuse it or are not given it)
     int             in_type;
-    // the expert cache of --expert-host (appended 2026-12-09; cache_slot NULL = none; qml_tensor_moe_dec_t.cache_slot and its
+    // the expert cache of --expert-host (cache_slot NULL = none; qml_tensor_moe_dec_t.cache_slot and its
     // pools): qml_tensor_moe_ffn's expanded path reads an expert the cache holds from its pool instead of gate / up / down
     const int32_t * cache_slot;
     const void *    cache_gate, * cache_up, * cache_down;
     uint64_t        cache_gate_nb2, cache_up_nb2, cache_down_nb2;   // as qml_tensor_moe_dec_t's (0: the expert's own rows)
-    // exclusive tiers (appended 2026-12-15; 0 = none): as qml_tensor_moe_dec_t.cache_ram, gate / up / down are the RAM slots'
+    // exclusive tiers (0 = none): as qml_tensor_moe_dec_t.cache_ram, gate / up / down are the RAM slots'
     // pools and an expert the cache lacks is read from RAM slot -cache_slot[e] - 2
     uint32_t        cache_ram;
-    // Amazon Ergo (qml_tensor_moe_ffn's expanded path only; appended 2026-12-15): act 4 = ReLU^2 of the up rows, no gate rows
+    // Amazon Ergo (qml_tensor_moe_ffn's expanded path only): act 4 = ReLU^2 of the up rows, no gate rows
     // read (gate may be up); exp_out_norm [n_expert][hidden] or NULL: each slot's down output RMS-normed by its expert's own
     // weight (eps norm_eps) before the weighted sum (as qml_tensor_moe_dec_t); chunk_experts > 0: the used experts expanded
     // and multiplied chunk_experts at a time (the converted weights and the stage hold that many: Ergo's 256 bf16 experts are
@@ -891,7 +891,7 @@ typedef struct
     const float *   exp_out_norm;
     float           norm_eps;
     uint32_t        chunk_experts;
-    // the expert cache's copies over two PCIe links (appended 2026-12-15; 0 = none, as qml_runner_model_t.expert_peer): GPU
+    // the expert cache's copies over two PCIe links (0 = none, as qml_runner_model_t.expert_peer): GPU
     // peer_gpu - 1 copies every second uncached expert from host memory over its own PCIe into a small buffer of its own and
     // on over NVLink into this GPU's stage (its own stream, buffer and events, kept by the qml_tensor_moe_t)
     uint32_t        peer_gpu;
@@ -1003,7 +1003,7 @@ qml_tensor_status_t qml_tensor_moe_matmul(qml_tensor_moe_t * m, const qml_tensor
 QML_API qml_tensor_status_t qml_tensor_moe_ffn(qml_tensor_moe_t * m, const qml_tensor_moe_ffn_t * f, cudaStream_t st);
 
 //------------------------------------------------------------
-//Func : qml_tensor_moe_reserve (2026-12-10)
+//Func : qml_tensor_moe_reserve
 //qml_tensor_moe_ffn's large buffers grown now for passes of up to tokens rows (later calls of no more rows do not grow
 //them: with --expert-host's cache beside them the memory is not there later)
 //  in: m; tokens; hidden, width; n_expert, k_used; stage_bytes — the expert cache's stage (the largest matrix kind's
@@ -1287,15 +1287,15 @@ typedef struct
     // tokens of a script kept out of the answer, qml_sampling_params_t.block_char_china). ban_ids NULL or n_ban 0: none
     const int32_t *  ban_ids;         // [n_ban] (device), each below n_vocab
     uint32_t         n_ban;
-    // (appended 2026-12-10) rows with bit 2 (4) of ignore_eog[row] draw without ban_ids[0 .. n_ban_first - 1] only (the
+    // rows with bit 2 (4) of ignore_eog[row] draw without ban_ids[0 .. n_ban_first - 1] only (the
     // kana of block_char_china 2, the Han ideographs after them allowed)
     uint32_t         n_ban_first;
-    // (appended 2026-12-11) ban_ids[n_ban_first .. n_ban_first + n_ban_simplified - 1]: the simplified-only Han ideographs.
+    // ban_ids[n_ban_first .. n_ban_first + n_ban_simplified - 1]: the simplified-only Han ideographs.
     // Rows with bit 3 (8) draw without ban_ids[0 .. n_ban_first + n_ban_simplified - 1] (kana and simplified-only:
     // block_char_china 3), with bit 4 (16) without ban_ids[n_ban_first .. n_ban_first + n_ban_simplified - 1] only
     // (block_char_china 4)
     uint32_t         n_ban_simplified;
-    // (appended 2026-12-11) ban_ids[n_ban - n_ban_other .. n_ban - 1]: the tokens of the other letter scripts
+    // ban_ids[n_ban - n_ban_other .. n_ban - 1]: the tokens of the other letter scripts
     // (qml_sampling_params_t.block_char_other). Rows with bit 5 (32) draw without them; bits 1 - 4 then read only the first
     // n_ban - n_ban_other ids (bit 1: all of those)
     uint32_t         n_ban_other;
@@ -1381,7 +1381,7 @@ typedef enum
 struct qml_device_i8_group_s;   // device/qml_device.h
 
 //------------------------------------------------------------
-//Type : qml_tensor_cpu_job_t — the job board between the decode kernels and the CPU expert workers (2026-12-11, qml_serve
+//Type : qml_tensor_cpu_job_t — the job board between the decode kernels and the CPU expert workers (qml_serve
 //--expert-host-cpu): in mapped host memory; the GPU writes a job and then bumps seq, the CPU writes the down rows y and then sets
 //done = seq. The arrays follow the header at the byte offsets o_*: pair [pairs_max] (pair index | expert << 16), xq
 //[rows_max][e_max] int8, xd / xs [rows_max][e_max / 32] fp32, y [pairs_max][e_max] fp32 (row k: the job's k-th pair)
@@ -1445,7 +1445,7 @@ typedef struct
                                                        //   choice scores; only the n_group_used best groups' experts are chosen;
                                                        //   0 / 1: none
     float           act_beta, act_value_beta;          // act 3: act_beta tanh(g / act_beta) sigmoid(g) times act_value_beta tanh(u / act_value_beta)
-    // expert cache (appended 2026-12-09, qml_serve --expert-host; cache_slot NULL = none): gate / up / down hold every expert
+    // expert cache (qml_serve --expert-host; cache_slot NULL = none): gate / up / down hold every expert
     // in host memory the GPU reads (pinned, mapped); the cache keeps n_cache of them in device pools of the same rows. After
     // the routing, the call's experts the cache lacks are copied into the slots used least recently (LRU on the device; a slot
     // of an expert this call uses is never taken), and the expert kernels read a cached expert from its pool, any other one
@@ -1457,14 +1457,14 @@ typedef struct
     uint32_t *      cache_stamp;                       // [n_cache + 1]: the call a slot was used last; [n_cache]: calls so far (0 at the start)
     void *          cache_gate, * cache_up, * cache_down;   // pools: [n_cache][F][gate_nb1], [n_cache][F][up_nb1], [n_cache][E][down_nb1]
     uint32_t        n_cache;                           // slots of the pools
-    // slots shared by the layers (appended 2026-12-09, 0: the cache is the layer's own): this layer's table cache_slot is the
+    // slots shared by the layers (0: the cache is the layer's own): this layer's table cache_slot is the
     // part from cache_key0 of one table of every layer sharing cache_expert / cache_stamp / the pools (cache_key0 = the layer's
     // index times n_expert); a slot's key is cache_key0 + expert, and a slot one layer takes leaves the other layer's table
     uint32_t        cache_key0;
-    // bytes between two slots of the pools (appended 2026-12-09; 0: the expert's own F gate_nb1, F up_nb1, E down_nb1): layers
+    // bytes between two slots of the pools (0: the expert's own F gate_nb1, F up_nb1, E down_nb1): layers
     // whose experts differ in size (mixed quantization) sharing slots sized for the largest; multiples of 16
     uint64_t        cache_gate_nb2, cache_up_nb2, cache_down_nb2;
-    // CPU experts (appended 2026-12-11, qml_serve --expert-host-cpu; cpu_job NULL = none): with the cache (cache_slot), a call copies
+    // CPU experts (qml_serve --expert-host-cpu; cpu_job NULL = none): with the cache (cache_slot), a call copies
     // at most cpu_swap of the experts the cache lacks into it; the pairs of the other uncached experts are posted to the board
     // (cpu_post_k) and computed by the CPU from the experts in host memory with the call's int8 rows, the integer group sums and
     // the fp32 steps in the expert kernels' order; the expert kernels skip them and the CPU's down rows go into the pairs'
@@ -1473,14 +1473,14 @@ typedef struct
     qml_tensor_cpu_job_t * cpu_job;                    // the board's device address
     uint32_t        cpu_swap;                          // experts a call copies into the cache at most
     uint32_t        cpu_rows_max, cpu_pairs_max, cpu_e_max;   // the board's capacity
-    // each selected expert's output RMS-normed by its own weight before the weighted sum (appended 2026-12-12, Amazon Ergo):
+    // each selected expert's output RMS-normed by its own weight before the weighted sum (Amazon Ergo):
     // [n_expert][E] weights (eps norm_eps), or NULL
     const float *   exp_out_norm;
-    // qml_serve --expert-peer (appended 2026-12-12): with the cache (cache_slot), QML_TENSOR_MOE_PEER_WORDS words in the calling
+    // qml_serve --expert-peer: with the cache (cache_slot), QML_TENSOR_MOE_PEER_WORDS words in the calling
     // GPU's memory, zero before the first call: the cache's copies go in pieces that this GPU's copy kernel and another GPU's
     // qml_tensor_moe_peer_copy (over its own PCIe, writing here over NVLink) take in turn; NULL = this GPU copies them all
     uint32_t *      peer_board;
-    // exclusive tiers (appended 2026-12-15, the runner's expert_ram_slots; cache_ram 0 = none): every expert is in exactly one of
+    // exclusive tiers (the runner's expert_ram_slots; cache_ram 0 = none): every expert is in exactly one of
     // a pool slot and a host RAM slot. gate / up / down are then the RAM slots' pools ([RAM slots][F][gate_nb1] ...: gate_nb2,
     // up_nb2, down_nb2 equal to the pools' slot bytes) and cache_slot[e] <= -2 says "in RAM slot -cache_slot[e] - 2" (-1 is not
     // used). The cache step takes up to cache_spare[0] of the call's missing experts into spare pool slots while the slots they

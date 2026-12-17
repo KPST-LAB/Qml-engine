@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 //
-// store/qml_token_rec_v1.h — token rows and segment index rows as stored before 2026-10-11 (uint16 turn
+// store/qml_token_rec_v1.h — token rows and segment index rows as stored earlier (uint16 turn
 // numbers). Read only: encrypted token blocks of 16-byte rows and QSF files of abi 1 are converted to the
 // current qml_token_rec_t / qml_iskv_segment_t when read. Nothing writes them.
 
@@ -16,7 +16,7 @@
 QML_PACK_BEGIN
 
 //------------------------------------------------------------
-//Type : qml_token_rec_v1_t — qml_token_rec_t before 2026-10-11
+//Type : qml_token_rec_v1_t — qml_token_rec_t
 //------------------------------------------------------------
 typedef struct
 {
@@ -29,7 +29,7 @@ typedef struct
 } qml_token_rec_v1_t;
 
 //------------------------------------------------------------
-//Type : qml_iskv_segment_v1_t — qml_iskv_segment_t before 2026-10-11 (QSF abi 1 ISKV_INDEX rows)
+//Type : qml_iskv_segment_v1_t — qml_iskv_segment_t earlier (QSF abi 1 ISKV_INDEX rows)
 //------------------------------------------------------------
 typedef struct
 {

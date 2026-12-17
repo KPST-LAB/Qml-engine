@@ -47,7 +47,7 @@ int log_threshold()
     static int level = -1;
     if (level < 0)
     {
-        // a number (0 debug .. 3 error) or its name; before 2026-10-31 a name was read as 0 (debug)
+        // a number (0 debug .. 3 error) or its name; earlier a name was read as 0 (debug)
         const char * e = qml_env_get(QML_ENV_LOG_LEVEL);
         level = QML_LOG_INFO;
         static const char * const k_names[] = {"debug", "info", "warn", "error"};

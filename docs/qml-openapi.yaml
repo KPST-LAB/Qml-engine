@@ -3388,7 +3388,7 @@ components:
       description: QML extension object of an answer
       properties:
         session_id: {type: string}
-        session_key: {type: string, example: "kpst::jun::17"}
+        session_key: {type: string, example: "acme::alice::17"}
         context_tokens: {type: integer}
         restored_tokens: {type: integer}
         prefill_tokens: {type: integer}

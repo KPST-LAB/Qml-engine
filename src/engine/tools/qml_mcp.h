@@ -18,7 +18,7 @@
 // A server of "kind": "http" is no process: a REST tool declared in the configuration (base_url, key_file, tools with input_schema,
 // request, poll, result, cleanup) that qml_serve runs itself (engine/tools/qml_mcp.cpp, kind http: the request, the job polled to its
 // end, its result kept as the call's file, the job deleted).
-// A server of "kind": "mcp-http" is a remote MCP server over Streamable HTTP (MCP 2025-06-18): every message
+// A server of "kind": "mcp-http" is a remote MCP server over Streamable HTTP (MCP: every message
 // a POST of its JSON-RPC text to "url" (http:// or https://, TLS with the system's certificates and the host name checked), the
 // answer application/json or a text/event-stream whose events carry it (and notifications such as tools/list_changed), the
 // session kept by its Mcp-Session-Id header (an expired session, HTTP 404, is initialized again and the call sent again).

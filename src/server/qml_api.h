@@ -120,7 +120,7 @@
 // "can": {"manage_tenant", "manage_all", "knowledge_system", "knowledge_task", "operations"},
 // "tools": [{"name", "provider", "description", "default", "kind": "builtin|mcp"}]}: the server tools the caller's chats
 // can use (MCP tools the tenant's tool policy allows, "default" = on when a request names no server_tools; the server's
-// own qml__ tools). The server's properties are QML_API_PROPS (2026-10-11: the "server" member was removed)
+// own qml__ tools). The server's properties are QML_API_PROPS (the "server" member was removed)
 //any principal
 //------------------------------------------------------------
 #define QML_API_ME "/v1/qml/me"

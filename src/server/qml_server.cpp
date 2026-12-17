@@ -561,7 +561,7 @@ struct qml_server
         {
             // chat workers still running: a server whose creation failed after they started (a key file that cannot be
             // read). Without this they waited on cw_cv while it was destroyed, and the failed start never returned
-            // (qml_serve with a bad --api-key-file stopped answering instead of ending; test m7_server, 2026-11-17).
+            // (qml_serve with a bad --api-key-file stopped answering instead of ending).
             // qml_server_destroy has joined and cleared them already
             std::lock_guard<std::mutex> g(cw_mu);
             cw_stop = true;
@@ -2508,7 +2508,7 @@ void handle(evhttp_request * req, void * arg)
         // a video model's server: the Videos API, the Images API with an image model, the model list and the documents only
         if (path == QML_API_OAI_MODELS && cmd == EVHTTP_REQ_GET)
         {
-            // each model with its request limits (appended 2026-12-12); a MiniMax-H3 folder also under the names of its two
+            // each model with its request limits; a MiniMax-H3 folder also under the names of its two
             // transformers (minimax-h3-fl2va; minimax-h3-ref2va when the folder has transformer_ref/)
             const std::string lim = video_limits(s->video), tail = ",\"object\":\"model\",\"owned_by\":\"qml\",\"limits\":";
             std::string b = "{\"object\":\"list\",\"data\":[{\"id\":";

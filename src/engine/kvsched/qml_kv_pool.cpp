@@ -175,7 +175,7 @@ struct qml_kv_pool
     // CUDA: the pool's own zero fills and copies run on this non-blocking stream and the pool waits for it alone. A
     // context-wide wait (cuCtxSynchronize) would also wait on a stream another thread is capturing (a CUDA graph), and that
     // capture then fails ("operation failed due to a previous error during capture", qml_serve aborted with RIG and imports
-    // at once, 2026-10-09)
+    // at once)
     CUstream                                  zs = nullptr;
     // qml_serve --gpus: pools of the same geometry on the other GPUs, kept in step (every slot operation runs on each, the
     // GPU of the layers [lo, hi) of a token row holds those rows' bytes); empty: one GPU

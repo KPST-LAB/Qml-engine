@@ -683,7 +683,7 @@ struct qml_engine
     // room behind tms_dummy for the sequence counter the telemetry writers keep right after a session record
     // (qml_telemetry.cpp sess_ent_t.seq, qml_tm_write_begin / _end). Without it the counter was the engine's next member:
     // every write for a forked answer (OpenAI n > 1) added to the first counter of st, and a mutex placed here was left
-    // locked by the first forked answer (the engine stopped answering, 2026-11-17)
+    // locked by the first forked answer (the engine stopped answering)
     uint64_t             tms_dummy_seq[2] = {};
     std::mutex           cost_mu;                 // one writer of a cost record at a time (commit shards, engine thread)
     std::atomic<int64_t> st[ST_COUNT_MAX] {};               // qml_engine_stats_t fields, written by the engine thread
@@ -1470,7 +1470,7 @@ namespace
 //Func : wall_us
 //the system clock in microseconds. A RIG row (qml_memory created_us) is stamped with it when its request comes in, so the
 //exchanges of one second keep their order and a caller's millisecond range around its requests holds them (time range
-//recall, 2026-10-30; the whole second of indexing before). A clock set by qml_engine_set_clock (tests) is used in whole
+//recall; the whole second of indexing before). A clock set by qml_engine_set_clock (tests) is used in whole
 //seconds as before
 //  in: e — engine
 // out: unix microseconds
@@ -1744,12 +1744,12 @@ bool is_kana(uint32_t c)
 
 //------------------------------------------------------------
 //Func : han_ids_of
-//the tokens whose text holds a Han ideograph or kana (is_kana; since 2026-12-10: a Korean answer said "컴파일러への 힌트"
+//the tokens whose text holds a Han ideograph or kana (is_kana; a Korean answer said "컴파일러への 힌트"
 //with the ideographs kept out, RTX 4090 Qwen4-35B-A3B), or ends in the first bytes of one (a byte-level vocabulary spells
 //rare ideographs in pieces: UTF-8 lead byte E3 with a second byte 81 - 83, 87 or 90 - BF, E4 - E9, EF A4 - AB, F0 9B or
 //A0 - B2)
 //  in: e — engine (tok, n_vocab); n_kana (out) — the ids holding kana (or its first bytes) come first, so many; n_simp (out)
-//      — then the ids holding a simplified-only ideograph (is_han_simplified; since 2026-12-11: Hanja asked, a Korean answer
+//      — then the ids holding a simplified-only ideograph (is_han_simplified; Hanja asked, a Korean answer
 //      wrote "读音", "含义"), so many
 // out: the ids: those holding kana in order, those holding a simplified-only ideograph in order, then the others in order
 //------------------------------------------------------------
@@ -1803,7 +1803,7 @@ std::vector<int32_t> han_ids_of(const qml_engine * e, uint32_t * n_kana, uint32_
 //------------------------------------------------------------
 //Func : other_ids_of
 //the tokens whose text holds a letter of a script other than Hangul, Latin, Greek and the Han / kana of han_ids_of
-//(is_other_script; since 2026-12-11: a Korean answer wrote "секрет" and "تشکیل", RTX 4070 Laptop Qwen4-35B-A3B), or ends in
+//(is_other_script; a Korean answer wrote "секрет" and "تشکیل", RTX 4070 Laptop Qwen4-35B-A3B), or ends in
 //the first bytes of one (a byte-level vocabulary spells rare letters in pieces): UTF-8 lead byte D0 - DF (U+0400-07FF), E0
 //(U+0800-0FFF), E1 with a second byte 80 - 83, 88 - AA or AC - B3, E2 B0 or B2 - B7, EA 80 - 9B, A0 - A4, A6 - AB or AE - AF,
 //EF AD - B7 or BA, F0 90 - 9A or 9E. A lone E1 does not count (it starts Hangul Jamo and Vietnamese too), nor a lone E2, EA,
@@ -1976,7 +1976,7 @@ int pick_slot(qml_engine * e, uint64_t owner, bool * resident)
         if (!s.owner && free_i < 0)
             free_i = QML_CAST(int, i);
         // a slot in TAWT repair is not evicted: its stored KV is STALE until the repaired KV is captured (TAWT archive first:
-        // evicted, the session restored by REBUILD after a restart, test_m8 under load USE 6/8)
+        // evicted, the session restored by REBUILD after a restart under load)
         if (s.owner && !s.active && !s.repair && (lru < 0 || s.last_use_us < e->slots[QML_CAST(size_t, lru)].last_use_us))
             lru = QML_CAST(int, i);
     }
@@ -2445,7 +2445,7 @@ qml_status_t msg_rows(qml_engine * e, const std::vector<msg_t> & msgs, int64_t &
             if (n >= 0 && !ids.empty())
             {
                 // the pictures go inside the results, before the turn's closing marks (Gemma 4 "<tool_response|>"): after
-                // them the model's own turn has begun and it ended its answer at once (2026-11-20)
+                // them the model's own turn has begun and it ended its answer at once
                 hb.resize(QML_CAST(size_t, n));
                 size_t cut = hb.size();                        // the last run of marks (text such as a newline may follow it)
                 while (cut > 0 && !(hb[cut - 1].flags & QML_TOK_CONTROL))
@@ -3011,7 +3011,7 @@ size_t answer_form(qml_engine * e, const slot_t & s, std::vector<qml_token_rec_t
 //Func : answer_align
 //session mode (the client sends the new message only): the last answer in the template's history form before the next
 //turn (answer_form). llama.cpp / vLLM render the list again and see it so; the session saw every earlier answer with
-//its block (Memory Stress, Qwen3-30B, 1,000 turns: facts in the context 0 / 57 answered, llama.cpp 36 / 57). The
+//its block (the memory test, Qwen3-30B, 1,000 turns: facts in the context 0 / 57 answered, llama.cpp 36 / 57). The
 //session goes back to the first row that differs and the rest of the answer goes in front of the new turn
 //(answer_tail), computed with it. The answer's capture stopped at that row (capture_slot), so no stored segment is
 //undone. With a commit shard the log's rewind is not written here: it is a durable store write, and on the engine
@@ -3041,7 +3041,7 @@ qml_status_t answer_align(qml_engine * e, slot_t & s, req_t * q)
     }
     // captures planned on the old rows first, only when one reaches past R (as conv_align): the answer's capture stops
     // at R (capture_slot), and waiting for it anyway held every ~35th question of a long chat for the write of the
-    // session's checkpoint (real-path Memory Stress, Qwen3-30B: 0.7 s growing to 3.7 s)
+    // session's checkpoint (the memory test on the real path, Qwen3-30B: 0.7 s growing to 3.7 s)
     if (s.cap_end > R)
         qml_persist_flush(e->per, s.owner);
     if (e->t_commit && !e->p.sync_start)
@@ -3537,7 +3537,7 @@ void share_prefix_write(qml_engine * e, slot_t & s, req_t * q);
 //captures the range of a resident session not covered by its stored chain and its queued captures (CHECKPOINT / DELTA).
 //A turn's capture is planned after the ones still being written (the persister fills in the parent): waiting for them
 //held the next turn up to 1-3 s behind a checkpoint write, and skipping the capture instead lost the last answer's KV
-//on a restart (test_m8 under load)
+//on a restart under load
 //  in: e — engine; s — slot (KV complete); slot — its index; min_delta — fewer new tokens: no capture
 //  in: checkpoint — true: one CHECKPOINT of everything up to the last turn end (COMPACT), also when
 //      the chain already covers it
@@ -3831,7 +3831,7 @@ qml_status_t commit_rest(qml_engine * e, req_t * q, qml_status_t st)
             else
                 // a repair's commit (TAWT archive first, internal) stores every repaired row: its cut made the stored chain
                 // stale past the cut, and with the turn's minimum (capture_min_delta) a short repaired tail was left to the
-                // next turn; a restart before that turn restored only the prefix (test_m8 TAWT restart, USE 7 / 8)
+                // next turn; a restart before that turn restored only the prefix
                 capture_slot(e, *s, QML_CAST(uint32_t, q->slot), q->internal ? 1 : e->p.capture_min_delta, false, q->r.conv != 0);
             if (q->share_n && s->rows.size() >= q->share_n && !s->kv_think_off)
                 share_prefix_write(e, *s, q);
@@ -4558,7 +4558,7 @@ int64_t live_min_turn(const std::vector<qml_token_rec_t> & rows)
 //plan, qml_window_plan, with the new turn's text as its rows) is counted already. RIG searches before the turn's cut, so a
 //turn the cut archives was left out as "in the context" and was then gone from the context too: on a model whose recurrent
 //layers keep TAWT archive first from cutting ahead (Qwen4), a question asked in the turn that crosses the window found
-//none of its archived rows (4090 2026-12-14: injected 0 for "my cat's name" asked as the window filled; one turn later
+//none of its archived rows (4090: injected 0 for "my cat's name" asked as the window filled; one turn later
 //the same row is found, cosine 0.728)
 //  in: e; q — the request (its window, answer limit, new text); rows — the session's rows before the turn
 // out: turn number (live_min_turn of the rows the cut keeps), INT64_MAX when none is left
@@ -4805,7 +4805,7 @@ int start(qml_engine * e, req_t * q)
     {
         // no free or idle slot but some in TAWT repair (pick_slot does not evict them) or held by its post-repair capture (an
         // engine job): try again once one is free. Without the second, a one-slot server answered 503 "no slot" to the next
-        // session after a TAWT archive (H200, 32K prompts one after the other, 2026-11-05)
+        // session after a TAWT archive (H200, 32K prompts one after the other)
         bool own = false, other = false, soon = false;
         for (const slot_t & t : e->slots)
         {
@@ -4911,7 +4911,7 @@ int start(qml_engine * e, req_t * q)
     s.arch_np = req_np(e, q->r);
     s.arch_n0 = QML_CAST(uint32_t, s.rows.size());
     // the answer of this turn sees the repaired tail: in prefill-sized passes (the engine's kernels; in passes of n_batch
-    // a 20K-row tail took 3.2 s on B200 and held every session, real-path Memory Stress at the first window cut)
+    // a 20K-row tail took 3.2 s on B200 and held every session, the memory test on the real path at the first window cut)
     if (e->p.tawt_repair_first && s.repair)
         while (s.repair)
             repair_pass(e, si, std::max(e->p.n_batch, e->p.n_batch_prefill));
@@ -5011,7 +5011,7 @@ int start(qml_engine * e, req_t * q)
     // (--expert-host: only for a shared prefix. The stop is one more forward, and with the experts in host memory every
     // forward reads the layers' uncached experts over PCIe whatever its rows: Qwen4-35B-A3B on an 8 GB GPU, a date-line
     // prefix of about 20 rows: 2 forwards for every first turn, 388 / 3,628-token prompts 2.4 / 7.0 s against 1.95 / 4.5-5.3 s
-    // in one forward, 2026-12-15. Without the states a rewind or a TAWT repair starts from row 0 (conv_align's last branch):
+    // in one forward. Without the states a rewind or a TAWT repair starts from row 0 (conv_align's last branch):
     // the prefix rows again, in the forward it runs anyway)
     if (qml_exec_state_bytes(e->x) && !q->ephemeral && ((e->p.restore_window && !e->p.expert_host) || q->share_n))
     {
@@ -5626,7 +5626,7 @@ void fork_choices(qml_engine * e, req_t * q, slot_t & s, const std::vector<float
         qml_sampling_params_t sp = q->r.sampling;
         sp.seed = q->r.sampling.seed + 0x9E3779B97F4A7C15ull * i;
         c->r.sampling.seed = sp.seed;                            // the GPU draw reads the request's seed: without it every
-                                                                 // answer after the first token was the same (2026-11-30)
+                                                                 // answer after the first token was the same
         if (st == QML_OK)
             st = qml_sampler_create(&sp, e->n_vocab, &c->smp);
         if (st == QML_OK && !q->grammar_text.empty())
@@ -5880,7 +5880,7 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
             else if (!close && seqs[k].n_tokens == 1 && !seqs[k].is_prefill)
                 ok = false;                                    // a single row of the decode rows that draws nothing and is no
                                                                // closing row has no sampling for the GPU draw: the host draws
-                                                               // (it crashed qml_exec_forward, 2026-11-20, tool round with images)
+                                                               // (it crashed qml_exec_forward, tool round with images)
             any = any || dec || close;
             gsp.push_back(dec || close ? &sp : nullptr);
         }
@@ -7110,7 +7110,7 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
             std::vector<float> warm(qml_embedder_dim(e->emb));
             qml_embed_text(e->emb, "warm up", 7, warm.data());
             // concurrent questions (prepare workers) share packed forwards: 12 at once 43 -> 13 ms
-            // each on the 4090 (tests/test_embed batch)
+            // each on the 4090
             qml_embedder_set_batch(e->emb, 1000, 16);
             // questions no reference collection covers: each collection's relevance threshold is measured with them
             // (qml_kn_params_t probes)
@@ -7221,11 +7221,11 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
         // (--expert-host: the runner takes the pass buffers before the expert cache and the cache takes what is left, so the
         // pool does not leave room for them: with it the pool of a large --prefill-batch held less than one context. Qwen3-30B-A3B
         // on 8 GB, ctx 8192, passes of 8,192 rows: 7 chunks = 4,480 tokens, and a 5,455-token request ended "kv pool
-        // exhausted", 2026-12-12)
+        // exhausted")
         const uint64_t pass = e->be->kind == QML_BACKEND_CUDA && !p->expert_host ? pass_bytes_of(e->model, std::max(e->p.n_batch, e->p.n_batch_prefill)) : 0;
         // the sliding-window ring of every slot: the executor takes it after the pool (exec create), so the pool must
         // leave it (Gemma 4, 16 slots, ring 2,560: 32 GiB the pool did not know of; the first long pass then found no
-        // memory for its buffers, 2026-11-18)
+        // memory for its buffers)
         uint64_t ring = ring_bytes_of(e->model->hparams) * p->n_slots;
         // converted weights the runner keeps (weight_cache_mb): made on the first passes, after the pool
         const uint64_t wcache = e->be->kind == QML_BACKEND_CUDA ? QML_CAST(uint64_t, p->weight_cache_mb) << 20 : 0;
@@ -7289,7 +7289,7 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
     pp.budget_bytes = budget;
     pp.device = e->be->kind == QML_BACKEND_CPU ? -1 : QML_CAST(int32_t, e->be->device_index);   // CPU: host memory
     // the DeepSeek-V4.1 executor (--expert-store) keeps its own KV: the pool only books the slots' rows, in host memory, so
-    // the device is as free for its weights and expert slots as in the separate test program (a device pool took 40 expert slots)
+    // the device is as free for its weights and expert slots as in the separate program (a device pool took 40 expert slots)
     if (p->expert_store && *p->expert_store)
         pp.device = -1;
     pp.chunk_mode = QML_KV_CHUNK_TOKEN_ALIGNED;
@@ -7299,7 +7299,7 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
     r = qml_kv_pool_create(&e->run.geom, &pp, &e->pool);
     if (r == QML_OK)
     {
-        // a pool without a chunk holds no request: every request would end with "kv pool exhausted" (seen 2026-11-28 with
+        // a pool without a chunk holds no request: every request would end with "kv pool exhausted" (seen with
         // 17 GiB free beside another engine), so the start says what is missing
         qml_kv_pool_stats_t ps;
         qml_kv_pool_stats(e->pool, &ps);
@@ -7343,21 +7343,21 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
                     stage = std::max<uint64_t>(stage, e->model->tensors[i].n_bytes);
             // (the last term: 1 GiB, the attention partials of long passes (at most 640 MiB) and 640 MiB more: on RTX 4090
             // Qwen3.5-35B-A3B Q8_0 the memory past the pass buffers grew by 2.08 GiB over passes of 75 to 4,035 rows; with
-            // 1 GiB a pass of 2,567 rows after ones of 1,235 and 2,423 ran out of memory, 2026-12-10. Less 640 MiB since the
+            // 1 GiB a pass of 2,567 rows after ones of 1,235 and 2,423 ran out of memory. Less 640 MiB since the
             // dense matmul plans share one workspace: the growth after the cache 2.35 -> 1.69 GiB over the same passes, with
             // its delta net workspace 480 MiB, attention partials 480 MiB, grouped expert workspace 291 MiB, KV storage
-            // buffers 160 MiB, 2026-12-10)
+            // buffers 160 MiB)
             // The runner allocates the pass buffers of `rows` rows and the block's stage first (qml_exec_create's
             // expert_keep_rows), so only what grows past them is kept: an estimate of those buffers (pass_bytes_of) that falls
             // short squeezed the rest (Qwen4-35B-A3B GGUF: its multi-stream and n-gram buffers held 0.88 GiB more than
-            // estimated, and a pass of 1,201 rows ran out of memory, 2026-12-10). The pass workspaces (attention partials, delta
+            // estimated, and a pass of 1,201 rows ran out of memory). The pass workspaces (attention partials, delta
             // net, grouped experts) are grown first too (pf_ws_grow): 1 GiB is for the rest (dense matmul plans and rows, KV
             // storage buffers, router plans): Qwen4-35B-A3B Q8_0 grew by 565 MiB over passes of 75 to 4,035 rows after the cache
             (void)stage;
             xkeep = (QML_CAST(uint64_t, p->weight_cache_mb) << 20) + (QML_CAST(uint64_t, 1024) << 20);
             // the vision encoder is made after the runner (its weights, as the file holds them, and its plans and image rows):
             // without room left for it the open failed after the cache took the memory (Qwen4-35B-A3B Q8_0 with its mmproj,
-            // RTX 4090, 2026-12-10). That room is the cache's too: its last slots of so many bytes are lent to the encoder
+            // RTX 4090). That room is the cache's too: its last slots of so many bytes are lent to the encoder
             // while it encodes (vis_hold) and the encoder is on the device only then
             struct stat vs;
             if (p->vision_path && *p->vision_path && stat(p->vision_path, &vs) == 0)
@@ -7663,7 +7663,7 @@ void qml_engine_destroy(qml_engine_t * e)
 qml_status_t qml_engine_authorize(const qml_principal_t * who, const qml_identity_t * id)
 {
     // a refusal sets its own detail: callers answer with the thread's last error detail, which would otherwise be an
-    // earlier request's (seen 2026-12-16: a t2 admin's read answered "a new turn in t1::u1 ...")
+    // earlier request's (seen a t2 admin's read answered "a new turn in t1::u1 ...")
     if (!who || !id)
         return qml_error_set(QML_ERR_DENIED, "no principal or session");
     switch (who->role)
@@ -9258,7 +9258,7 @@ void forget_copies(const qml_engine * e, const std::vector<qml_token_rec_t> & ar
         std::vector<std::string> answers;
     };
     // the recalled copies a forgotten question was answered with (RIG turn mode puts them right before it): they came in for
-    // that turn and go with it (Memory Stress same_forget: kept, they piled up question after question, 5,697 -> 6,568 tokens
+    // that turn and go with it (a memory test: kept, they piled up question after question, 5,697 -> 6,568 tokens
     // of context and a longer prefill on every restore)
     for (size_t i = 0; i < g.size(); i++)
         if (forgotten(g[i].turn) && !g[i].recalled && !g[i].block)
@@ -9558,7 +9558,7 @@ namespace
 //Func : wait_commit
 //waits while the session's request that has replied still commits (log, KV capture, the index after the reply): its slot
 //stays active until then (reply_early), and a session edit sent right after the reply (forget, truncate) was refused as
-//BUSY. PostgreSQL commits take longer: test_m7_server test_knowledge_followup got 409 for the forget after the reply (H200)
+//BUSY. PostgreSQL commits take longer: a forget right after the reply got 409
 //  in: e; hash — session; limit_ms
 // out: none (a request still generating, or the limit, is left to the caller's BUSY)
 //------------------------------------------------------------
@@ -9802,7 +9802,7 @@ struct conv_span_t
     int64_t first[2];
     int64_t last[2];
     bool    split;       // the archive's last turn continues in the log (TAWT cut inside it): its k counts on
-    bool    prefixed;    // archive and log number their turns apart (sessions imported before 2026-10-09): ids "at" / "lt"
+    bool    prefixed;    // archive and log number their turns apart (sessions imported): ids "at" / "lt"
 };
 
 //------------------------------------------------------------

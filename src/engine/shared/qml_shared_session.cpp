@@ -406,7 +406,7 @@ qml_status_t qml_ss_open(const char * dir, qml_ss_store_t ** out)
         return r;
     }
     sqlite3_busy_timeout(rs->db, 5000);
-    sqlite3_exec(rs->db, "PRAGMA secure_delete = ON;", nullptr, nullptr, nullptr);   // deleted rows overwritten on disk (an SQLite built without SQLITE_SECURE_DELETE keeps them in free pages: RTX A6000 2026-12-15)
+    sqlite3_exec(rs->db, "PRAGMA secure_delete = ON;", nullptr, nullptr, nullptr);   // deleted rows overwritten on disk (an SQLite built without SQLITE_SECURE_DELETE keeps them in free pages: RTX A6000)
     *out = rs;
     return QML_OK;
 }

@@ -6,8 +6,8 @@
 // Control plane (control plane and crash consistency).
 // Any process INSERTs a PENDING row into qml_control_cmd; the engine's
 // control thread wakes, claims rows addressed to its (node, pid), runs
-// them and marks DONE / FAILED. A CLAIMED row is not done (qml-router
-// commit 5bfaeec). Wake-up by backend (qml_store_ops_t.wait_control):
+// them and marks DONE / FAILED. A CLAIMED row is not done.
+// Wake-up by backend (qml_store_ops_t.wait_control):
 //   SQLite     : inotify on the DB / WAL file
 //   PostgreSQL : LISTEN qml_control; the INSERT trigger runs
 //                pg_notify('qml_control', target_node || ':' || target_pid)

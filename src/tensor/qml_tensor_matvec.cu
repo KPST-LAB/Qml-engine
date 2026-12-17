@@ -25,7 +25,7 @@ namespace
 constexpr int k_warps = 4;      // warps per block: they split K of the block's rows
 constexpr int k_threads = 32 * k_warps;
 constexpr uint32_t k_mv_ahead = 4;   // matvec_k, one input and one weight row a block: weight slices a thread loads ahead
-// the read-ahead pays only on large BF16 weights: B200 2026-12-14, one input row, best of two runs, the same bits — K >= 4096 with
+// the read-ahead pays only on large BF16 weights: B200, one input row, best of two runs, the same bits — K >= 4096 with
 // n_out >= 8192 and n_out * K >= 2^26 values 6-8% faster (8192 x 8192 34.16 -> 31.60 us, 262144 x 8192 938 -> 863), smaller
 // ones up to 9% slower (8192 x 4096 15.12 -> 16.20, 4096 x 8192 14.64 -> 15.36); below K 4096 the loop never runs and the larger
 // kernel alone cost up to 11% (262144 x 2048 319.7 -> 355.6: Qwen4 decode 4.44 -> 4.54 ms/token); quantized weights unmeasured

@@ -567,8 +567,7 @@ std::string web_terms(const char * text)
 //terms side by side, AND, parentheses) as a to_tsquery expression of the same meaning: each term single-quoted (the
 //'simple' configuration splits it as the stored text, a term of several words becomes a phrase), AND and terms side by
 //side as &, OR as |, NOT as & !, parentheses kept. web_terms joined everything by or: the identifier query (every
-//identifier AND the question's words) matched rows that held any one word, unlike SQLite (test_rig_long_turn on
-//PostgreSQL: rows of the context's turns came in, and the memo was not put in again at the question)
+//identifier AND the question's words) matched rows that held any one word, unlike SQLite (on PostgreSQL rows of the context's turns came in, and the memo was not put in again at the question)
 //  in: fts — FTS5 expression
 // out: to_tsquery expression, "" for no term
 //------------------------------------------------------------

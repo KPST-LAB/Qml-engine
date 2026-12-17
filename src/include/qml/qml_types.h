@@ -368,13 +368,13 @@ typedef enum
     QML_ROLE_MTP_FC_HIDDEN       = 151,
     QML_ROLE_MTP_NORM_EMBD       = 152,   // [n_embd]
     QML_ROLE_MTP_NORM_HIDDEN     = 153,   // [mhc_n_stream n_embd]: one RMS over all streams
-    // (appended 2026-12-10) the MTP layer's final RMS norm (1 + w) before the shared output layer, of a model without the
+    // the MTP layer's final RMS norm (1 + w) before the shared output layer, of a model without the
     // gated multi-stream residual (Qwen3.5 MoE mtp.norm; its hidden input is the stack's normed output) [n_embd]
     QML_ROLE_MTP_NORM_OUT        = 154,
-    // (appended 2026-12-10) the QSA indexer's K rows [n_embd -> idx_head_dim] where the file keeps them apart from the Q rows
+    // the QSA indexer's K rows [n_embd -> idx_head_dim] where the file keeps them apart from the Q rows
     // (GGUF qwen4exp: indexer.k_proj); the loader puts them after QML_ROLE_IDX_QK's Q rows
     QML_ROLE_IDX_K               = 155,
-    // (appended 2026-12-12) DeepSeek-V4.1 attention: the output in o_groups low-rank groups (attn_out_a [n_head head_dim / o_groups
+    // DeepSeek-V4.1 attention: the output in o_groups low-rank groups (attn_out_a [n_head head_dim / o_groups
     // -> o_groups o_lora_rank] per group, attn_out_b [o_groups o_lora_rank -> n_embd]), the KV compressor of the compressed
     // layers (its KV and gate rows [n_embd -> kv width], its RMS norm), the indexer's Q from the Q latent [q_lora_rank ->
     // idx_n_head idx_head_dim] and its per-head weights [n_embd -> idx_n_head]. Its indexer K (QML_ROLE_IDX_K) reads the
@@ -386,7 +386,7 @@ typedef enum
     QML_ROLE_ATTN_COMPRESS_NORM  = 160,
     QML_ROLE_IDX_Q_B             = 161,
     QML_ROLE_IDX_WEIGHTS         = 162,
-    // Amazon Ergo (appended 2026-12-12): the residual blend after a branch's post norm, h = sigmoid(w) branch +
+    // Amazon Ergo: the residual blend after a branch's post norm, h = sigmoid(w) branch +
     // sqrt(1 - sigmoid(w)^2) h per channel (w [n_embd]); each routed expert's output RMS norm weight [n_expert][n_embd]
     QML_ROLE_ATTN_RESIDUAL_SCALE = 163,
     QML_ROLE_FFN_RESIDUAL_SCALE  = 164,

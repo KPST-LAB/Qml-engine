@@ -303,7 +303,7 @@ void recall_run(const qml_rig_recall_in_t * in, qml_rig_recall_out_t * out, std:
     rp.question = rq.c_str();
     // TAWT logic (turn mode): rows in this session's context are no candidates (qml_rig_select leaves them out before
     // ranking, the identifier rule and the threshold); ranked in, the earlier questions of the same form took every
-    // place and raised the gate, and nothing was left to inject (web UI memstress run 4, H200: injected for 22 of
+    // place and raised the gate, and nothing was left to inject (a memory test through the web UI, H200: injected for 22 of
     // the first 50 questions, 0 of the last 50; 41 / 300)
     rp.skip_live = in->keep_blocks ? 0 : 1;
     rp.english = QML_CAST(uint8_t, qml_rig_english(user_text.c_str()));
@@ -319,11 +319,11 @@ void recall_run(const qml_rig_recall_in_t * in, qml_rig_recall_out_t * out, std:
     if (sel_ok && n > 0)
     {
         // the exception is the best row. It used to be the best row with an answer, because the same question asked
-        // before (its row the user's text alone, commit_turn) ranked first and pushed the fact out (test_forget_blocks:
-        // "내 차 번호를 다시 알려 줘" got only "내 차 번호가 뭐였지?"); qml_rig_select leaves such rows out now, and a
+        // before (its row the user's text alone, commit_turn) ranked first and pushed the fact out ("내 차 번호를 다시 알려 줘"
+        // got only "내 차 번호가 뭐였지?"); qml_rig_select leaves such rows out now, and a
         // fact told while records stood in front is the user's text alone as well: taken as "no answer", it was
-        // skipped after an earlier turn had it injected, and a filler row went in instead (memcont_split years data,
-        // Llama-3.3-70B: 36-token blocks, another company's name answered)
+        // skipped after an earlier turn had it injected, and a filler row went in instead
+        // (Llama-3.3-70B: 36-token blocks, another company's name answered)
         const int best = in->keep_blocks ? 0 : -1;           // turn mode: a row still in the context is never put in again
         int kept = 0;
         const int cap = hits[0].score < 0.0f ? n : QML_CAST(int, in->params.top_k);   // a segment (score -1): all its rows

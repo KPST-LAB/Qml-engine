@@ -258,7 +258,7 @@ namespace
 {
 //------------------------------------------------------------
 //Func : from_abi1
-//sections of a QSF of abi 1 (before 2026-10-11: uint16 turn numbers) in the current row forms: token rows 16 -> 24
+//sections of a QSF of abi 1 (uint16 turn numbers) in the current row forms: token rows 16 -> 24
 //bytes, segment index rows 136 -> 152 bytes (store/qml_token_rec_v1.h)
 //  in: sec — sections by type (plaintext), rewritten in place
 // out: QML_OK, QML_ERR_FORMAT

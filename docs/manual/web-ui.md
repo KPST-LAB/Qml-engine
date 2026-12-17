@@ -245,7 +245,7 @@ Remote MCP servers (Streamable HTTP) that the users of an engine may use. The sc
 | Authentication key (`authorization`) | Bearer key. Stored sealed; leave it empty to keep the stored key. Needs the engine's `--kek-file` |
 | Tools to use (`allowed_tools`) | Comma-separated tool names; empty = all tools |
 | Who may use it (`access`) | All users, or the listed user ids |
-| Call approval (`require_approval`) | Not needed, or always needed |
+| Call approval (`require_approval`) | Not needed, or always needed. The web UI has no approval screen: with "always needed" set `"approval": "wait"` in the tenant's tool policy and approve with `POST /v1/qml/approvals/{id}/approve` through the web UI's `/v1` with an administrator's personal key ([tools.md](tools.md)) |
 
 **Check connection** connects now and shows how many tools the server offers. With several engines, pick the engine
 at the top of the screen. Details of the API, approvals and policy are in [tools.md](tools.md).

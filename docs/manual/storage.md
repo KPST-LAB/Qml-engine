@@ -38,7 +38,7 @@ Starting the server: [install.md](install.md). The session and control API: [api
 | `attachments/`, `attachments.db` | Files attached to chats (uploads, images and files in messages, files made by tools) and their extracted text |
 | `knowledge.db` | Reference data: collections and records (knowledge API) |
 | `shared_sessions.db` | Shared sessions: members and posted records |
-| `tool_cap.key` | Key of the tool gateway's capability tokens. Kept so call ids stay valid across restarts |
+| `tool_cap.key`, `tool_cap.key.nonces` | Key of the tool gateway's capability tokens and the used ones (mode 600, made at the first start). Kept so call ids stay valid across restarts; deleting them makes outstanding call ids invalid. If the store folder cannot be written at start, the tool gateway is off (a warning in the log) and requests with tools are refused |
 | `qsf/<16 hex>.qsf` | Session snapshots made by the control command `export_qsf` (section 6) |
 | `state.anchor` | Only with `--kek-file` (its place can be set with `--anchor-file`) |
 

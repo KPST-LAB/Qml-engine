@@ -486,7 +486,7 @@ GPU and CPU of the build host. Check it after the first configure:
 - `CPU tiers`: the CPU code is built for several instruction sets (`scalar`, `sse42`, `avx2`, `avx512`); the widest one
   the running CPU supports is chosen at run time.
 
-CMake also prints a line when libevent is missing (`server, qml_serve and test_m7_server not built`) and a line for
+CMake also prints a line when libevent is missing (`server and qml_serve not built`) and a line for
 cuDNN (`qml_attention: cuDNN ...`).
 
 ### 3.4 What gets built

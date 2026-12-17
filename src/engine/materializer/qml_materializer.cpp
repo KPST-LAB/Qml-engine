@@ -973,8 +973,8 @@ qml_status_t qml_materialize_run(qml_materializer_t * m, const qml_identity_t * 
     // the caller's pass computes rows done .. n_tok. With states and nothing restored, also from 0: the caller's prefill
     // stops at the system prefix end and keeps the states there (start_request: pfx_stop), which a prefill from here never
     // did, so a session that came back without stored states (an import, a capture without states) never had them and
-    // TAWT could not archive it ahead (DeepSeek-V4.1 Memory Stress 20K: the cut came with a question, 16,432 rows computed
-    // again within it and its fact neither in the context nor recalled, 2026-12-12)
+    // TAWT could not archive it ahead (DeepSeek-V4.1 the memory test 20K: the cut came with a question, 16,432 rows computed
+    // again within it and its fact neither in the context nor recalled)
     const bool tail = plan->leave_tail && (done || m->state_bytes) && done < n_tok;
     qml_status_t r = tail ? QML_OK : prefill(m, id, qtf, slot, done, n_tok);
     if (r != QML_OK)

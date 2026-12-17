@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
-# src/gen/CMakeLists.txt — image, video and sound generation (split from src/CMakeLists.txt 2026-12-14; the layers: src/CMakeLists.txt).
+# src/gen/CMakeLists.txt — image, video and sound generation (split from src/CMakeLists.txt; the layers: src/CMakeLists.txt).
 # Compiled into libqml_engine as before (qml_gen calls the executor, the engine calls qml_gen): its own folder, no library of its own.
 
 target_sources(qml_engine_obj PRIVATE

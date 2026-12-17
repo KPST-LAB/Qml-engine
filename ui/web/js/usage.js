@@ -27,7 +27,7 @@ const mtok = n => { const m = (Number(n) || 0) / 1e6; return m === 0 ? '0M' : `$
 const secs = ms => (ms >= 60000 ? t('{0}분', (ms / 60000).toFixed(1)) : t('{0}초', (ms / 1000).toFixed(1)));
 
 // in: GET /api/admin/usage reply. out: every request per engine: the web UI's (all users) and the external API's (the engine's
-// tenant counters kept per day since 2026-11-25), over the chosen days and this month
+// tenant counters kept per day), over the chosen days and this month
 const allSection = a => {
   const ext = (e, part) => ((e.tenant_days || {})[part] || {}).external || { requests: 0 };
   const row = (label, part, wpart) => {
@@ -78,9 +78,9 @@ const userTable = e => h('div', { style: 'margin-top:8px' },
     h('tbody', {}, byRecent(e.users).map(u => h('tr', {}, h('td', {}, u.tenant), h('td', {}, u.user || t('(삭제된 세션)')),
       [when(u.last_at), fmtNum(u.sessions), u.tokens_in == null ? '-' : mtok(u.tokens_in), mtok(u.prompt_tokens), mtok(u.cached_tokens), mtok(u.tokens_out), secs(1000 * (u.gpu_seconds || 0))].map(x => h('td', { class: 'n' }, x)))))) : null);
 
-// billing comparison (the 2026-11-12 cost method): the same requests billed three ways, each engine at its model's market price
-// per 1M tokens (2026-11-25): Gemma 4 31B by the chosen base (Google API, Amazon Bedrock, OpenRouter's lowest provider), Qwen3-Coder
-// 30B-A3B at OpenRouter's price for every base; another model at the reference price of the 2026-11-12 comparisons. Cached input at
+// billing comparison (the cost method of the comparisons): the same requests billed three ways, each engine at its model's market price
+// per 1M tokens: Gemma 4 31B by the chosen base (Google API, Amazon Bedrock, OpenRouter's lowest provider), Qwen3-Coder
+// 30B-A3B at OpenRouter's price for every base; another model at the reference price of the comparisons. Cached input at
 // 0.1x (OpenAI, Anthropic, Gemini context caching)
 const BASES = [['google', t('Google API (상용 기준)')], ['bedrock', 'Amazon Bedrock'], ['openrouter', t('OpenRouter (공급사 최저)')]];
 const MODEL_PRICES = [

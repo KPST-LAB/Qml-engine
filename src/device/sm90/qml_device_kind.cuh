@@ -92,7 +92,7 @@ __device__ __forceinline__ uint4 qml_dk_ld_stream(const uint8_t * a)
 
 //------------------------------------------------------------
 //Func : qml_dk_fp4x2_bits
-//an e2m1 pair (low nibble first) as raw half2 bits (sm_90 has no e2m1 conversion instruction: integer operations and an exact multiply (ds41_h200))
+//an e2m1 pair (low nibble first) as raw half2 bits (sm_90 has no e2m1 conversion instruction: integer operations and an exact multiply)
 //  in: v — the byte in its low 8 bits
 // out: the half2 bits (low value in the low half)
 //------------------------------------------------------------
@@ -105,7 +105,7 @@ __device__ __forceinline__ uint32_t qml_dk_fp4x2_bits(uint32_t v)
 
 //------------------------------------------------------------
 //Func : qml_dk_fp4x2_f
-//an e2m1 pair (low nibble first) as two floats (sm_90 has no e2m1 conversion instruction: integer operations and an exact multiply (ds41_h200))
+//an e2m1 pair (low nibble first) as two floats (sm_90 has no e2m1 conversion instruction: integer operations and an exact multiply)
 //  in: v — the byte in its low 8 bits
 // out: the two values (x the low nibble)
 //------------------------------------------------------------

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
-// qml_tensor_math.h — exp and tanh that give the same bits on the GPU and the CPU (2026-12-11, qml_serve --expert-host-cpu)
+// qml_tensor_math.h — exp and tanh that give the same bits on the GPU and the CPU (qml_serve --expert-host-cpu)
 //
 // The device's expf uses the hardware's approximate exp2 (MUFU.EX2), whose last bit a CPU cannot reproduce; with
 // --expert-host-cpu the experts' activations of the GPU's pairs and of the CPU's pairs must be the same bits (an activation group's

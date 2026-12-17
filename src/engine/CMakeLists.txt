@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
-# src/engine/CMakeLists.txt — libqml_engine (with the DeepSeek-V4.1 executor) (split from src/CMakeLists.txt 2026-12-14; the layers: src/CMakeLists.txt)
+# src/engine/CMakeLists.txt — libqml_engine (with the DeepSeek-V4.1 executor) (split from src/CMakeLists.txt; the layers: src/CMakeLists.txt)
 
-# DeepSeek-V4.1 executor (engine/deepseek41: a separate test program taken over as it is): sm_90a kernels (H200), sm_100a for B200
-# (the kernels' compute capability 10.x branches of that program), the CPU expert workers with the test's -march (Intel Sapphire
+# DeepSeek-V4.1 executor (engine/deepseek41: a separate program taken over as it is): sm_90a kernels (H200), sm_100a for B200
+# (the kernels' compute capability 10.x branches of that program), the CPU expert workers with its -march (Intel Sapphire
 # Rapids: AVX-512 BF16; checked at run time); other targets get the stub that refuses it
 set(QML_DS41_ARCHS "")
 if("90" IN_LIST CMAKE_CUDA_ARCHITECTURES OR "90a" IN_LIST CMAKE_CUDA_ARCHITECTURES)

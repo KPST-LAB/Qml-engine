@@ -10,7 +10,7 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 add_compile_options(-Wall -Wextra $<$<COMPILE_LANGUAGE:CUDA>:-Wno-address-of-packed-member> $<$<NOT:$<COMPILE_LANGUAGE:CUDA>>:-fvisibility=hidden>)   # nvcc puts its own -fvisibility after -Xcompiler
-# the warnings the C++ sources are kept free of (gcc 13, 2026-11-29). Casts are written
+# the warnings the C++ sources are kept free of (gcc 13). Casts are written
 # with QML_CAST / QML_PTR_CAST / QML_CONST_CAST and exact float comparisons with QML_FLOAT_EQ / QML_FLOAT_NOT_EQ
 # (include/qml/qml_platform.h). Third-party headers are system headers (their include directories, or the pragma in
 # common/qml_image_decode.h). The CUDA sources take the same set through nvcc's -Xcompiler, without the kinds that come

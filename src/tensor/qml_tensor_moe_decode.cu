@@ -33,9 +33,9 @@ constexpr int k_warps = k_threads / 32;
 constexpr uint32_t k_lst_seg = 8;   // segments of the pairs in expert_lists
 constexpr int k_rt = 8;            // router_k: tokens whose router sums a block makes together
 constexpr uint32_t k_max_k = 32;           // selected experts per token (8 or fewer: the expert lists and down_k instances for 8)
-constexpr uint32_t k_pairs_long = 16384;   // (token, k) pairs a long call's lists hold (8,192 before 2026-12-10)
+constexpr uint32_t k_pairs_long = 16384;   // (token, k) pairs a long call's lists hold (8,192)
 constexpr uint32_t k_max_expert = 512;
-constexpr uint32_t k_max_s_long = 2048;    // tokens of a call with the caller's logits on the grouped matmuls (1,024 before 2026-12-10)
+constexpr uint32_t k_max_s_long = 2048;    // tokens of a call with the caller's logits on the grouped matmuls (1,024)
 constexpr int k_grp_rows = 64;             // pairs of one group of the grouped matmuls (qml_device_i8_group_t.max_rows)
 constexpr int k_lists_long = 1024;         // lists_k threads for long calls
 
@@ -914,7 +914,7 @@ template <bool CPU, bool X> __global__ void __launch_bounds__(1024) cache_k(qml_
 //costs a small grid's launch (RTX 4090: 4,096 blocks took 15.5 us a call with nothing to copy, 128 blocks 2.2 us)
 //NG: no gate rows (act 4, Amazon Ergo) as a template argument: a run-time test of p.act made the kernel of every other model
 //slower (RTX 4070 Laptop, Qwen4-35B-A3B Q4_K_XL, --expert-host lend: 90 -> 80 registers and a 16-byte stack, decode 31.0 ->
-//32.9 ms/token, 2026-12-14)
+//32.9 ms/token)
 //  in: p; w — the copy list
 // out: none (the pools)
 //------------------------------------------------------------

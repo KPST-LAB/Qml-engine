@@ -616,7 +616,7 @@ void run_round(qml_server * s, chat_t * c)
                 q.grammar = c->grammar.c_str();
                 // a reasoning model's reply opens its reasoning block first ("<think>", which the grammar refused: the
                 // answer came as reasoning without the block, "Quel est le ton de la réponse? ...", until the context
-                // was full; RTX 4090 Qwen4-35B-A3B, 2026-12-10): the grammar from the end of that block, as a first
+                // was full; RTX 4090 Qwen4-35B-A3B): the grammar from the end of that block, as a first
                 // answer's grammar (think_off drops it for an answer without reasoning)
                 c->trigger = c->fam == FAM_THINK ? c->r_close : c->fam == FAM_HARMONY ? "<|channel|>final<|message|>" : "";
                 q.grammar_trigger = c->trigger.empty() ? nullptr : c->trigger.c_str();

@@ -384,7 +384,7 @@ bool gemma4_value(const std::string & s, size_t & i, std::string & out, int dept
 //arguments with closing brackets too many, as in trim_closers of the tool gate: the read stops at the place where a
 //closer came too early (`columns:[{..}],{..}],` : the object after "]," is no key), so the closers before that place,
 //nearest first, are taken out one at a time. Only ']' and '}' outside strings are removed; nothing is added (Gemma 4
-//31B slide__create, H200 2026-11-20: the raw call text went out as the answer)
+//31B slide__create, H200: the raw call text went out as the answer)
 //  in: s — "{...}" in Gemma 4's call syntax; out (out) — JSON object text; tries — read attempts left (in / out)
 // out: true when out holds an object
 //------------------------------------------------------------
@@ -436,7 +436,7 @@ bool gemma4_args(const std::string & s, std::string * out)
 //------------------------------------------------------------
 //Func : gemma4_unclosed
 //arguments whose string value was not closed: the model wrote the next argument right after the text, without the
-//closing <|"|> (Gemma 4 31B slide__create, H200 2026-11-24: `template:<|"|><style>..</style>,title:<|"|>..` four times
+//closing <|"|> (Gemma 4 31B slide__create, H200: `template:<|"|><style>..</style>,title:<|"|>..` four times
 //in one chat, each refused). A closing <|"|> is put in front of a ",KEY:" whose KEY is a parameter of the tool and
 //whose value starts there (a string, an object, an array, a number, true / false / null); the first such place, of
 //at most 8, that reads as one object whose top-level keys are all parameters of the tool, each once, is taken.
@@ -758,8 +758,8 @@ const int64_t k_policy_ttl_s = 10;          // a tenant's tool policy is read ag
 //------------------------------------------------------------
 //Func : local_policy_of
 //the tool policy of one local user (qml_server.tools_local): every tool server of --mcp-config allowed and named in
-//server_tools, so a client that sends only OpenAI fields gets them; the engine's own tools stay asked for by name
-//(b5b12c2). Made again when the servers' providers change. The caller holds tp_mu
+//server_tools, so a client that sends only OpenAI fields gets them; the engine's own tools stay asked for by name.
+//Made again when the servers' providers change. The caller holds tp_mu
 //  in: s — server
 // out: the policy, NULL without tool servers
 //------------------------------------------------------------

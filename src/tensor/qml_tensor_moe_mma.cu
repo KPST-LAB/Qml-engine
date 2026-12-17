@@ -352,7 +352,7 @@ __global__ void __launch_bounds__(256) wsum_k(const float * y, const int * gidx,
     qml_tensor_griddep_wait();
     // mix_add (the shared expert's output) after the wait: it comes from the second stream, joined just before this kernel
     // (mix_wait), and that kernel may still run when this one starts (read before the wait: replies differed run to run, H200
-    // Qwen4 with MTP, 2026-12-09)
+    // Qwen4 with MTP)
     if (mx && madd)
         mdv = *QML_PTR_CAST(const float4 *, madd + QML_CAST(size_t, t) * hidden + i);
     float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};

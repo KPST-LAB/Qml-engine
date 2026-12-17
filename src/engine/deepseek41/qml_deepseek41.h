@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 //
-// engine/deepseek41/qml_deepseek41.h — DeepSeek-V4.1-Flash executor (a separate test program taken over as it is): qml_exec runs
+// engine/deepseek41/qml_deepseek41.h — DeepSeek-V4.1-Flash executor (a separate program taken over as it is): qml_exec runs
 // this model through these functions instead of the runner. One model a process, one GPU (sm_90a); the weights in their
 // own formats from the dense safetensors folder (qml_serve --model), the routed experts from the LMDB expert store
 // (--expert-store), the engram hash table eng.bin (--engram).

@@ -144,7 +144,7 @@ __device__ __forceinline__ void v8_put(uint4 & v, uint32_t k, uint32_t u)
 //row's gated residual first (gres_k's: x = bf16(x + bf16(gate bf16(acc))), written back), so the residual and the norm after it
 //read the row once. Eight values a lane in 16-byte units; the row's sum of squares in the order of the former kernel (256
 //threads, thread t the channels t, t + 256, ... by fused multiply-adds, then each 32 threads by the lane tree and the eight
-//warps in turn): lane r keeps the partial sums of the former threads 8 r .. 8 r + 7, so the same values (2026-12-12; was one
+//warps in turn): lane r keeps the partial sums of the former threads 8 r .. 8 r + 7, so the same values (was one
 //value a thread, the residual a kernel of its own)
 //  in: x [rows][dim] (bf16; in / out with acc); w (bf16); tab (bf16, or NULL); ts — a table row's values; idx — each row's table
 //      row; o_shift, o_scale — the parts' offsets in a table row; dim (a multiple of 256); y; acc [rows][dim] (or NULL);
@@ -219,7 +219,7 @@ __global__ void __launch_bounds__(32) normmod_k(bf16 * x, const bf16 * w, const 
 //------------------------------------------------------------
 //Func : gres_k
 //h = bf16(h + bf16(gate bf16(acc))) (gated residual of a bf16 linear's output; no table: h = bf16(h + bf16(acc))). One row a
-//block, eight values a thread in 16-byte units (2026-12-12: was one value a thread with a 64-bit division each; the same
+//block, eight values a thread in 16-byte units (was one value a thread with a 64-bit division each; the same
 //values)
 //  in: h [rows][dim] (in / out); acc [rows][dim] (the GEMM's bf16 output); tab; ts; idx; o_gate; dim (a multiple of 8)
 // out: none
@@ -254,7 +254,7 @@ __global__ void __launch_bounds__(256) gres_k(bf16 * h, const bf16 * acc, const 
 //of a head: q, k = RoPE(RMSNorm_head(bf16(acc)) w) (RoPE: rotate-half over the first 96 channels, x cos + rot(x) sin with each
 //product and the sum rounded to bf16, as the reference's bf16 ops), v = bf16(acc); all three written as f16 (the bf16 values
 //exactly) [rows][heads][128]. The head's sum of squares in the order of the former kernel (128 threads, a head at a time with
-//block barriers: each 32 channels by the same lane tree, then the four in turn), so the same values (2026-12-12)
+//block barriers: each 32 channels by the same lane tree, then the four in turn), so the same values
 //  in: acc [rows][3 inner] (q | k | v: the GEMM's bf16 output); nq, nk (bf16 [128]); cs — [rows][2][96] bf16 cos, sin (NULL: no
 //      RoPE); q, k, v
 // out: none
@@ -317,7 +317,7 @@ __global__ void __launch_bounds__(256) qkv_k(const bf16 * acc, const bf16 * nq, 
 //------------------------------------------------------------
 //Func : swiglu_k
 //y = bf16(bf16(acc[:, :f]) bf16(silu(bf16(acc[:, f:])))) (diffusers SwiGLU: hidden, gate = proj(x).chunk(2); hidden silu(gate)).
-//One row a block, eight values a thread in 16-byte units (2026-12-12; the same values)
+//One row a block, eight values a thread in 16-byte units (the same values)
 //  in: acc [rows][2 f] (the GEMM's bf16 output); f (a multiple of 8); y [rows][f]
 // out: none
 //------------------------------------------------------------
@@ -341,7 +341,7 @@ __global__ void __launch_bounds__(256) swiglu_k(const bf16 * acc, uint32_t f, bf
 
 //------------------------------------------------------------
 //Func : h2b_k
-//eight values a thread in 16-byte units (2026-12-12; the same values)
+//eight values a thread in 16-byte units (the same values)
 //  in: h (f16); n — values (a multiple of 8); o (bf16)
 // out: none
 //------------------------------------------------------------
@@ -1392,7 +1392,7 @@ std::string dit_forward(const std::vector<dit_model *> & ms, const dit_rows_t & 
         }
         // the self-attention plan of exactly this call's rows, on one instance too: a plan made for the most rows the instance
         // takes (38,734) and run with fewer (19,365) ended in an illegal memory access inside the cuDNN kernel (H200, one GPU,
-        // through qml_serve, 2026-12-12; a split pass always had its own plan)
+        // through qml_serve; a split pass always had its own plan)
         if (why.empty())
         {
             if (m->sp_q != n[g] || m->sp_kv != L)

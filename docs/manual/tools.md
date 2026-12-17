@@ -66,14 +66,14 @@ from the network or the server's files.
 
 | Server | Programs and Python packages | Environment variables |
 |---|---|---|
-| `weather`, `news`, `papers`, `calc` | Python standard library only | `news`: `QML_NEWS_FEEDS` (a JSON file `{"category": [urls]}` in place of the built-in feeds) |
+| `weather`, `news`, `papers`, `calc` | Python standard library only | `news`: `QML_NEWS_FEEDS` (a JSON file `{"category": [urls]}` that replaces all built-in feeds; category names in lower case; RSS 2.0 and Atom are read; a file that does not parse stops the news server and its tool is not shown). Built-in categories (Korean names, default `종합`): 종합, it, 경제 and others, 해외, 해외it, from Korean and English news sites' public RSS. Without network access the tool answers "no headlines"; behind a proxy give `HTTPS_PROXY` in `env`. Set these variables in the entry's `env` |
 | `web` | Standard library. Optional: the `ddgs` package (several search backends); without it DuckDuckGo's result pages are read, which sometimes answer with a challenge page | `QML_WEB_BACKENDS` (order, default `naver,brave,yahoo,auto`); `QML_WEB_NAVER_KEY_FILE` ("CLIENT_ID CLIENT_SECRET"), `QML_WEB_BRAVE_KEY_FILE` (token). The commercial search APIs are used only when their key file is set |
 | `ocr` | `paddleocr` with `paddle` (`paddlepaddle-gpu` for the GPU), or else `tesseract` with Korean and English data (`kor+eng`). PDFs: poppler-utils (`pdftotext`, `pdftoppm`, `pdfinfo`), or else the `pymupdf` package (older PyMuPDF as `fitz`) | `QML_OCR_DEVICE=cpu` hides the GPU; `FLAGS_gpu_memory_limit_mb` limits PaddleOCR's GPU memory |
 | `document` | `pandoc` 2.19 or later (the tool uses `--embed-resources` and `--sandbox`); the `weasyprint` Python package for PDF; Nanum fonts (NanumSquare, NanumGothic) for Korean text; D2Coding or NanumGothicCoding for code (optional) | none |
 | `diagram` | Graphviz (`dot`); the NanumSquare font | none |
 | `slide` | The `weasyprint` package; poppler-utils (`pdftoppm`) for PNG and for the layout checks; `pandoc` for PPTX; Nanum fonts (NanumSquare, NanumGothic). Optional: Pillow (`PIL`) for the readability checks, skipped without it | none |
-| `image` | A GPU, `torch` and `diffusers`; a model folder in diffusers layout (first one used: Tongyi-MAI/Z-Image-Turbo) | `QML_IMAGE_MODEL` (model folder). Remote mode instead: `QML_IMAGE_REMOTE_URL`, `QML_IMAGE_REMOTE_SECRET_FILE` |
-| `video` | Python standard library; a second `qml_serve` serving a video model (Videos API) | `QML_VIDEO_REMOTE_URL`, `QML_VIDEO_REMOTE_KEY_FILE` |
+| `image` | A GPU, `torch` and `diffusers`; a model folder in diffusers layout (first one used: Tongyi-MAI/Z-Image-Turbo) | `QML_IMAGE_MODEL` (model folder). Remote mode instead: `QML_IMAGE_REMOTE_URL`, `QML_IMAGE_REMOTE_SECRET_FILE` (the remote server's gateway secret; that server needs `--auth gateway` and a tool policy of tenant `default` that allows `image`) |
+| `video` | Python standard library; a second `qml_serve` serving a video model (Videos API) | `QML_VIDEO_REMOTE_URL`, `QML_VIDEO_REMOTE_KEY_FILE` (one key of the video server's `--api-key-file`) |
 
 Notes:
 
@@ -110,7 +110,7 @@ Keys of every entry:
 | Key | Meaning |
 |---|---|
 | `command` | Program and arguments, an array of strings |
-| `env` | Extra environment variables. The child process gets only `PATH`, `HOME`, `LANG` and these |
+| `env` | Extra environment variables. The child process gets only `PATH`, `HOME`, `LANG`, `LC_ALL`, `TZ` and these: variables set in the shell that starts `qml_serve` (`QML_NEWS_FEEDS`, `QML_WEB_*_KEY_FILE`, `QML_IMAGE_*`, `QML_VIDEO_*`, `HTTPS_PROXY`) reach a tool only through its `env`, for example `"env": {"QML_NEWS_FEEDS": "/etc/qml/feeds.json"}` |
 
 A server that stops is started again at the next call (at most every 5 seconds). To sandbox a server, put the
 wrapper first in `command`, for example `["bwrap", "--ro-bind", "/", "/", ..., "python3", ".../web.py"]`.
@@ -122,7 +122,7 @@ wrapper first in `command`, for example `["bwrap", "--ro-bind", "/", "/", ..., "
 | Key | Meaning |
 |---|---|
 | `base_url` | `http://` address of the service (put TLS in front of it) |
-| `key_file` | Its first line is sent as `Authorization: Bearer` |
+| `key_file` | Its first line is sent as `Authorization: Bearer`. Not checked at start: a missing or unreadable file sends no key and calls fail with 401. Replacing the file rotates the key without a restart. Use an absolute path, mode 600 |
 | `tools[]` | Each tool: `name`, `description`, `input_schema`, `request`, and optional `poll`, `result`, `cleanup` |
 | `request` | `{method, path, body, map}`; `body` is `multipart` or `json`; `map` maps fields to templates such as `"{prompt}"` |
 | `poll` | `{path, status, done, failed, every_s}`: repeated with the answer's `id` until the status is done or failed |
@@ -135,8 +135,8 @@ wrapper first in `command`, for example `["bwrap", "--ro-bind", "/", "/", ..., "
 
 | Key | Meaning |
 |---|---|
-| `url` | `http://` or `https://` address. https checks the certificate and host name, TLS 1.2 or later |
-| `key_file` | Its first line is sent as `Authorization: Bearer` (read again on every new connection) |
+| `url` | `http://` or `https://` address. https checks the certificate and host name, TLS 1.2 or later. Use `https://` with a `key_file`: over `http://` the key is sent in clear |
+| `key_file` | Its first line is sent as `Authorization: Bearer` (read again on every new connection). Not checked at start: a missing or unreadable file sends no key and calls fail with 401 |
 | `headers` | Extra headers: names of `A-Z a-z 0-9 - _`, values without line breaks |
 
 When the server cannot be reached its tools are not shown; the next call tries again. Tool definitions are fixed by

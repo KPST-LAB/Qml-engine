@@ -58,7 +58,7 @@ QML_PACK_BEGIN
 typedef struct
 {
     uint32_t       magic;            // QML_QSF_MAGIC
-    uint16_t       abi_version;      // 2 since 2026-10-11 (int64 turn numbers in token and segment rows); 1 is read
+    uint16_t       abi_version;      // 2 (int64 turn numbers in token and segment rows); 1 is read
     uint16_t       flags;            // QML_QSF_F_*
     int64_t        session_version;
     int64_t        created_us;

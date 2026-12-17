@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 // engine/deepseek41/qml_deepseek41_cpu.cpp — DeepSeek-V4.1-Flash on one H200: routed experts that are not on the GPU computed by the
-// CPU where they lie (the pinned RAM tier), instead of being swapped over PCIe (ds41_h200 --expert-cpu N, temporary name).
+// CPU where they lie (the pinned RAM tier), instead of being swapped over PCIe (--expert-cpu N).
 // Only activations cross PCIe. The GPU posts a job in mapped host memory (cx_job_t: pairs, RAM slots, routing weights,
 // the pass's fp8 rows) and bumps seq; CPU workers spinning on seq compute up (gate / up) -> SwiGLU (clamp 10, routing
 // weight) -> bf16 -> fp8 per 32 (as act_qw_k) -> down -> bf16 rows, then set done = seq; the GPU's wait kernel copies the rows
 // into its expert outputs. Sums run in another order than exp_up_k / exp_down_k (products exact, fp32 sums): not the same
 // bits. Unit check against a plain reference of exp_up_k -> act_qw_k -> exp_down_k: output error 2.9e-3 of the largest (bf16).
 // Products by AVX512-BF16 dot products (e2m1 and fp8-times-scale values are exact in bf16); the RAM tier on 2 MB pages.
-// Built with g++ -O3 -march=native (AVX-512 F / BW / BF16); linked into ds41_h200.
+// Built with g++ -O3 -march=native (AVX-512 F / BW / BF16); linked into the engine.
 #include <immintrin.h>
 #include <sched.h>
 #include <atomic>

@@ -39,9 +39,9 @@ typedef struct
     uint32_t n_rows;       // embedding rows per image; 0: they follow the image (qml_vision_image_rows)
     uint32_t n_embd;       // width of a row (the language model's embedding width)
     uint32_t n_deepstack;  // deepstack parts after a row's n_embd values (Qwen3-VL: part 1 + k goes to the language model's layer k;
-                           // appended 2026-11-06), 0 = none
+                           //), 0 = none
     const char * projector; // clip.projector_type of the file (the language model's image marks follow it, as llama.cpp mtmd;
-                           // appended 2026-11-10), valid while the encoder lives
+                           //), valid while the encoder lives
 } qml_vision_info_t;
 
 //------------------------------------------------------------

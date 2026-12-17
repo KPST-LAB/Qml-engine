@@ -125,18 +125,18 @@ typedef struct
     // reasoning-effort steering (Raon-1 mini): f32 [E] as loaded; the FFN output gets it times steer_alpha, or times
     // steer_alpha_off for a sequence with think_off (used when qml_runner_model_t.steer_alpha is set), or none
     qml_runner_w_t   steer;
-    // (appended 2026-12-10) 1: ple_table.data is host memory the GPU does not read (the model file's mapping, qml_serve
-    // --ple-host file): the rows' table rows are gathered by the host (qml_tensor_ple_host_t); 2 (appended 2026-12-15, qml_serve
+    // 1: ple_table.data is host memory the GPU does not read (the model file's mapping, qml_serve
+    // --ple-host file): the rows' table rows are gathered by the host (qml_tensor_ple_host_t); 2 (qml_serve
     // --expert-host hybrid): the same with a row cache, the mapping's pages let go after each gathering
     // (qml_tensor_ple_host_t.fd)
     uint8_t          ple_table_host;
-    // (appended 2026-12-12) Amazon Ergo: the residual blend's weights f32 [E] as loaded (attention, FFN): h = sigmoid(w) branch
+    // Amazon Ergo: the residual blend's weights f32 [E] as loaded (attention, FFN): h = sigmoid(w) branch
     // + sqrt(1 - sigmoid(w)^2) h after the branch's post norm. qml_runner_open folds sigmoid(w) into the runner's copy of
     // attn_post_norm / ffn_post_norm and keeps sqrt(1 - sigmoid(w)^2) here, so h = h * res + the post-normed branch per
     // channel; each routed expert's output RMS norm weight [n_expert][E]
     qml_runner_w_t   res_attn, res_ffn;
     qml_runner_w_t   exp_out_norm;
-    // (appended 2026-12-14) the layer's kinds (qml_runner_attn_kind_t, qml_runner_ffn_kind_t, qml_runner_mix_kind_t): the
+    // the layer's kinds (qml_runner_attn_kind_t, qml_runner_ffn_kind_t, qml_runner_mix_kind_t): the
     // runner's ops tables by kind. 0 (STD / DENSE / PLAIN) is filled by qml_runner_create from the layer's weights and the
     // model's fields (rec, mla_lat, gate_exps, ffn_pre_norm_2, ergo, mhc_n); another value is kept as the caller set it
     uint8_t          attn_kind, ffn_kind, mix_kind;
@@ -305,55 +305,55 @@ typedef struct
     const int32_t *         ban_ids;               // [n_ban] ids a sequence with qml_runner_seq_t.ban draws without (the tokens of a
     uint32_t                n_ban;                 //   script kept out of the answer, qml_sampling_params_t.block_char_china; copied at create);
                                                    //   NULL / 0: such a sequence draws from every id
-    // --expert-host (appended 2026-12-09): the experts' tensors are in host memory the GPU reads; the runner keeps a device
+    // --expert-host: the experts' tensors are in host memory the GPU reads; the runner keeps a device
     // cache of them (one set of slots for every MoE layer, LRU on the device: qml_tensor_moe_dec_t.cache_slot) in the device
     // memory free at the end of qml_runner_create less this many bytes (its later prefill buffers). 0: none
     uint64_t                expert_keep_bytes;
-    // (appended 2026-12-10) with expert_keep_bytes: rows of the longest prefill pass; the pass buffers are allocated for them
+    // with expert_keep_bytes: rows of the longest prefill pass; the pass buffers are allocated for them
     // before the cache, and the cache leaves expert_keep_bytes free past them (what later passes take beyond those buffers:
     // workspaces, plans). 0: the buffers grow pass by pass, the cache leaves expert_keep_bytes for all of it
     uint32_t                expert_keep_rows;
-    // (appended 2026-12-10) MTP layers of a model without the gated multi-stream residual (Qwen3.5 MoE GGUF with its
+    // MTP layers of a model without the gated multi-stream residual (Qwen3.5 MoE GGUF with its
     // next-token prediction layer): the input is fc_hidden(norm_hidden(the stack's output after out_norm)) + fc_embd(norm_embd(
     // embedding)) and the final read this RMS norm before the output layer (mtp.out unused); data NULL with mhc_rank
     qml_runner_w_t          mtp_norm_out;
-    // (appended 2026-12-10) with expert_keep_bytes: at least this many bytes of the expert cache's last slots can be lent
+    // with expert_keep_bytes: at least this many bytes of the expert cache's last slots can be lent
     // (qml_runner_expert_lend: their device memory freed for another user, the vision encoder, and taken back); 0: none
     uint64_t                expert_lend_bytes;
-    // (appended 2026-12-10) ban_ids[0 .. n_ban_first - 1]: the ids a sequence with qml_runner_seq_t.ban 2 draws without (the
+    // ban_ids[0 .. n_ban_first - 1]: the ids a sequence with qml_runner_seq_t.ban 2 draws without (the
     // kana of block_char_china 2)
     uint32_t                n_ban_first;
-    // (appended 2026-12-10) with expert_keep_rows: 1 — the prefill buffers are measured at create and freed; their bytes join the
+    // with expert_keep_rows: 1 — the prefill buffers are measured at create and freed; their bytes join the
     // lendable part of the expert cache, which a prefill pass borrows (its buffers grow in it) and the next decode step takes
-    // back (the buffers freed again); 0: the buffers stay allocated beside the cache; 2 (appended 2026-12-15, qml_serve
+    // back (the buffers freed again); 0: the buffers stay allocated beside the cache; 2 (qml_serve
     // --expert-host hybrid): as 1 only when the device memory left past the buffers would hold fewer cache slots than one decode
     // step's experts (max_seqs top_k: a small GPU, RTX 4070 Laptop 8 GB: 0 slots, every expert read over PCIe), else as 0
     uint8_t                 expert_lend_pass;
-    // (appended 2026-12-11) ban_ids[n_ban_first .. n_ban_first + n_ban_simplified - 1]: the simplified-only Han ideographs
+    // ban_ids[n_ban_first .. n_ban_first + n_ban_simplified - 1]: the simplified-only Han ideographs
     // (qml_runner_seq_t.ban 3: with the kana before them, 4: alone)
     uint32_t                n_ban_simplified;
-    // (appended 2026-12-11) ban_ids[n_ban - n_ban_other .. n_ban - 1]: the tokens of the other letter scripts, which a sequence
+    // ban_ids[n_ban - n_ban_other .. n_ban - 1]: the tokens of the other letter scripts, which a sequence
     // with flag 8 of qml_runner_seq_t.ban draws without (qml_sampling_params_t.block_char_other); the ranges of ban 1 - 4 are
     // in the first n_ban - n_ban_other
     uint32_t                n_ban_other;
-    // (appended 2026-12-11) --expert-host-cpu: with expert_keep_bytes, CPU threads that compute the experts the device cache lacks
+    // --expert-host-cpu: with expert_keep_bytes, CPU threads that compute the experts the device cache lacks
     // (qml_runner_cpu.h; 0: none), and the host arena the experts' tensors are in (host address and size: the tensors' data
     // are its device addresses, mapped)
     uint32_t                expert_cpu;
     const uint8_t *         host_arena, * host_arena_dev;
     uint64_t                host_arena_bytes;
-    // (appended 2026-12-12) 1: Amazon Ergo layers (model spec exec.layer ergo): the residual blend (qml_runner_layer_t res_attn /
+    // 1: Amazon Ergo layers (model spec exec.layer ergo): the residual blend (qml_runner_layer_t res_attn /
     // res_ffn), the FFN of ergo_ffn (ReLU^2 dense first layer, ReLU^2 shared expert normed by ffn_post_norm_1, the experts'
     // outputs normed by exp_out_norm, moe_act 4), no fused plan paths
     uint32_t                ergo;
-    // (appended 2026-12-12) qml_serve --gpus: this runner's layers [layer_first, layer_end) (layer_end 0 = n_layer; the others
+    // qml_serve --gpus: this runner's layers [layer_first, layer_end) (layer_end 0 = n_layer; the others
     // left out). Past the first GPU the hidden rows come in from the GPU before (qml_runner_hand_in) instead of the embedding;
     // before the last a call ends after its layers (no final norm, logits or sampling; qml_runner_hand_out)
     uint32_t                layer_first, layer_end;
-    // (appended 2026-12-12) qml_serve --expert-peer: 1 + the GPU that copies half of this runner's expert cache copies over its
+    // qml_serve --expert-peer: 1 + the GPU that copies half of this runner's expert cache copies over its
     // own PCIe (qml_tensor_moe_peer_copy; it writes them here over NVLink); 0 = this GPU copies them all
     uint32_t                expert_peer;
-    // (appended 2026-12-15) --expert-host exclusive tiers (the experts do not fit in host memory): 0 = as before (the host arena
+    // --expert-host exclusive tiers (the experts do not fit in host memory): 0 = as before (the host arena
     // holds every expert, the device cache copies of some). Else the host arena holds this many RAM slots instead: the MoE layers'
     // gate_exps / up_exps / down_exps data are the RAM slots' pools (one for each kind, slot r at r times the tensor's nb2; every
     // cached layer's experts the same size), and every expert is either in a device cache slot or in a RAM slot, swapped on use
@@ -379,7 +379,7 @@ typedef struct
     uint32_t ignore_eog;               // qml_runner_step_tokens: 1 = drawn without the model's eog_ids (ignore_eos)
     uint32_t ban;                      // qml_runner_step_tokens: 1 = drawn without the model's ban_ids (block_char_china), 2 = without
                                        //   its first n_ban_first only, 3 = without its first n_ban_first + n_ban_simplified, 4 =
-                                       //   without the n_ban_simplified after the first n_ban_first; and flag 8 (2026-12-11): without
+                                       //   without the n_ban_simplified after the first n_ban_first; and flag 8: without
                                        //   the last n_ban_other (block_char_other)
 } qml_runner_seq_t;
 

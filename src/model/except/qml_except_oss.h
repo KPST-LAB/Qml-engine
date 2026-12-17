@@ -5,7 +5,7 @@
 // fixed (model/except: only such corrections live here)
 //   final <|end|>: gpt-oss sometimes closes its final message with "<|end|>" instead of "<|return|>" and writes more
 //   messages; a session that keeps its answers then repeats the pattern until answers run to the token limit (B200
-//   Memory Stress real path: gpt-oss-120b 400 of 500 answers at 512 tokens, median 2.9 s; gpt-oss-20b 259 / 500).
+//   memory test on the real path: gpt-oss-120b 400 of 500 answers at 512 tokens, median 2.9 s; gpt-oss-20b 259 / 500).
 //   The turn ends at that "<|end|>", which is the token the template writes in history (final + "<|end|>"), so the
 //   message format is unchanged.
 

@@ -1495,14 +1495,14 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
         qml_sha256_update(hs, &sizes[i], 8);
         qml_sha256_update(hs, headers[i].data(), headers[i].size());
     }
-    // MoT generation weights kept as layers n_layer .. 2 n_layer - 1 (2026-11-25): a rule of only the checkpoints that have them,
+    // MoT generation weights kept as layers n_layer .. 2 n_layer - 1: a rule of only the checkpoints that have them,
     // so other models keep their images
     bool mot_gen = false;
     for (const std::string & h : headers)
         mot_gen = mot_gen || h.find("_mot_gen") != std::string::npos;
     if (mot_gen)
         qml_sha256_update(hs, "mot_gen layers", 14);
-    // MXFP8 rows kept instead of Q8_0 (2026-12-05, tag weight-image-before-mxfp8): only checkpoints with E8M0 block scales
+    // MXFP8 rows kept instead of Q8_0 (tag weight-image-before-mxfp8): only checkpoints with E8M0 block scales
     // (weight_scale_inv of U8), so other models keep their images
     bool mxfp8 = false;
     for (const std::string & h : headers)

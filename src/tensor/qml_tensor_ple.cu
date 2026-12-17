@@ -194,7 +194,7 @@ prd_t * prd_of(const qml_tensor_ple_host_t * h)
 //gather_rows with a row cache and no pages kept: each row from the cache, else from the mapping as gather_rows takes it
 //(the pages of all the missing rows asked for at once, MADV_WILLNEED, then the copies); the copied rows into the cache;
 //the mapping's pages let go every k_prd_drop_bytes of possible faults (MADV_DONTNEED: out of this process's memory; the
-//kernel's page cache keeps them only while it has room). Reading each row alone with O_DIRECT (2026-12-15 a9209e0) left the first answers of a new server slow on
+//kernel's page cache keeps them only while it has room). Reading each row alone with O_DIRECT left the first answers of a new server slow on
 //Jetson AGX Orin's NVMe (3,643-token prompt 20.3 s against 4.6 s through the mapping)
 //  in: h; n — rows
 // out: none

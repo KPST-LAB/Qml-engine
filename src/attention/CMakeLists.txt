@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
-# src/attention/CMakeLists.txt — libqml_attention (split from src/CMakeLists.txt 2026-12-14; the layers: src/CMakeLists.txt)
+# src/attention/CMakeLists.txt — libqml_attention (split from src/CMakeLists.txt; the layers: src/CMakeLists.txt)
 
 add_library(qml_attention_obj OBJECT qml_attention.cu qml_attention_encoder.cu
             qml_attention_sdpa.cpp qml_attention_sdpa_cvt.cu)

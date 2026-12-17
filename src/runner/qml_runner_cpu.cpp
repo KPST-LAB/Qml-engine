@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
-// qml_runner_cpu.cpp — the CPU expert workers of qml_serve --expert-host-cpu (2026-12-11)
+// qml_runner_cpu.cpp — the CPU expert workers of qml_serve --expert-host-cpu
 //
 // Built with -ffp-contract=off: every fp32 step rounds on its own as the device's __fadd_rn / __fmul_rn do.
 #include "runner/qml_runner_cpu.h"

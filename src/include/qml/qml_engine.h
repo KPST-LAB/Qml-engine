@@ -81,7 +81,7 @@ typedef struct
                                  //     path before qml/turn/prepare; kept for comparison)
     uint8_t  tawt_repair_first;  // 1 = a turn that cuts finishes the repair of the kept tail before its own
                                  //     prefill (its answer sees REBUILD-equal KV); 0 = repair in the background
-    uint8_t  rig_top_k;       // RIG: earlier turns of the user injected per turn (0 -> 3; 5 before 2026-10-24)
+    uint8_t  rig_top_k;       // RIG: earlier turns of the user injected per turn (0 -> 3; 5)
     uint32_t rig_cache_mb;    // RIG: vectors of the users kept in memory, MiB (0 -> 1024)
     uint32_t l2_mb;              // L2 host tier: captured segment images kept in host RAM, MiB (0 = off)
     uint32_t share_min_tokens;   // shared system prefix: shortest prefix worth sharing (0 -> 1024)
@@ -112,7 +112,7 @@ typedef struct
     uint32_t max_background;     // background requests (qml_request_t priority 1) running at once; 0 = n_slots / 4, at least 1
     // RIG blocks: 0 = for their turn only, with the reference data (transient rows taken out of the KV before the turn is
     // stored; selected again for every question, never piling up in the conversation); 1 = kept as turns of the
-    // session (a new session's system text, a running session's user turn + reply), as before 2026-10-09
+    // session (a new session's system text, a running session's user turn + reply), as
     uint8_t  rig_keep_blocks;
     // date line: 0 = only templates that write a date (Llama 3.x "Today Date", gpt-oss "Current date"); 1 = every model (default):
     // a template without one gets "Current date: YYYY-MM-DD (Weekday)" at the start of the system text (Qwen3 and
@@ -143,71 +143,71 @@ typedef struct
     // runs, and its kept tail is repaired in prefill-sized passes before its next turn; 0 = archive when the next turn starts. Needs
     // tawt_repair_first
     uint8_t  tawt_archive_first;
-    // RIG, turn mode (appended 2026-10-24, as the qml-router recall: top 3 within 1,024 tokens, an optional trigger):
+    // RIG, turn mode (as the qml-router recall: top 3 within 1,024 tokens, an optional trigger):
     // rig_budget = tokens of recalled turns per turn at most (0 = 1024; the window's budget applies as well);
     // rig_trigger = only a turn whose text contains it is searched (NULL or "" = every turn). Without either, a turn of
     // reports alone (no question) took five similar archived reports each time and the conversation grew sixfold
     uint32_t rig_budget;
     const char * rig_trigger;
     // 1 = rows whose user text is the new turn's text keep their place as before (qml_serve --rig-same-text keep); 0 (default,
-    // 2026-10-29) = they are no candidates: a repeated message (an executor's "Step 'X': done. Next step?") brought back its
+    //) = they are no candidates: a repeated message (an executor's "Step 'X': done. Next step?") brought back its
     // old exchanges with their old answers and the model copied them (H200 Qwen3-30B: jobs
     // ended after their first step)
     uint8_t  rig_keep_same_text;
-    // 1 = RIG by segments of counters (qml_serve --rig-segments on, appended 2026-11-01, experimental; qml_rig_params_t
+    // 1 = RIG by segments of counters (qml_serve --rig-segments on, experimental; qml_rig_params_t
     // segments): a question naming one segment's value gets that segment's archived turns, a
     // turn that changes a counter's value gets none; 0 (default) = off
     uint8_t  rig_segments;
-    // 1 = RIG entity lookup (qml_serve --rig-entities on, appended 2026-11-03, experimental; qml_rig_params_t
+    // 1 = RIG entity lookup (qml_serve --rig-entities on, experimental; qml_rig_params_t
     // entities): the archived turns with a question's entity ("P-107") go in before any ranking;
     // 0 (default) = off
     uint8_t  rig_entities;
-    // vision file of the model (qml_serve --vision, appended 2026-11-06): an mmproj GGUF whose encoder the engine runs for
+    // vision file of the model (qml_serve --vision): an mmproj GGUF whose encoder the engine runs for
     // the images of requests (qml_request_t.images): Qwen3.5 / Qwen3-VL (projector qwen3vl_merger, interleaved M-RoPE) or
     // Gemma 3 (projector gemma3) on a CUDA backend. NULL = none: requests with images are refused
     const char * vision_path;
-    // reference data of a follow-up question (qml_serve --knowledge-query, appended 2026-11-07, default on
-    // 2026-11-07): 0 ("turn") = the question alone selects; 1 (default, "history") = a question that selects nothing is tried again
+    // reference data of a follow-up question (qml_serve --knowledge-query, default on
+    //: 0 ("turn") = the question alone selects; 1 (default, "history") = a question that selects nothing is tried again
     // together with the session's last question that selected records ("그 조의 담당 부서는?" after "제7조의 기준 금액은?")
     uint8_t  knowledge_query;
-    // a file's text in its message (qml_serve --file-inline-tokens, appended 2026-11-07, default 4096 2026-11-07):
+    // a file's text in its message (qml_serve --file-inline-tokens, default 4096:
     // a user message's attachment marker ("[attachment FILE-n: ...]") of a file whose kept text is at most this many tokens
     // is followed by that text in the turn, so it stays in the session's KV; RIG indexes the client's text (the marker)
     // only (default 4096). 0 = off: the model reads files with qml__read_attachment
     uint32_t file_inline_tokens;
-    // 1 = the fact asked about in the context goes in (qml_serve --rig-live-fact on, appended 2026-11-08, experimental;
+    // 1 = the fact asked about in the context goes in (qml_serve --rig-live-fact on, experimental;
     // qml_rig_params_t live_fact): when the identifier query's best row is a turn still in
     // the session's context and not its last exchange, that row alone goes in front of the question (the model took
     // another one's value of the same sentence form from the context); 0 (default) = such a turn puts nothing in (TAWT logic)
     uint8_t  rig_live_fact;
-    // chat template file (qml_serve --chat-template-file, appended 2026-11-11): a Jinja template the engine uses in place of
+    // chat template file (qml_serve --chat-template-file): a Jinja template the engine uses in place of
     // the model's own (GGUF tokenizer.chat_template, tokenizer_config.json), for models without one (LLaVA-1.5 GGUF) as
     // vLLM's --chat-template; the built-in chat format is chosen against its text as well. NULL = the model's
     const char * chat_template_path;
-    // batch invariance (qml_serve --batch-invariant, appended 2026-11-12, default on): 1 = a row's
+    // batch invariance (qml_serve --batch-invariant, default on): 1 = a row's
     // results do not depend on the other rows of its pass or step (every sum in one fixed order); 0 = passes and decode steps take faster kernels
     // whose sums run in any order (router logits by cuBLAS, prefill attention in one pass): the same request can give other
     // bits in another batch, as vLLM / SGLang without their batch-invariant modes
     uint8_t      batch_invariant;
-    // qml_serve --image-cache-mb (appended 2026-11-16): encoder rows of images and videos kept in host memory for the next
+    // qml_serve --image-cache-mb: encoder rows of images and videos kept in host memory for the next
     // request with the same attachment, MiB (0 -> 4096); the last 8 are kept whatever their size
     uint32_t     image_cache_mb;
-    // qml_serve --image-gen (appended 2026-11-25, default off): 1 = pictures from text on the model's own generation layers
+    // qml_serve --image-gen (default off): 1 = pictures from text on the model's own generation layers
     // (gen, SenseNova U1.5: qml_engine_gen_image); the open fails when the model has none
     uint8_t      image_gen;
-    // qml_serve --graph-cache (appended 2026-11-28): decode step CUDA graphs kept (one per step size, sampling kernel and
+    // qml_serve --graph-cache: decode step CUDA graphs kept (one per step size, sampling kernel and
     // attention rows), the least recently used dropped past it (0 -> 64; a graph takes about 1.5-2 MB of host memory)
     uint32_t     graph_cache;
-    // qml_serve --kv-wait-ms (appended 2026-11-28; qml_serve default 30000 since 2026-11-29, this field 0 = off): a request the KV pool cannot hold beside the running
+    // qml_serve --kv-wait-ms (qml_serve default 30000, this field 0 = off): a request the KV pool cannot hold beside the running
     // requests starts when they leave room, for at most this long (ms); after it the request ends with QML_E_STATE
     // (HTTP 503). 0: it starts at once, as before (TAWT archive, or QML_E_NO_MEMORY when the pool is taken)
     uint32_t     kv_wait_ms;
-    // qml_serve --weight-cache-mb (appended 2026-11-30, 0 = off): GPU memory (MiB) for the BF16 form of quantized weights the
+    // qml_serve --weight-cache-mb (0 = off): GPU memory (MiB) for the BF16 form of quantized weights the
     // prefill weight matmuls convert: kept after the first conversion instead of converting at every call (the same values;
     // H200, Llama-3.1-8B Q8_0, batch_invariant 1: first token of a 44-token prompt 20 -> 12 ms, 13.1 GiB). Weights past the
     // limit are converted per call as before. The KV budget leaves this memory out
     uint32_t     weight_cache_mb;
-    // KEK through a PKCS#11 HSM (appended 2026-12-02; qml_serve --kek-pkcs11-module / -token / -pin-file / -key,
+    // KEK through a PKCS#11 HSM (qml_serve --kek-pkcs11-module / -token / -pin-file / -key,
     // --kek-wrapped-file; security/qml_keyring.h qml_kek_pkcs11_t): used when kek_pkcs11_module is set (kek_path then
     // empty). The wrapped KEK file's first line is the current KEK, the others earlier ones (rotation)
     char         kek_pkcs11_module[QML_PATH_MAX];
@@ -215,50 +215,50 @@ typedef struct
     char         kek_pkcs11_pin_path[QML_PATH_MAX];
     char         kek_pkcs11_key[64];
     char         kek_wrapped_path[QML_PATH_MAX];
-    // qml_serve --rig-long-turn (appended 2026-12-02, 0 = skip = as before): a recalled turn longer than rig_budget is left
+    // qml_serve --rig-long-turn (0 = skip = as before): a recalled turn longer than rig_budget is left
     // out (0), goes in as the budget-sized part that shares the most letter pairs with the question (1, part), or goes in
     // whole when the window has room (2, whole)
     uint32_t     rig_long_turn;
-    // qml_serve --conv-branch (appended 2026-12-02, 0 = off = as before): prefix caching of standard clients keeps, in
+    // qml_serve --conv-branch (0 = off = as before): prefix caching of standard clients keeps, in
     // memory, where each turn of a session ended (its message hash and token position). A request whose earlier messages
     // match such a point of a session that has gone on since (another request was answered in it, as an app's helper call)
     // starts a new session with that session's stored KV up to the point instead of computing the whole history again
     uint32_t     conv_branch;
-    // qml_serve --mtp-tokens (appended 2026-12-05, 0 = off = as before): tokens the model's own MTP layer proposes per decode
+    // qml_serve --mtp-tokens (0 = off = as before): tokens the model's own MTP layer proposes per decode
     // step (Qwen4 mtp_num_hidden_layers). 1 = the MTP layer runs on every decode step with GPU sampling and proposes the token
     // after the one drawn; the open fails on a model without MTP layers
     uint32_t     mtp_tokens;
-    // qml_serve --ple-host (appended 2026-12-09, 0 = off = as before): 1 = the tables of a per-layer embedding of kind ngram
+    // qml_serve --ple-host (0 = off = as before): 1 = the tables of a per-layer embedding of kind ngram
     // (Qwen4: 38 GiB) in pinned host memory instead of device memory; the GPU reads the rows a step needs over PCIe (vLLM's
-    // engram cpu_offload). Same values; the device memory goes to the KV pool and to other processes on the GPU. 2 (2026-12-10)
+    // engram cpu_offload). Same values; the device memory goes to the KV pool and to other processes on the GPU. 2
     // = they stay in the model file's mapping (pageable, no pinned memory) and the host gathers the rows of each pass
     uint8_t      ple_host;
-    // qml_serve --expert-host (appended 2026-12-09, 0 = off = as before): 1 = the experts of the MoE layers (their gate / up /
+    // qml_serve --expert-host (0 = off = as before): 1 = the experts of the MoE layers (their gate / up /
     // down tensors) in pinned host memory the GPU reads, and a device cache of the experts used last (LRU) in the memory left
     // after the KV pool: a model larger than the GPU runs with the same values; 2 (lend,
-    // appended 2026-12-10) = 1, and the prefill passes' buffers in the cache's memory: decode steps use it as cache, a prefill
-    // pass borrows it; 3 (hybrid, appended 2026-12-15) = 1 within one host memory budget (the smaller of the container's
+    //) = 1, and the prefill passes' buffers in the cache's memory: decode steps use it as cache, a prefill
+    // pass borrows it; 3 (hybrid) = 1 within one host memory budget (the smaller of the container's
     // limit and the memory available at the start, less min(48 GiB, a quarter of the machine's)): the n-gram tables (Qwen4)
     // in pinned host memory when they and the experts fit it, else their rows read from the model file's mapping into a 1 GiB row cache, the pages let go after;
     // the experts in pinned host memory while they fit the rest, else GPU / RAM tiers. ple_host is not given with it
     uint8_t      expert_host;
-    // qml_serve --expert-host-cpu N (appended 2026-12-11 as --expert-cpu, renamed 2026-12-14; 0 = off = as before): with expert_host, N CPU threads (on the GPU's NUMA
+    // qml_serve --expert-host-cpu N (formerly --expert-cpu; 0 = off = as before): with expert_host, N CPU threads (on the GPU's NUMA
     // node) compute the experts the device cache lacks from host memory, and a decode call copies at most two of them into the
     // cache; the arena on 2 MB pages
     uint16_t     expert_cpu;
-    // qml_serve --expert-store PATH, --engram PATH (appended 2026-12-12; NULL = none = as before): DeepSeek-V4.1 runs on its own
+    // qml_serve --expert-store PATH, --engram PATH (NULL = none = as before): DeepSeek-V4.1 runs on its own
     // executor (engine/deepseek41) with its routed experts from this LMDB store and its engram
     // hash table from this file; expert_store_cpu gives its CPU expert workers
     const char * expert_store;
     const char * engram_path;
-    // qml_serve --gpus N (appended 2026-12-12, 0 or 1 = one GPU = as before): the model's layers split over GPUs 0 .. N - 1 (each
+    // qml_serve --gpus N (0 or 1 = one GPU = as before): the model's layers split over GPUs 0 .. N - 1 (each
     // GPU the weights, KV and buffers of its layers; the hidden state handed on at the boundary over NVLink)
     uint32_t     n_gpus;
-    // qml_serve --expert-peer on (appended 2026-12-12, 0 = off = as before): with expert_host and n_gpus above 1, the next GPU
+    // qml_serve --expert-peer on (0 = off = as before): with expert_host and n_gpus above 1, the next GPU
     // copies half of the experts a GPU's cache lacks over its own PCIe and writes them into that GPU's cache over NVLink
     uint8_t      expert_peer;
-    // qml_serve --expert-store-cpu N (appended 2026-12-14, 0 = off = as before): with expert_store, N CPU workers of the
-    // DeepSeek-V4.1 executor compute the routed experts in its RAM tier (until 2026-12-14 expert_cpu gave this)
+    // qml_serve --expert-store-cpu N (0 = off = as before): with expert_store, N CPU workers of the
+    // DeepSeek-V4.1 executor compute the routed experts in its RAM tier (formerly expert_cpu)
     uint16_t     expert_store_cpu;
 } qml_engine_params_t;
 
@@ -280,13 +280,13 @@ typedef struct
                                 //     llama.cpp ignore_eos; benchmarks of a fixed length)
     uint8_t  block_char_china;  // 1 = tokens holding a Han ideograph (CJK U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF,
                                 //     U+20000-323AF) or kana (U+3041-30FF but U+30FB, U+31F0-31FF, U+FF66-FF9F,
-                                //     U+1AFF0-1B16F; since 2026-12-10) are never drawn: Korean answers without Hanzi /
+                                //     U+1AFF0-1B16F) are never drawn: Korean answers without Hanzi /
                                 //     Hanja / Japanese (QML request field qml.block_char_china); 2 = the kana only (since
-                                //     2026-12-10: qml_serve --block-char-china auto for a request that asks for Chinese);
+                                //    : qml_serve --block-char-china auto for a request that asks for Chinese);
                                 //     3 = the kana and the simplified-only ideographs (in GB 2312, in none of the Japanese,
-                                //     Korean and Big5 sets; since 2026-12-11: auto, Hanja asked); 4 = the simplified-only
-                                //     ideographs only (since 2026-12-11: auto, Japanese asked)
-    uint8_t  block_char_other;  // (appended 2026-12-11) 1 = tokens holding a letter of a script other than Hangul, Latin,
+                                //     Korean and Big5 sets; auto, Hanja asked); 4 = the simplified-only
+                                //     ideographs only (auto, Japanese asked)
+    uint8_t  block_char_other;  // 1 = tokens holding a letter of a script other than Hangul, Latin,
                                 //     Greek and those of block_char_china (Cyrillic, Arabic / Persian, Hebrew, Syriac, Thaana,
                                 //     the Indic scripts, Thai, Lao, Tibetan, Myanmar, Georgian, Armenian, Ethiopic, Khmer,
                                 //     Mongolian and the like: common/qml_script_other.inc) are never drawn: Korean answers
@@ -394,7 +394,7 @@ typedef struct
     // for the session.
     const char *          tools;
     // turns after the session's last answer, before user_text: tool results (QML_TURN_TOOL; the
-    // consecutive ones form one tool turn), and (2026-12-02) earlier user messages of the same request
+    // consecutive ones form one tool turn), and earlier user messages of the same request
     // (QML_TURN_USER, one user turn each). user_text may be NULL when the last of them is a result.
     const qml_chat_msg_t * turns;
     size_t                n_turns;
@@ -427,28 +427,28 @@ typedef struct
     uint8_t               priority;
     // reasoning_effort (OpenAI / vLLM / SGLang; llama.cpp chat_template_kwargs): gpt-oss (harmony) "Reasoning:" line of
     // the system message. 0 = the template's default (medium), 1 low, 2 medium, 3 high. A running session asked with
-    // another level writes the line again and computes its KV from there (2026-10-11)
+    // another level writes the line again and computes its KV from there
     uint8_t               reasoning_effort;
     // 1 = new_tokens are appended to the session id.session_id as they are (no chat template, no RIG, no alignment of
     // earlier answers) and the answer's tokens follow without the template's end-of-turn rows; the session is created
     // with that id when it does not exist (qml_serve --router-store: a session shared with other engines through the
-    // router store's token log; 2026-10-11)
+    // router store's token log)
     uint8_t               raw_session;
     // the question put to the conversation memory (RIG) in place of the user's text: the earlier multi-agent runs' qml_recall_query
-    // (the rule id, or the case's condition slots); NULL = the user's text (2026-10-13)
+    // (the rule id, or the case's condition slots); NULL = the user's text
     const char *          recall_query;
-    // early reply (2026-10-16): called once from the engine's commit thread as soon as the turn's rows are in the log,
+    // early reply: called once from the engine's commit thread as soon as the turn's rows are in the log,
     // before the KV capture and the memory index (about a second after a 32K prompt); on_done still follows when those
     // are done and the request is gone. NULL = no early reply. Not called for a request with several answers, an internal
     // one, or one that failed or ran out of grammar time
     void                (*on_reply)(void * user, const struct qml_result * res);
-    // input rows in place of prompt rows (VLA image rows; 2026-10-28): an ephemeral request with new_tokens only.
+    // input rows in place of prompt rows (VLA image rows): an ephemeral request with new_tokens only.
     // Rows [embd_row0, embd_row0 + embd_n_rows) of the prompt take these rows of the model's n_embd fp32 values (copied at
     // submit); their tokens only hold the places. Runs on the runner's prefill path only. NULL = none
     const float *         embd_rows;
     uint32_t              embd_row0;
     uint32_t              embd_n_rows;
-    // OpenVLA-OFT (2026-10-29), ephemeral requests with new_tokens only, on the runner's prefill path:
+    // OpenVLA-OFT, ephemeral requests with new_tokens only, on the runner's prefill path:
     // full_attention = 1: the prompt runs in one pass in which each row attends all of the prompt's rows (bidirectional);
     // hidden_out: the final-norm hidden state of prompt rows [hidden_row0, hidden_row0 + hidden_n_rows), host
     // [hidden_n_rows][n_embd] fp32 written before on_done (the caller's buffer, alive until then). NULL = none
@@ -460,11 +460,11 @@ typedef struct
     // tokens only hold the places. Ephemeral requests with new_tokens only, the runner's prefill path. 0 rows = none
     uint32_t              zero_row0;
     uint32_t              zero_n_rows;
-    // the session's RIG policy (PUT /v1/qml/sessions/{id} rig; 2026-10-29): 0 = the engine's (rig_trigger), 1 = every turn,
+    // the session's RIG policy (PUT /v1/qml/sessions/{id} rig): 0 = the engine's (rig_trigger), 1 = every turn,
     // 2 = only a turn whose text contains one of rig_match's lines (case-insensitive), 3 = none. rig_off still turns it off
     uint8_t               rig_mode;
     const char *          rig_match;      // mode 2: one string per line (copied at submit)
-    // time range recall (2026-10-30): recall_range = 1 puts the exchanges of this session whose
+    // time range recall: recall_range = 1 puts the exchanges of this session whose
     // requests came in within [recall_from_ms, recall_to_ms) (Unix ms, the end left out) in front of the question as RIG puts
     // its turns, oldest first, before them and whatever rig_mode says; rows still in the context are left out.
     // recall_budget: tokens for them apart from the RIG budget (0 = 4096), capped by the window
@@ -472,14 +472,14 @@ typedef struct
     uint32_t              recall_budget;
     int64_t               recall_from_ms;
     int64_t               recall_to_ms;
-    // images of the messages (appended 2026-11-06; needs qml_engine_params_t.vision_path): the attachment ids (att_ + 16
+    // images of the messages (needs qml_engine_params_t.vision_path): the attachment ids (att_ + 16
     // hex digits) the caller may read. A message's text holds the place of image k as "\x1e" k "\x1f" (k in decimal, as
     // the server's own placeholders); the image's rows go there (Qwen3.5: <|vision_start|>, one <|image_pad|> per row of the
     // encoder, <|vision_end|>; Gemma 3: <start_of_image>, 256 rows, <end_of_image>), the text after it tokenized apart as
     // llama.cpp's mtmd does. An attachment of a video's frames (PNG files of one size back to back, each with its time in
     // seconds in a tEXt chunk "Frame Time") goes there as the HF Qwen3-VL processor writes a video: <|vision_start|>, each
     // pair of frames as "<t seconds>", <|vision_start|>, one <|video_pad|> per row of the pair, <|vision_end|>, then
-    // <|vision_end|> (appended 2026-11-16). Copied at submit. NULL / 0 = none
+    // <|vision_end|>. Copied at submit. NULL / 0 = none
     const char * const *  images;
     uint32_t              n_images;
 } qml_request_t;
@@ -749,7 +749,7 @@ typedef struct
     uint32_t rows;         // token rows added to the target session
     int32_t  at;           // position of the first of them in the target
     int32_t  reserved;
-    int64_t  turn_first;   // the source turns taken (turn numbers of its token log; int64 since 2026-10-11)
+    int64_t  turn_first;   // the source turns taken (turn numbers of its token log; int64)
     int64_t  turn_last;
     double   ms;
 } qml_kv_import_t;
@@ -1092,9 +1092,9 @@ QML_API void qml_engine_load(qml_engine_t * e, qml_engine_load_t * out);
 typedef struct
 {
     char         id[32];    // message id and cursor: "t<turn>.<k>" (k-th message of the stored turn); "at" / "lt" in a
-                            // session whose archive and log number their turns apart (imported before 2026-10-09)
+                            // session whose archive and log number their turns apart (imported)
     const char * text;      // as qml_turn_text_t (valid during the callback)
-    int64_t      turn;      // stored turn number (int64 since 2026-10-11)
+    int64_t      turn;      // stored turn number (int64)
     uint8_t      role;      // qml_turn_role_t
     uint8_t      archived;  // 1 = moved out of the live window by TAWT
     uint8_t      reserved[6];
@@ -1108,7 +1108,7 @@ typedef struct
     char    older[32];      // before= cursor of the page before this one ("" = none)
     char    newer[32];      // after= cursor of the page after this one ("" = none)
     int64_t last_turn;      // the highest stored turn number (forgotten turns counted: not a message count; int64 since
-                            // 2026-10-11)
+                            //
 } qml_message_page_t;
 
 //------------------------------------------------------------

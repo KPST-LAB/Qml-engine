@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
-# src/tensor/CMakeLists.txt — libqml_tensor (split from src/CMakeLists.txt 2026-12-14; the layers: src/CMakeLists.txt)
+# src/tensor/CMakeLists.txt — libqml_tensor (split from src/CMakeLists.txt; the layers: src/CMakeLists.txt)
 
 # The engine's kernel libraries; CUDA runtime only, tested on their own (tests/test_tensor.cpp):
 #   qml_tensor    (tensor)    tensor operations of the qml tensor format: quant blocks, norms, RoPE, matmuls, experts

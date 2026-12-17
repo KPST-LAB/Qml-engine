@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
-# src/common/CMakeLists.txt — libqml_common (split from src/CMakeLists.txt 2026-12-14; the layers: src/CMakeLists.txt)
+# src/common/CMakeLists.txt — libqml_common (split from src/CMakeLists.txt; the layers: src/CMakeLists.txt)
 
 # CPU extension tiers (common/cpu): a tier's file is built only when this compiler accepts its
 # instructions; the binary then picks the widest tier the running CPU supports

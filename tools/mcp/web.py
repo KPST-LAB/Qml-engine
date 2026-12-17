@@ -128,8 +128,8 @@ def results(query, n):
         DDGS = None
     if DDGS is not None:
         # backends in order, each tried twice, the next one when a backend fails or finds nothing:
-        # DuckDuckGo's html endpoint (and "auto", which goes through it) timed out on most searches from
-        # the H200 host on 2026-10-07; yahoo answered in about 1 s but now and then with no results for a
+        # DuckDuckGo's html endpoint (and "auto", which goes through it) timed out on most searches; yahoo
+        # answered in about 1 s but now and then with no results for a
         # query it answered a second later
         last = None
         backends = [b for b in order if b not in ("naver", "brave")]

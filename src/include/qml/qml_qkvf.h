@@ -45,7 +45,7 @@ QML_EXTERN_C_BEGIN
 #define QML_QKVF_FLAG_STATE 0x0001u
 // the payload starts with a qml_qkvf_desc_ext_t: the fingerprint of the model description the KV rows and states were
 // made under (qml/qml_model_desc.h); rows and states follow it. Segments
-// without the flag (written before 2026-10-16) carry none and are checked as before (model fingerprint, geometry)
+// without the flag (written) carry none and are checked as before (model fingerprint, geometry)
 #define QML_QKVF_FLAG_DESC 0x0002u
 // storage format 2: a qml_qkvf_blocks_ext_t follows the description extension (or
 // the header); the store keeps the image in chunks of identity-block pieces. Images without the flag are format 1

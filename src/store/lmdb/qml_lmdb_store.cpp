@@ -120,7 +120,7 @@ int del_records(MDB_txn * txn, MDB_dbi dbi, const qml_seg_key_t * key)
 //Func : drop_pages
 //payload bytes read through the environment's map leave the process again: the map is read-only and file-backed, so
 //the pages stay in the page cache and only the process's mapping of them goes (a restore of every session otherwise
-//left each session file mapped whole: RssFile 105 GB after 360 s of 16 long sessions, H200 2026-11-28)
+//left each session file mapped whole: RssFile 105 GB after 360 s of 16 long sessions, H200)
 //  in: p, n — bytes inside the map (the whole pages inside them are dropped)
 //------------------------------------------------------------
 void drop_pages(const void * p, size_t n)
@@ -137,7 +137,7 @@ void drop_pages(const void * p, size_t n)
 //drop_pages covers what the store reads itself; LMDB reads the head page of each record it overwrites or deletes, and
 //the kernel maps the page-cache unit around a touched page (64 KiB, 2 MiB on a large file), which stayed mapped for the
 //life of the environment (one Gemma 4 31B session, 500 turns: RssFile 10 GB, 694 units of exactly 2 MiB, H200
-//2026-11-28). LMDB gives the map's address only for MDB_FIXEDMAP, so the range is read from /proc/self/maps by the
+//. LMDB gives the map's address only for MDB_FIXEDMAP, so the range is read from /proc/self/maps by the
 //file's inode and name; a file not found there is left as it is. The pages stay in the page cache.
 //  in: env — environment
 //------------------------------------------------------------

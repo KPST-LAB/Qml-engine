@@ -41,11 +41,11 @@ def paddle():
             kw = {}
             if not (pd.device.is_compiled_with_cuda() and pd.device.cuda.device_count() > 0):
                 # on the CPU without oneDNN: paddle 3.3's oneDNN path stops on PP-OCRv5 ("ConvertPirAttribute2Runtime
-                # Attribute not support", 4090 host with CPU paddle, 2026-10-09; qml-router's CPU run failed too)
+                # Attribute not support" with CPU paddle)
                 kw["enable_mkldnn"] = False
             # the page's longer side is taken down to 1,920 pixels for the text detector: its memory and time then do not
             # grow with the page (a 2,600 x 3,700 page took 13 GB of GPU memory and failed under a 6 GB limit; at 1,920
-            # the same page reads all its lines in 0.4 s with 4.2 GB, H200 2026-11-18)
+            # the same page reads all its lines in 0.4 s with 4.2 GB)
             _paddle = PaddleOCR(lang="korean", use_doc_orientation_classify=False, use_doc_unwarping=False,
                                 use_textline_orientation=False, text_det_limit_side_len=1920, text_det_limit_type="max", **kw)
         except Exception:

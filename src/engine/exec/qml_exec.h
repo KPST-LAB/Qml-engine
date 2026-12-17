@@ -37,11 +37,11 @@ typedef struct
     uint8_t  full_attn;    // 1 = each token of this prefill chunk attends all of its rows (bidirectional, OpenVLA-OFT;
                            //     the runner's prefill path only)
     uint8_t  gen;          // 1 = on the generation layers (a denoise pass of image generation, SenseNova U1; every sequence of the
-                           //     batch alike; the runner's prefill path only), 0 = the language model (was reserved, 2026-11-25)
+                           //     batch alike; the runner's prefill path only), 0 = the language model (was reserved)
     int32_t  pos_delta;    // RoPE position = KV row + pos_delta (0 = row; TAWT keeps positions of moved rows)
     uint8_t  think_off;    // 1 = a request with thinking off (enable_thinking false): the model's thinking-off steering factor
                            //     (Raon-1 mini; the runner's paths only)
-    uint8_t  answer_back;  // (appended 2026-12-12) 1 = a session's prompt: the answer it opens may be written again in its history
+    uint8_t  answer_back;  // 1 = a session's prompt: the answer it opens may be written again in its history
                            //     form before the next turn (answer_align), so an executor whose states cannot go back keeps the
                            //     one where the answer starts (DeepSeek-V4.1); 0 = a request whose slot ends with it (ephemeral)
 } qml_batch_seq_t;
@@ -80,7 +80,7 @@ typedef struct
     // drawn at pos0 (two tokens: the draft's row is kept), else -1 (its row is dropped)
     const int32_t *            drafts_in;
     int32_t *                  accepted_out;
-    // proposals a sequence in drafts_out / drafts_in / accepted_out (appended 2026-12-15): 0 / 1 = one, as above;
+    // proposals a sequence in drafts_out / drafts_in / accepted_out: 0 / 1 = one, as above;
     // N > 1 (DeepSeek-V4.1 DSpark, --mtp-tokens 5): drafts_out [n_seqs][N] the next step's proposals (-1: none), drafts_in
     // [n_seqs][N] the proposals the step checks after the sequence's token (-1: none; the step proposes anew), accepted_out
     // [n_seqs][N] the id drawn after proposal j while proposals 0 .. j equal the ids drawn before them, else -1
@@ -99,10 +99,10 @@ typedef struct qml_batch_rows
                                           //   NULL. The rows turn at t = the RoPE position of their first row (KV row +
                                           //   pos_delta); the sequence's later tokens of the pass continue at one past the
                                           //   largest of the rows' positions. Input rows only (not qml_batch_t.hidden)
-    uint32_t      n_deepstack;            // deepstack parts (Qwen3-VL, appended 2026-11-06): each row of data is (1 + n_deepstack)
+    uint32_t      n_deepstack;            // deepstack parts (Qwen3-VL): each row of data is (1 + n_deepstack)
                                           //   n_embd values, part 1 + k added to the output of the model's layer k; 0 = none.
                                           //   Input rows only
-    uint8_t       bidir;                  // 1: these rows attend each other both ways (Gemma 3 image rows, appended 2026-11-06);
+    uint8_t       bidir;                  // 1: these rows attend each other both ways (Gemma 3 image rows);
                                           //   0: causal. Input rows only
 } qml_batch_rows_t;
 
@@ -126,7 +126,7 @@ typedef struct qml_batch_rows
 //  in: expert_keep_bytes — with expert_host: device memory left free beside that cache (the runner's later prefill buffers;
 //      with expert_keep_rows past the pass buffers it allocates first); the cache takes the rest
 //  in: expert_keep_rows — with expert_host: rows of the longest prefill pass; the runner allocates its pass buffers for them
-//      before the cache (they never grow later: growing pass by pass beside a full cache ran out of memory, 2026-12-10)
+//      before the cache (they never grow later: growing pass by pass beside a full cache ran out of memory)
 //  in: expert_lend_bytes — with expert_host: at least this much of that cache can be lent (qml_exec_expert_lend; 0: none)
 //  in: n_ban_first — ban_ids[0 .. n_ban_first - 1]: the ids of block_char_china 2 (the kana; the rest are Han ideographs)
 //  in: ring_bytes — memory of the sliding-window ring of every slot (hparams.swa_ring entries a slot, mapped as positions

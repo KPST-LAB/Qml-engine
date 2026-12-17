@@ -914,7 +914,7 @@ extern "C" qml_status_t qml_gguf_open(const char * path, const qml_model_params_
     v.pad_id = kv_i32(gg, "tokenizer.ggml.padding_token_id", -1);
     // special ids outside the vocabulary are dropped, as llama.cpp's llama_vocab does ("bad special token"): they
     // index the token table below (a cut vocabulary read past its array)
-    // by value: the vocabulary record is packed, a pointer to one of its members is not aligned (UBSan, 2026-11-29)
+    // by value: the vocabulary record is packed, a pointer to one of its members is not aligned (UBSan)
     const auto in_vocab = [&](int32_t id) -> int32_t {
         if (id < 0 || QML_CAST(uint32_t, id) < v.n_vocab)
             return id;

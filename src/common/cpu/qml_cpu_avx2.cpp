@@ -59,7 +59,7 @@ int32_t argmax_avx2(const float * v, uint32_t n)
 //Func : copy_crc32c_avx2
 //copy in 64 KiB steps (glibc memcpy), CRC of each step while it is in cache. A one-pass loop (three 4 KiB streams, each
 //32-byte load stored and its words fed to three crc32 chains) was slower on the i7-5820K: 64 MiB 5.5 against 6.1 GB/s
-//(lane extracts or L1 reloads), 256 KiB 9.0 - 11.4 against 10.0 (2026-11-19)
+//(lane extracts or L1 reloads), 256 KiB 9.0 - 11.4 against 10.0
 //  in: state; dst, src, n — copy
 // out: running state
 //------------------------------------------------------------

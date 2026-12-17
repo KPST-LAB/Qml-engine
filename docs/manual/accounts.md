@@ -78,10 +78,13 @@ Optional words anywhere on the line:
 Example:
 
 ```
-# keys.txt
-sk-example                                   # user key, tenant from the header or the default
-acme sk-acme-user-example id=app1            # user key of tenant acme
-acme sk-acme-admin-example tenant id=adm1    # administrator of tenant acme
+# keys.txt — "#" starts a comment only at the start of a line
+# user key, tenant from the header or the default
+sk-example
+# user key of tenant acme
+acme sk-acme-user-example id=app1
+# administrator of tenant acme
+acme sk-acme-admin-example tenant id=adm1
 * sk-ops-example root id=ops expires=2027-06-30
 ```
 
@@ -91,9 +94,10 @@ The engine has no endpoint that creates keys. The operator writes the file.
 
 - Use a long random text as a key.
 - The file may hold the SHA-256 of a key instead of the key: `sha256:<64 hex digits>`. Compute it with
-  `printf %s "$KEY" | sha256sum`. Clients still send the key itself.
+  `printf %s "$KEY" | sha256sum | cut -d' ' -f1`. Clients still send the key itself.
 - The server compares the SHA-256 of the received key with every line in constant time.
-- Give the file to the server process only.
+- Give the file to the server process only: owned by the service user, mode 600 (`chmod 600`). The engine does
+  not check file modes of any key file; this is the operator's duty.
 
 ### 3.2 Expiry, revocation and rotation
 
@@ -104,8 +108,9 @@ The engine has no endpoint that creates keys. The operator writes the file.
 | Rotate | Add the new key line; add `expires=` to the old line for a change-over period |
 | Apply | The server reads the file again within 10 seconds of a change. No restart |
 
-A file with a format error is not used; the previous keys stay in force and the error goes to the log. A file with no
-keys refuses every key.
+At start a file with a format error, or a file that cannot be read, stops the server with the line number. While the
+server runs, a file with a format error is not used: the previous keys stay in force and the error goes to the log.
+Deleting the whole file also keeps the last keys; empty it instead to refuse every key.
 
 ### 3.3 What key mode trusts
 
@@ -129,6 +134,10 @@ The backend that knows the user signs the identity for each request. Only the ba
 ```
 qml_serve --model M.gguf --auth gateway --gateway-secret-file gw.secret
 ```
+
+The secret file holds at least 32 bytes (spaces and line ends trimmed), for example `openssl rand -hex 32 > gw.secret
+&& chmod 600 gw.secret`; a shorter or missing file stops the start. The engine reads it at start only: to change it,
+replace the file and restart `qml_serve` (the web UI reads the new file at once, so its requests fail until the restart).
 
 | Header | Value |
 |---|---|

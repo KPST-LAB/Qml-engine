@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
-// qml_runner_cpu.h — the CPU expert workers of qml_serve --expert-host-cpu (internal to libqml_runner, 2026-12-11)
+// qml_runner_cpu.h — the CPU expert workers of qml_serve --expert-host-cpu (internal to libqml_runner)
 //
 // The decode kernels post the pairs of the experts the device cache does not hold to a job board in mapped host memory
 // (qml_tensor_cpu_job_t); these workers compute them from the experts in host memory (the --expert-host arena) with the call's

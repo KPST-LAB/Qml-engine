@@ -272,7 +272,7 @@ static bool coerce_numbers(const qml_json_t & s, qml_json_t & v, int depth)
 //an object / array a model wrote as text with closing brackets too many: the value "complete" in the middle of its own
 //content (`"cards": [..]}]}, {"title": ..`), or closers left over at the end. Returns the value of the text without them
 //when that is valid JSON. Only ']' and '}' are removed: nothing is added, no other character changes, and a text cut short
-//(brackets still open) is not completed (Qwen3.5-35B-A3B slide__create, H200 2026-11-17: 8 of 90 requests, and every
+//(brackets still open) is not completed (Qwen3.5-35B-A3B slide__create, H200: 8 of 90 requests, and every
 //repeated call of those requests failed the same way)
 //  in: text; out (out) — the value; tries — parse attempts left (in / out)
 // out: true when out holds an object or array
@@ -365,7 +365,7 @@ bool coerce_objects(const qml_json_t & s, qml_json_t & v)
 //------------------------------------------------------------
 //Func : json_fault_of
 //where a text that should be a JSON object or array stops being one. A model wrote the value of an object parameter with a
-//bracket too many; the reason "wrong type" alone made it repeat the same call in every tool round (H200 2026-11-17)
+//bracket too many; the reason "wrong type" alone made it repeat the same call in every tool round (H200)
 //  in: text — the value as the model wrote it
 // out: one sentence for the refusal; empty when the text is valid JSON
 //------------------------------------------------------------

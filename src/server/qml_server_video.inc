@@ -38,7 +38,7 @@ std::string video_json(const qml_server * s, const vjob_t * j)
     }
     else
         b += "null";
-    // where the job is (appended 2026-12-12): stage queued | prepare (the model of the request's kind, the text) | sampling |
+    // where the job is: stage queued | prepare (the model of the request's kind, the text) | sampling |
     // decode | encode | done | failed; step of steps while sampling (from the progress 10 .. 80 the sampler writes per step)
     const uint32_t p = j->progress.load(), passes = j->r.steps > 1 ? j->r.steps - 1 : 1;
     const char * stage = j->status == "queued" ? "queued" : j->status == "completed" ? "done" : j->status == "failed" ? "failed" :
@@ -174,7 +174,7 @@ void video_create(qml_server * s, evhttp_request * req, const qml_principal_t & 
         return send_error(req, 400, "first_frame / last_frame: send the image as a multipart/form-data file", "invalid_request_error");
     if (f.count("input_reference"))
         return send_error(req, 400, "input_reference: send the image as a multipart/form-data file", "invalid_request_error");
-    // model (appended 2026-12-12): minimax-h3-fl2va — no reference images; minimax-h3-ref2va — with them; other values as before
+    // model: minimax-h3-fl2va — no reference images; minimax-h3-ref2va — with them; other values as before
     {
         size_t refs = 0;
         for (const std::string & x : files)

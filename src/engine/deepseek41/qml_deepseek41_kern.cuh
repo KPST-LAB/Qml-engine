@@ -78,8 +78,8 @@ __device__ __forceinline__ float2 fp8x2_f(uint32_t v)
 }
 // e2m1 pair (low nibble first) -> raw half2 bits. Compute capability 10.x: the hardware cvt; sm_90 has none (the library's
 // software path is slow): the 3 magnitude bits go to half bits 9..11 (exponent e, mantissa m: 2^(e-15) (1 + m/2), e = 0 the
-// subnormal m 2^-15) and a multiply by 2^14 (exact) gives 2^(e-1) (1 + m/2) / 0.5 / 0 — the e2m1 values (ds41_h200)
-// (the build's device kind: the hardware cvt on 10.x, integer operations on sm_90 (ds41_h200), qml_device_kind.cuh)
+// subnormal m 2^-15) and a multiply by 2^14 (exact) gives 2^(e-1) (1 + m/2) / 0.5 / 0 — the e2m1 values
+// (the build's device kind: the hardware cvt on 10.x, integer operations on sm_90, qml_device_kind.cuh)
 __device__ __forceinline__ uint32_t fp4x2_bits(uint32_t v)
 {
     return qml_dk_fp4x2_bits(v);
@@ -2064,7 +2064,7 @@ struct expw_t
 #define QML_EU_CN 1
 #endif
 #ifndef QML_ED_CN
-#define QML_ED_CN 2   // ds41_h200: H200 down 42.2 / 34.8 / 32.3 us at 8 / 4 / 2 (6 experts, one row)
+#define QML_ED_CN 2   // H200 down 42.2 / 34.8 / 32.3 us at 8 / 4 / 2 (6 experts, one row)
 #endif
 constexpr int EU_CN = QML_EU_CN, ED_CN = QML_ED_CN;
 __global__ void exp_up_k(const uint8_t * xq, const float * xs, int D, int I, expw_t ew, const int * idx, const float * wt,
@@ -2083,7 +2083,7 @@ __global__ void exp_up_k(const uint8_t * xq, const float * xs, int D, int I, exp
     float g[EU_CN], u[EU_CN];
 #pragma unroll
     for (int c = 0; c < EU_CN; c++) g[c] = u[c] = 0.f;
-    // the K loop with a fixed trip count (ds41_h200: D 5120 -> 5 rounds of 32 blocks), fully unrolled so every round's loads
+    // the K loop with a fixed trip count (D 5120 -> 5 rounds of 32 blocks), fully unrolled so every round's loads
     // are issued before the sums (a runtime count kept one DRAM round trip per round); the same order of sums per lane
     constexpr int NIT_UP = (5120 / 32 + 31) / 32;
     if (nb > 32 * NIT_UP) __trap();
@@ -2140,7 +2140,7 @@ __global__ void exp_down_k(const uint8_t * aq, const float * as, int D, int I, e
     float acc[ED_CN];
 #pragma unroll
     for (int c = 0; c < ED_CN; c++) acc[c] = 0.f;
-    constexpr int NIT_DN = (2304 / 32 + 31) / 32;   // ds41_h200: I 2304 -> 3 rounds (see exp_up_k)
+    constexpr int NIT_DN = (2304 / 32 + 31) / 32;   // I 2304 -> 3 rounds (see exp_up_k)
     if (nb > 32 * NIT_DN) __trap();
 #pragma unroll
     for (int it = 0; it < NIT_DN; it++) {

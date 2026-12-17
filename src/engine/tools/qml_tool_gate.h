@@ -93,13 +93,13 @@ struct qml_tool_policy_t
     std::vector<qml_tool_rule_t> rules;
     std::vector<qml_tool_meta_t> tools;
     std::vector<std::string>     server_tools;          // server tools of a request that names none (name, provider or "*")
-    // approval of server tool calls (2026-12-02): "approval": "hide" (default: server tools whose decision is approve are
+    // approval of server tool calls: "approval": "hide" (default: server tools whose decision is approve are
     // not shown) or "wait" (shown; a call waits as a pending approval, /v1/qml/approvals); "approver": "admin" (default:
     // tenant administrator, service, root) or "user" (also the session's owner); "approval_ttl_s": pending time
     bool                         approval_wait = false;
     bool                         approver_user = false;
     uint32_t                     approval_ttl_s = 3600;
-    // MCP servers a request brings (OpenAI tools[] {"type": "mcp", ...}; appended 2026-12-15):
+    // MCP servers a request brings (OpenAI tools[] {"type": "mcp", ...}):
     // "request_mcp": "off" (default: refused) or "allow"; "request_mcp_hosts": host names whose addresses may be private
     bool                         request_mcp = false;
     std::vector<std::string>     request_mcp_hosts;
@@ -150,8 +150,8 @@ bool qml_tool_url_ok(const std::string & v, const std::vector<std::string> & all
 // out: true when the call may go out
 //------------------------------------------------------------
 //  in: fixed (out, may be NULL) — the arguments with number-like strings of "integer" / "number" members turned into
-//      numbers ("count": "5" from Llama-3.1-8B, 2026-10-13), and "object" / "array" members held as JSON text turned into
-//      their value, closing brackets too many dropped (Qwen3.5-35B-A3B, 2026-11-17); empty when nothing was changed; the
+//      numbers ("count": "5" from Llama-3.1-8B), and "object" / "array" members held as JSON text turned into
+//      their value, closing brackets too many dropped (Qwen3.5-35B-A3B); empty when nothing was changed; the
 //      caller sends this text
 QML_API bool qml_tool_args_check(const qml_tool_meta_t & t, const qml_json_t * schema, const std::string & args, std::string * why,
                          std::string * fixed = nullptr);

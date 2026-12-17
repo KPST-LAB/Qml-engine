@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 //
-// security/qml_keyring_pkcs11.cpp — KEK source through a PKCS#11 HSM (qml_keyring.h, 2026-12-02)
+// security/qml_keyring_pkcs11.cpp — KEK source through a PKCS#11 HSM (qml_keyring.h)
 //
 // The KEKs are kept outside the HSM only wrapped: one line per KEK in the wrapped file, "<kek id 32 hex>:<iv 24 hex>:
 // <ciphertext and tag 96 hex>", AES-256-GCM by the HSM's AES key (label --kek-pkcs11-key, never leaves the HSM), associated

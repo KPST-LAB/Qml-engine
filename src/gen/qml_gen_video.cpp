@@ -140,7 +140,7 @@ struct video_model
     uint32_t    gpus = 1;
     bool        distilled = false;               // a step-distilled LoRA merged: Euler, no guidance
     // MiniMax-H3: the rows a request may have (video patches, sound rows, text) and the frames at the largest size: the 48 GB
-    // layout's 1344 x 768 at 124 frames, or on one device of 100 GB or more 243 frames (10 s) at that size (2026-12-12)
+    // layout's 1344 x 768 at 124 frames, or on one device of 100 GB or more 243 frames (10 s) at that size
     uint32_t    h3_rows = 0, h3_frames = 0;
 };
 

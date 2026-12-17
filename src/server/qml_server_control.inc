@@ -516,7 +516,7 @@ void handle_import(qml_server * s, evhttp_request * req, const qml_principal_t &
     snprintf(dest.user_id, sizeof dest.user_id, "%s", who.user_id);
     snprintf(dest.agent_id, sizeof dest.agent_id, "%s", who.agent_id);
     // the questions and answers join the conversation memory (RIG) as finished turns do: the archived ones are reached
-    // only through it. "rig": false leaves them out (before 2026-10-09 that was the default)
+    // only through it. "rig": false leaves them out (earlier that was the default)
     const qml_json_t * rg = j.get("rig");
     const bool rig = !(rg && rg->kind == qml_json_t::BOOL && !rg->b);
     size_t indexed = 0;

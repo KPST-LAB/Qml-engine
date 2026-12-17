@@ -93,7 +93,7 @@ typedef struct
     uint32_t      n_tokens;
     uint32_t      ref_count;       // REF segments pointing here
     uint32_t      n_chunks;        // LMDB chunks
-    int64_t       turn_first;      // int64 since 2026-10-11 (uint16 before: 136-byte rows in QSF abi 1)
+    int64_t       turn_first;      // int64 (uint16 before: 136-byte rows in QSF abi 1)
     int64_t       turn_last;
     uint8_t       kind;            // qml_seg_kind_t
     uint8_t       state;           // qml_seg_state_t

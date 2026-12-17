@@ -20,7 +20,7 @@
 #include <atomic>
 #include <utility>
 
-// 0 (build-time diagnosis): no early dependent launch and no prefetch, as before 2026-10-18
+// 0 (build-time diagnosis): no early dependent launch and no prefetch, as
 #ifndef QML_TENSOR_PDL_EARLY
 #define QML_TENSOR_PDL_EARLY 1
 #endif

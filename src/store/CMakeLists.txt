@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
-# src/store/CMakeLists.txt — libqml_store and its kinds (split from src/CMakeLists.txt 2026-12-14; the layers: src/CMakeLists.txt)
+# src/store/CMakeLists.txt — libqml_store and its kinds (split from src/CMakeLists.txt; the layers: src/CMakeLists.txt)
 
 add_library(qml_store_obj OBJECT
     qml_qkvf.cpp

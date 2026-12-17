@@ -23,8 +23,7 @@
 // for the AVX-512 register state) supports. QML_CPU=scalar|sse42|avx2|avx512
 // lowers the choice (tests, measurements); it never raises it past the CPU. On aarch64
 // the tiers are scalar and armv8 (QML_CPU=scalar|armv8), armv8 in the place of sse42.
-// Every tier computes bit-identical results; tests/test_cpu.cpp compares each
-// built and supported tier with scalar.
+// Every tier computes bit-identical results with scalar.
 
 #ifndef QML_CPU_H
 #define QML_CPU_H

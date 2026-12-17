@@ -899,7 +899,7 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             for s in r.get("sessions", []):
                 s["engine"] = e["id"]
-                # records written before 2026-11-18 have the percent-encoded key
+                # records written earlier have the percent-encoded key
                 key = e["id"] + ":" + str(s.get("id"))
                 s["chat_id"] = (d["chats"].get(key) or d["chats"].get(urllib.parse.quote(key, safe="")) or {}).get("chat_id", "")
                 out.append(s)

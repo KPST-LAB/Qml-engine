@@ -165,7 +165,7 @@ typedef struct
     int64_t  mem_id;
     uint64_t owner_hash;   // session the pair belongs to
     int64_t  created_us;   // wall clock (unix microseconds) of the turn
-    int64_t  turn_no;      // int64 since 2026-10-11 (uint16 + reserved[3] before, same size)
+    int64_t  turn_no;      // int64 (uint16 + reserved[3] before, same size)
 } qml_rig_row_t;
 
 //------------------------------------------------------------
@@ -180,7 +180,7 @@ typedef struct
     uint32_t n_tokens;
     uint8_t  source;       // 0 = lexical, 1 = vector
     uint8_t  reserved[3];
-    int64_t  turn_no;      // int64 since 2026-10-11 (uint16 before)
+    int64_t  turn_no;      // int64 (uint16 before)
 } qml_archive_hit_t;
 
 QML_PACK_END
@@ -383,7 +383,7 @@ typedef struct
     qml_status_t (*turn_near)(struct qml_store * s, const qml_identity_t * id, int kind, int64_t turn, int dir, int64_t * found);
     // the word search of one session: as rig_lex, the rows of owner_hash only (0 = the whole scope). The word index
     // is tagged by scope, so a scope-wide top-k can be filled by another session's rows before the caller drops them
-    // (H200 2026-10-13: 200 kept question rows of an older run took every place; the asking session got no row)
+    // (H200: 200 kept question rows of an older run took every place; the asking session got no row)
     qml_status_t (*rig_lex_in)(struct qml_store * s, uint64_t scope_hash, uint64_t owner_hash, const char * fts_query,
                                int k, int64_t * out_ids, int * out_n);
     // the tokenizer fingerprint of a session's token log (narrow update, fenced by the caller's epoch); a session
@@ -401,7 +401,7 @@ typedef struct
     // that turn; fenced like rig_put
     qml_status_t (*rig_segment_put)(struct qml_store * s, const qml_identity_t * id, int64_t epoch, const char * label,
                                     const char * value, int64_t turn_no, int64_t created_us);
-    // images of a session's rows (qml_serve --vision, appended 2026-11-06), by turn and
+    // images of a session's rows (qml_serve --vision), by turn and
     // first row, at most max: the k-th image of a turn is its k-th row here. attach_ids are malloc'd strings the caller frees
     qml_status_t (*images)(struct qml_store * s, uint64_t owner_hash, int max, int64_t * turn_no, int64_t * row0, uint32_t * n_rows,
                            uint32_t * nx, uint32_t * ny, char ** attach_ids, int * n);
@@ -409,14 +409,14 @@ typedef struct
     // rows of attachment attach_id; fenced like rig_put
     qml_status_t (*image_put)(struct qml_store * s, const qml_identity_t * id, int64_t epoch, int64_t turn_no, int64_t row0,
                               uint32_t n_rows, uint32_t nx, uint32_t ny, const char * attach_id);
-    // the vector of a RIG row that was put without one (rig_put with vec NULL; appended 2026-11-16): set once, a row that
+    // the vector of a RIG row that was put without one (rig_put with vec NULL): set once, a row that
     // has a vector or is gone stays as it is. Not fenced: the vector follows from the row's text alone
     qml_status_t (*rig_vec_put)(struct qml_store * s, int64_t mem_id, const float * vec, uint32_t dim);
-    // KEK rotation (appended 2026-12-02; POST /v1/qml/kek/rewrap): every live session DEK wrapped by an older KEK is
+    // KEK rotation (POST /v1/qml/kek/rewrap): every live session DEK wrapped by an older KEK is
     // wrapped again by the current one (key_version and the DEK unchanged: no data is encrypted again). out_done: rows
     // rewrapped; out_failed: rows whose KEK is not available or that do not unwrap. QML_ERR_UNSUPPORTED without a keyring
     qml_status_t (*key_rewrap)(struct qml_store * s, uint64_t * out_done, uint64_t * out_failed);
-    // a small secret kept in a document (appended 2026-12-15; the bearer key of an MCP connection): seal
+    // a small secret kept in a document (the bearer key of an MCP connection): seal
     // encrypts plain under a key derived from the current KEK and purpose (AES-256-GCM), *out malloc'd text
     // "v1:<kek id>:<chunk>" in hex (free()); unseal gives the plain text back (NUL-terminated, malloc'd) for the same
     // purpose. QML_ERR_UNSUPPORTED without a keyring, QML_ERR_INTEGRITY for another purpose or an altered text

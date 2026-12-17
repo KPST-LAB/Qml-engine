@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 //
-// engine/deepseek41/qml_deepseek41.cu — DeepSeek-V4.1-Flash executor: a separate test program (commit
-// 3e75bab and after: one H200, routed experts in GPU / RAM tiers filled from the LMDB expert store, engram rows from the
+// engine/deepseek41/qml_deepseek41.cu — DeepSeek-V4.1-Flash executor: a separate program (one H200,
+// routed experts in GPU / RAM tiers filled from the LMDB expert store, engram rows from the
 // store, --expert-cpu workers, two-batch overlap, prefill split between PCIe swaps and the CPU) taken over as it is, its
 // main() replaced by deepseek41_open / deepseek41_forward / deepseek41_close for qml_exec. Weights straight from the dense
 // safetensors files and the store, in their own formats (fp8 e4m3 + ue8m0 32 x 32 blocks, e2m1 + ue8m0 per 32 in sf_at
-// atoms); the test program stays the reference (same kernels, same passes).
+// atoms); the standalone program stays the reference (same kernels, same passes).
 #include "engine/deepseek41/qml_deepseek41.h"
 #include "engine/deepseek41/qml_deepseek41_kern.cuh"
 #include "engine/deepseek41/qml_deepseek41_cpu.h"
@@ -193,8 +193,8 @@ struct st_set
 // model shape
 //------------------------------------------------------------
 constexpr int D = 5120, NH = 64, HD = 512, QL = 1280, OG = 8, OL = 1024, NE = 384, TOPE = 6, INTER = 2304;
-constexpr int IH = 32, IHD = 128, ITOP = 512, VOCAB = 129280, NL = 40, SPLIT = 40;   // ds41_h200: every layer on context 0
-// ds41_h200: the two contexts of the layer split (G[0], G[1]) both on the one GPU (G[1] keeps the head)
+constexpr int IH = 32, IHD = 128, ITOP = 512, VOCAB = 129280, NL = 40, SPLIT = 40;   // every layer on context 0
+// the two contexts of the layer split (G[0], G[1]) both on the one GPU (G[1] keeps the head)
 static int NGPU = 1;   // deepseek41_opts_t.gpus: 1 (both halves of the layer split on GPU 0) or 2 (tensor parallel)
 static int ph(int k) { return NGPU == 2 ? k : 0; }
 constexpr int ENG_COLS = 24, ENG_HD = 256;
@@ -261,7 +261,7 @@ struct gpu_t
     uint8_t * xq, * keep, * xq2, * xq3;   // xq2 / xs2: the shared expert's second activations, xq3 / xs3 the routed
     float * xs, * xs2, * xs3;             // experts' (xq keeps xn for both)
     int * done, * tk, * eidx, * rslot, * rpos, * rfirst, * rlast, * tok, * lrow;
-    int * eslot;   // ds41_h200: GPU slot of each chosen expert (tier_resident)
+    int * eslot;   // GPU slot of each chosen expert (tier_resident)
     long long * eids;
     float2 * rope_base, * rope_comp;
     bf16 * embed, * head, * norm;
@@ -291,7 +291,7 @@ struct gpu_t
     unsigned * tpp = nullptr;                    // --tensor-parallel-flag: push kernel's block counter
     unsigned * hcc = nullptr;                    // hc_site_norm_k: finished blocks per row
     float * rat = nullptr, * rmo = nullptr, * rso = nullptr;   // --tensor-parallel-flag: the other GPU's parts, pushed here
-    // ds41_h200 --expert-cpu: this state's CPU job board; --two-batch-overlap (temporary name): the pass's rows from r0, tn of
+    // --expert-cpu: this state's CPU job board; --two-batch-overlap: the pass's rows from r0, tn of
     // them; role 0 whole pass, 1 first half (A), 2 second half (B); the other half; events [NL] recorded after this half's
     // tier_cache_k + cx_post of each layer
     struct cx_job_t * cxj = nullptr;
@@ -322,8 +322,8 @@ static bool TP = false;
 // --no-expert-tensor-parallel: each GPU half of the experts (the drafter's experts stay so)
 static bool EXPERT_TP = true;
 
-// --expert-store DIR (the test program's name, temporary): the backbone's routed experts and the
-// engram tables come from the LMDB store that the test program's store tool writes (databases expert / engram / meta; each
+// --expert-store DIR: the backbone's routed experts and the
+// engram tables come from the LMDB store that the standalone program's store tool writes (databases expert / engram / meta; each
 // value 4,080 pad bytes + the payload on a 4 KB boundary of data.mdb), read by O_DIRECT; --model is then the store's dense
 // folder. The store's experts are already in the kernels' layout (scales in sf_at order).
 static bool STORE = false;
@@ -490,7 +490,7 @@ static void * dalloc(size_t n)
 }
 
 //------------------------------------------------------------
-// ds41_h200: the expert store (LMDB, made by ds41_h200_store) and the expert tiers — every routed expert of the 40 layers
+// the expert store (LMDB, made by the store tool) and the expert tiers — every routed expert of the 40 layers
 // is in exactly one of: a GPU slot (one LRU over all layers), a pinned RAM slot. A chosen expert in RAM swaps with the
 // least recently used GPU expert (RAM -> GPU staging, GPU -> the freed RAM slot, staging -> the GPU slot). The store is
 // read at start (O_DIRECT at each expert's 4 KB-aligned file offset). Engram tables are read from the store's mapping by
@@ -534,7 +534,7 @@ struct tier_t
     size_t echunk = 0;
     uint8_t * etab_h[2] = {}, * esc_h[2] = {}, * etab_d[2] = {}, * esc_d[2] = {};
     long long * eid_ident = nullptr;
-    // next-layer prefetch (--expert-prefetch, temporary name): layer l + 1's gate on layer l's FFN input, its predicted
+    // next-layer prefetch (--expert-prefetch): layer l + 1's gate on layer l's FFN input, its predicted
     // experts made resident on a side stream while layer l's experts run
     float * pf_glog = nullptr, * pf_ew = nullptr;
     int * pf_eidx = nullptr, * pf_eslot = nullptr;
@@ -720,7 +720,7 @@ static uintptr_t map_base_of(const std::string & file)
     fclose(m);
     return best;
 }
-// the store's file offset of expert (l, e): its payload starts on a page boundary (ds41_h200_store)
+// the store's file offset of expert (l, e): its payload starts on a page boundary (the store tool)
 static size_t expert_off(int l, int e)
 {
     uint8_t k[4] = {(uint8_t)(l >> 8), (uint8_t)l, (uint8_t)(e >> 8), (uint8_t)e};
@@ -739,7 +739,7 @@ static void read_direct(void * dst, size_t off, size_t n)
         got += (size_t)r;
     }
 }
-// --expert-cpu (temporary name): the pairs whose expert is in RAM (eslot < 0) posted to the CPU workers with the pass's fp8
+// --expert-cpu: the pairs whose expert is in RAM (eslot < 0) posted to the CPU workers with the pass's fp8
 // rows; seq bumped last (cx_wait_k waits for done = seq)
 struct cx_dev_t
 {
@@ -809,9 +809,9 @@ __global__ void cx_copies_done_k(tier_dev_t t)
     if (threadIdx.x < CX_SETS)
         while (t.dseq[threadIdx.x] != t.pseq_dev[threadIdx.x]) {}
 }
-static int CX_WORKERS = 0;   // --expert-cpu N[,SWAP] (temporary name): N CPU workers compute the experts in RAM in decode passes;
+static int CX_WORKERS = 0;   // --expert-cpu N[,SWAP]: N CPU workers compute the experts in RAM in decode passes;
 static int CX_SWAP = 2;   // SWAP of a layer's misses also swapped in beside (copy engines, cx_copier)
-static int CX_PREFILL = 0;   // --expert-cpu-prefill PCT (temporary name): passes beyond decode: PCT % of the missing experts swapped, the CPU computes the rest
+static int CX_PREFILL = 0;   // --expert-cpu-prefill PCT: passes beyond decode: PCT % of the missing experts swapped, the CPU computes the rest
 static std::thread CX_COPIER;
 static std::atomic<bool> CX_COPIER_STOP{false};
 // the side swaps of --expert-cpu by the copy engines: a set's plan (pseq bumped by tier_cache_k) -> RAM -> GPU on one stream and
@@ -1185,7 +1185,7 @@ static void load_layer(int l, layer_t & y, int tp)
         y.iwq_b = up_lin(p + "attn.indexer.wq_b");
         y.i_wproj = up_bt(p + "attn.indexer.weights_proj.weight");
     }
-    // 1 GPU with --expert-store (ds41_h200): the backbone experts are in the expert tiers (tier_fill), not loaded here
+    // 1 GPU with --expert-store: the backbone experts are in the expert tiers (tier_fill), not loaded here
     // experts: [384][w1 | s1 | w3 | s3 | w2 | s2] (TP: this GPU's 192; EXPERT_TP: all 384, half of each one's width), read in
     // parallel into one pinned stage, then one copy
     const int nel = l < NL ? NE : NED;
@@ -1326,7 +1326,7 @@ static void load_layer(int l, layer_t & y, int tp)
         y.eng_k = upt<bf16>(p + "engram.k_weight");
     }
     if ((l == 1 || l == 14) && STORE && !TP) {
-        // ds41_h200: rows gathered by the host from the store each pass (tier_engram; eng_tab / eng_sc set after tier_fill)
+        // rows gathered by the host from the store each pass (tier_engram; eng_tab / eng_sc set after tier_fill)
     } else if ((l == 1 || l == 14) && tp <= 0) {   // TP: GPU 1 takes GPU 0's tables (mapped host memory, one address for both)
         // on a thread of its own beside the layers (both tables were about 200 s of GPU 0's load thread); joined in main
         layer_t * yp = &y;
@@ -1913,7 +1913,7 @@ static void moe(gpu_t & g, int l, int T)
     const int * xi = g.eidx;
     int xlo = elo, xhi = ehi;
     if (STORE && l < NL && !TP) {
-        // ds41_h200: the chosen experts made resident; the expert kernels address GPU slots (moe_sum_k keeps the expert ids'
+        // the chosen experts made resident; the expert kernels address GPU slots (moe_sum_k keeps the expert ids'
         // order)
         tier_resident(g, l, T, tope);
         if (l + 1 < NL) tier_prefetch(g, l, T, tope, lay(g, l + 1));
@@ -2410,7 +2410,7 @@ static std::vector<int> draft(int slot, int p0, int M, int r0, int tok, bool wai
     CK(cudaStreamSynchronize(G[0].st));
     return std::vector<int>(PIN.dtok + DB + 2, PIN.dtok + DB + 2 + DB);
 }
-// --two-batch-overlap (ds41_h200, temporary name; decode passes with --expert-cpu): the pass's rows in two halves, A on G[0]
+// --two-batch-overlap (decode passes with --expert-cpu): the pass's rows in two halves, A on G[0]
 // (rows 0 .. TA - 1) and B on GB (the rest), each with its own buffers, stream and CPU job board, layer by layer in turn:
 // while the CPU computes one half's missed experts the GPU runs the other half's attention and dense linears. Both halves'
 // h / pre_in end in G[1]'s (the head's) rows
@@ -2535,7 +2535,7 @@ static void enqueue(int T, int n, std::vector<float> * hid)
 // hid (host) receives every layer's h of every row ([NL][T][4][D] fp32) when given
 // am (without lg): only each row's argmax comes back (row_max_k on each GPU's vocabulary part, the first index of the
 // largest value as argmax())
-static double FW_T[4];   // ds41_h200 timing: forward's host time before the launch, the launch, the sync, after; passes
+static double FW_T[4];   // timing: forward's host time before the launch, the launch, the sync, after; passes
 static long FW_N = 0;
 static std::vector<std::array<double, 5>> FW_REC;   // per pass: before, launch, sync, after, time since the previous pass ended
 static double FW_LAST = 0;
@@ -2660,7 +2660,7 @@ static pass_t make_pass(const std::vector<std::pair<int, int>> & seqs /* slot, n
 //------------------------------------------------------------
 static bool OPENED = false;
 // with CPU workers: the CPU cx_start keeps for the CUDA host thread (its caller's, the first of the set). In the engine the
-// thread that calls deepseek41_forward is not the one that opened the model, so forward puts itself there (as ds41_h200's main
+// thread that calls deepseek41_forward is not the one that opened the model, so forward puts itself there (as the standalone program's main
 // thread is: unpinned, it shared a CPU with a spinning worker and the GPU waited for the next launch), and the opening thread
 // (the server's) is moved off the workers' CPUs
 static int HOST_CPU = -1;
@@ -2884,7 +2884,7 @@ int deepseek41_state_copy(int src, int dst)
 }
 
 //Func : open_two
-//loads the model on two GPUs as the test program does with --tensor-parallel 2 --expert-store: every layer on both GPUs
+//loads the model on two GPUs as the standalone program does with --tensor-parallel 2 --expert-store: every layer on both GPUs
 //(half of the query heads, of the experts' width, of the shared expert and of the vocabulary each), the experts read once
 //from the store for both GPUs, the engram tables in mapped host memory
 //  in: o — options (gpus 2); err (out)
@@ -2892,7 +2892,7 @@ int deepseek41_state_copy(int src, int dst)
 static int open_two(const deepseek41_opts_t & o, std::string & err)
 {
     NGPU = 2, TP = true;
-    DSPARK = o.mtp_tokens == DB;   // the test program's --dspark
+    DSPARK = o.mtp_tokens == DB;   // the standalone program's --dspark
     EH.load(o.engram.c_str());
     THINK_ID = think_id_of(o.dir);
     store_open();
@@ -2924,7 +2924,7 @@ static int open_two(const deepseek41_opts_t & o, std::string & err)
             G[k].embed = (bf16 *)up("embed.weight");
             G[k].head = to_tiles((bf16 *)up_part("head.weight", G[k].vlo, G[k].vn, (size_t)D * 2, 0, (size_t)D * 2), G[k].vn, D);
             G[k].norm = (bf16 *)up("norm.weight");
-            if (DSPARK) {   // the drafter layers (NL ..) and its head, as the test program's --dspark loads them
+            if (DSPARK) {   // the drafter layers (NL ..) and its head, as the standalone program's --dspark loads them
                 for (int l = NL; l < NL + NDL; l++) {
                     LT[k][l].dev = k;
                     load_layer(l, LT[k][l], k);
@@ -2963,9 +2963,9 @@ static int open_two(const deepseek41_opts_t & o, std::string & err)
 }
 
 //Func : deepseek41_open
-//loads the model as ds41_h200's main() does: dense weights from the safetensors of dir, the engram hash table, the expert
+//loads the model as the standalone program's main() does: dense weights from the safetensors of dir, the engram hash table, the expert
 //store's experts into GPU slots and the pinned RAM tier; with o.expert_cpu the CPU workers, two-batch overlap and the
-//prefill split (the test's best settings: --expert-cpu N,2 --two-batch-overlap --expert-cpu-prefill 25)
+//prefill split (its best settings: --expert-cpu N,2 --two-batch-overlap --expert-cpu-prefill 25)
 //  in: o — options; err (out) — the reason on failure
 // out: 0, or -1
 int deepseek41_open(const deepseek41_opts_t & o, std::string & err)
@@ -2979,7 +2979,7 @@ int deepseek41_open(const deepseek41_opts_t & o, std::string & err)
         err = "DeepSeek-V4.1: --mtp-tokens " + std::to_string(o.mtp_tokens) + ": DSpark drafts " + std::to_string(DB) + " tokens, on two GPUs (--gpus 2)";
         return -1;
     }
-    if (o.gpus == 2) {   // the test program's two-GPU run: tensor parallel, every expert on the GPUs (no tiers, no CPU workers)
+    if (o.gpus == 2) {   // the standalone program's two-GPU run: tensor parallel, every expert on the GPUs (no tiers, no CPU workers)
         if (o.expert_cpu > 0) { err = "--expert-store-cpu: not with two GPUs (every expert is on the GPUs)"; return -1; }
         int nd = 0;
         CK(cudaGetDeviceCount(&nd));
@@ -3058,11 +3058,11 @@ int deepseek41_open(const deepseek41_opts_t & o, std::string & err)
 
 //Func : deepseek41_forward
 //one engine forward batch: each sequence's new tokens appended to its slot's history (a sequence at position 0 starts
-//the slot again), then passes of at most --tmax rows (prefill chunks alone, decode rows together) as ds41_h200 --bench
+//the slot again), then passes of at most --tmax rows (prefill chunks alone, decode rows together) as --bench
 //runs them; the last row's logits of each sequence, and of each one-token row its argmax on the GPU
 //  in: seqs, n — sequences (slot, pos0, n new tokens, the tokens); logits (out) — n x vocab floats (the one-token rows'
 //      only with dec_logits); ids (out) — n: a one-token row's argmax (the first index of the largest logit), else -1;
-//      dec_logits — false: the one-token rows' logits are not copied back (ds41_h200 --bench's argmax passes); err (out)
+//      dec_logits — false: the one-token rows' logits are not copied back (--bench's argmax passes); err (out)
 // out: 0, or -1
 int deepseek41_forward(const deepseek41_seq_t * seqs, int n, float * logits, int32_t * ids, bool dec_logits, std::string & err)
 {
@@ -3110,7 +3110,7 @@ int deepseek41_forward(const deepseek41_seq_t * seqs, int n, float * logits, int
             int m = std::min(C.tmax, q.n - p0);
             if (q.keep_start && p0 + m == q.n && THINK_ID >= 0 && q.tokens[q.n - 1] == THINK_ID) {
                 // a prompt that opens a reasoning block: its last pass's last row apart, the state before it kept (the
-                // answer starts there); a prompt without reasoning (thinking off) runs as ds41_h200 runs it
+                // answer starts there); a prompt without reasoning (thinking off) runs as the standalone program runs it
                 if (m > 1) {
                     h.insert(h.end(), q.tokens + p0, q.tokens + p0 + m - 1);
                     pass_t pa = make_pass({{q.slot, m - 1}});
@@ -3134,7 +3134,7 @@ int deepseek41_forward(const deepseek41_seq_t * seqs, int n, float * logits, int
         const size_t b = std::min(dec.size(), a + (size_t)C.tmax);
         std::vector<std::pair<int, int>> part(dec.begin() + (long)a, dec.begin() + (long)b);
         pass_t ps = make_pass(part);
-        forward(ps, dec_logits ? &lg : nullptr, nullptr, &am);   // the rows' argmax always (ds41_h200's GPU argmax)
+        forward(ps, dec_logits ? &lg : nullptr, nullptr, &am);   // the rows' argmax always (the standalone program's GPU argmax)
         for (size_t i = a; i < b; i++) {
             ids[dec_at[i]] = am[i - a];
             if (dec_logits) memcpy(logits + (size_t)dec_at[i] * VOCAB, lg.data() + (i - a) * VOCAB, (size_t)VOCAB * sizeof(float));
@@ -3144,7 +3144,7 @@ int deepseek41_forward(const deepseek41_seq_t * seqs, int n, float * logits, int
 }
 
 //Func : deepseek41_spec_step
-//one DSpark step of one sequence as the test program's --dspark runs it (greedy). On two GPUs the draft at the step's end is
+//one DSpark step of one sequence as the standalone program's --dspark runs it (greedy). On two GPUs the draft at the step's end is
 //not waited for (USE_ASYNC_DRAFT): drafts_out holds DS_NOISE in every place, and the next step of the slot with the step's
 //last token enqueues its verification pass behind the draft, the tokens and engram ids taken on the device
 //  in: slot, pos0, tok, drafts_in — [DB] or NULL; ids (out) — [1 + DB]; drafts_out (out) — [DB]; err (out)
@@ -3224,7 +3224,7 @@ void deepseek41_close()
 {
     if (!OPENED) return;
     spec_settle();
-    {   // the test's report of the passes (ds41_h200 one-prompt mode): host times and the expert tiers
+    {   // the report of the passes (one-prompt mode): host times and the expert tiers
         const char * nm[5] = {"before the launch", "launch", "sync", "after", "between passes"};
         for (int c = 0; c < 5; c++) {
             std::vector<double> v;

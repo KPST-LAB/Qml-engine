@@ -20,7 +20,7 @@
 //     xform = QML_XFORM_PERMUTE_QK when GGUF-identical layout is required
 //   - no block-quantized types: dtype is F32 / F16 / BF16 / F8 / I8
 //
-// How it opens (2026-10-05): the checkpoint is converted once into a weight image
+// How it opens: the checkpoint is converted once into a weight image
 // (qml_model_load.h, 2 MiB aligned per layer, GGUF tensor names): llama Q/K rows permuted into
 // GGUF order (NORM RoPE, so the KV and graph match the GGUF path), 1-D tensors (norms) as F32,
 // rope_freqs computed from a "llama3" rope_scaling, matrices kept in their dtype (BF16 / F16 /
@@ -29,7 +29,7 @@
 // later opens read the image directly. The model's tensors are the image's; the tokenizer comes
 // from tokenizer.json (model/tokenizer), or tokenizer.model for SentencePiece models (Gemma 3).
 // Gemma 3: language model of the multimodal checkpoint, norms + 1; Qwen3 MoE: per-expert matrices
-// stacked into one tensor per layer and kind (2026-10-05).
+// stacked into one tensor per layer and kind.
 
 #ifndef QML_ST_MODEL_H
 #define QML_ST_MODEL_H

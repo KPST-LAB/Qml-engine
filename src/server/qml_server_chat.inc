@@ -46,7 +46,7 @@ std::string asked_text_of(const qml_json_t & j)
 //Func : script_asked
 //qml_serve --block-char-china auto: what a request asks of the scripts kept out, read from its last user message (chat) or
 //its prompt (completions), not from tool results or earlier turns: kana in it or a word naming Japanese or its scripts is
-//Japanese; a simplified-only ideograph in it (k_han_simplified) or a word naming Chinese is Chinese (since 2026-12-11: Hanja
+//Japanese; a simplified-only ideograph in it (k_han_simplified) or a word naming Chinese is Chinese (Hanja
 //and Chinese apart, so a Hanja answer keeps the simplified-only ideographs out); another Han ideograph in it or a word naming
 //Hanja / Hanmun is Hanja. The words are this list's (Korean and English); a request that wants such text without naming it
 //stays without it
@@ -955,7 +955,7 @@ void handle_chat(io_t * io, evhttp_request * req, const qml_principal_t & who)
             if (s->p.vision_path[0] && ((p.file_id.empty() && p.name == "image" && am.mime.compare(0, 6, "image/") == 0) || stored_pic))
             {
                 // --vision: the image goes to the model as an image (qml_request_t.images); "#" keeps the request-wide index
-                // apart from this message's places still to replace (taken out below). Since 2026-11-10 an image sent as
+                // apart from this message's places still to replace (taken out below). An image sent as
                 // file_id too (before: an attachment marker and OCR text, so the model saw only the picture's words)
                 const size_t at = m.text.find(ph);
                 if (at != std::string::npos)
@@ -1534,7 +1534,7 @@ void handle_chat(io_t * io, evhttp_request * req, const qml_principal_t & who)
     // list no session holds, the turns of a new session. System text counts in the hash only.
     // A chat id (chat_id / X-QML-Chat-Id / X-OpenWebUI-Chat-Id) starts the hash: two chats that began with the same
     // messages (the same question answered the same way) hash alike otherwise, and the second chat's next message
-    // would continue the first chat's session (serv, 2026-10-09)
+    // would continue the first chat's session (serv)
     uint64_t conv_key = 0;
     {
         std::string chat_id;
@@ -1710,7 +1710,7 @@ void handle_chat(io_t * io, evhttp_request * req, const qml_principal_t & who)
         }
         c->sid_given = true;
         // the session holds the history: every message after the last assistant message is new (before, only the last user
-        // message and the tool results right before it went in; the user messages in between were lost, 2026-12-02)
+        // message and the tool results right before it went in; the user messages in between were lost)
         if (all.back().role == QML_TURN_USER)
         {
             size_t from = all.size() - 1;

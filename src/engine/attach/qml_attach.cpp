@@ -452,7 +452,7 @@ qml_status_t qml_attach_open(const char * dir, qml_attach_t ** out)
         qml_attach_close(a);
         return r;
     }
-    sqlite3_exec(a->db, "PRAGMA secure_delete = ON;", nullptr, nullptr, nullptr);   // deleted rows overwritten on disk (an SQLite built without SQLITE_SECURE_DELETE keeps them in free pages: RTX A6000 2026-12-15)
+    sqlite3_exec(a->db, "PRAGMA secure_delete = ON;", nullptr, nullptr, nullptr);   // deleted rows overwritten on disk (an SQLite built without SQLITE_SECURE_DELETE keeps them in free pages: RTX A6000)
     // columns added later: each on its own, an existing column ignored (older attachments.db)
     static const char * const k_cols[] = QML_ATT_DDL_COLUMNS;
     for (const char * c : k_cols)

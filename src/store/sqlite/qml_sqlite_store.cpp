@@ -309,7 +309,7 @@ qml_status_t sq_open(qml_meta_backend_t * m, const qml_store_params_t * p)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_STORE, QML_E_IO), "sqlite open %s: %s", p->sqlite.path,
                              s->pub.db ? sqlite3_errmsg(s->pub.db) : "?");
     sqlite3_busy_timeout(s->pub.db, p->sqlite.busy_ms > 0 ? p->sqlite.busy_ms : 30000);
-    sqlite3_exec(s->pub.db, "PRAGMA secure_delete = ON;", nullptr, nullptr, nullptr);   // deleted rows overwritten on disk (an SQLite built without SQLITE_SECURE_DELETE keeps them in free pages: RTX A6000 2026-12-15)
+    sqlite3_exec(s->pub.db, "PRAGMA secure_delete = ON;", nullptr, nullptr, nullptr);   // deleted rows overwritten on disk (an SQLite built without SQLITE_SECURE_DELETE keeps them in free pages: RTX A6000)
     qml_status_t r = exec_sql(m, p->sqlite.wal ? QML_SQL_PRAGMA_JOURNAL_WAL : QML_SQL_PRAGMA_JOURNAL_DELETE);
     if (r == QML_OK)
         r = exec_sql(m, p->sqlite.durable ? QML_SQL_PRAGMA_SYNC_FULL : QML_SQL_PRAGMA_SYNC_NORMAL);

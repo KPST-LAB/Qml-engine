@@ -770,7 +770,7 @@ bool mat_of(qml_vision_vit * q, const std::vector<float> & f, uint32_t rows, dw_
 //Func : mat_file
 //a 2-D matrix of the file as f16 rows: an F16 one uploaded as the file holds it (the same values as through floats, without
 //converting each value twice on the host: 1.5 of the 2.2 s the Qwen4-35B-A3B mmproj's encoder took to load, RTX 4090 host,
-//2026-12-10), others through values and mat_of
+//, others through values and mat_of
 //  in: q; rd; name; f, ne — buffers; w (out)
 // out: true when uploaded
 //------------------------------------------------------------

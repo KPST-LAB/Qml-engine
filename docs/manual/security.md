@@ -34,12 +34,12 @@ details of another request. Authentication modes (`--auth key`, `gateway`, `jwt`
 | Item | What the engine does |
 |---|---|
 | Turning it on | Per session: the header `X-QML-Encrypt: 1` on the request that creates the session; per tenant for attachments: the tenant policy `encrypt_at_rest` |
-| Key of the server | `--kek-file F` (32 bytes or 64 hex digits), or a PKCS#11 HSM (`--kek-pkcs11-module`, `--kek-pkcs11-token`, `--kek-pkcs11-pin-file`, `--kek-pkcs11-key`, `--kek-wrapped-file`) |
+| Key of the server | `--kek-file F` (32 bytes or 64 hex digits; make it with `openssl rand -hex 32 > /etc/qml/kek && chmod 600 /etc/qml/kek`, keep it outside the store and back it up: losing it loses the encrypted sessions and the MCP connection keys), or a PKCS#11 HSM (`--kek-pkcs11-module`, `--kek-pkcs11-token`, `--kek-pkcs11-pin-file`, `--kek-pkcs11-key`, `--kek-wrapped-file`) |
 | Data keys | Each encrypted session has its own data key (DEK), stored only wrapped by the server key (AES-256-GCM, the owner as associated data) |
 | Payload | AES-256-GCM chunks; the associated data binds each chunk to its owner, session version, segment and position |
 | Wrong or missing server key | A server started with another key answers 403 for the encrypted sessions; a server without a key answers 409; plain sessions work in both |
 | Deleting | Deleting an encrypted session deletes its wrapped data key: the stored chunks can no longer be opened (crypto-erasure) |
-| Key rotation | `POST /v1/qml/kek/rewrap` (root) wraps every data key again with the current server key; the stored data is not rewritten. With an HSM, put the new wrapped line first and keep the old lines (a removed line makes every session of that key unreadable) |
+| Key rotation | With a PKCS#11 HSM: `POST /v1/qml/kek/rewrap` (root) wraps every data key again with the current server key; the stored data is not rewritten. A `--kek-file` holds one key and cannot be rotated in place: replacing the file makes the earlier encrypted sessions answer 403 and the sealed MCP keys unreadable. With an HSM, put the new wrapped line first and keep the old lines (a removed line makes every session of that key unreadable) |
 | Remote MCP connection keys | Sealed with the server key in the store; the API shows only `"set"`; a server without a key refuses a connection that carries a key |
 
 Encrypted sessions are not copied into the host-memory KV tier, and their images are kept out of core dumps.
@@ -67,7 +67,8 @@ of the stores.
 
 ## 6. Tools
 
-Server tools run only under a tenant tool policy (without a policy, `server_tools` is refused with 403). Requests that
+Server tools run only under a tenant tool policy (without a policy, `server_tools` is refused with 403), except in the
+one-user local mode ([tools.md](tools.md) section 4). Requests that
 name their own MCP server are refused unless the policy sets `request_mcp` to `allow`, and then only for `https://`
 public hosts. Capability tokens of tool calls are single-use, also across restarts. See [tools.md](tools.md).
 

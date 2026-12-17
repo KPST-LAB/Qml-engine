@@ -395,7 +395,7 @@ std::atomic<std::thread::id> k_pass_thread {};
 //thread and from others (the commit thread capturing a finished turn's states, a restore). The default stream and a
 //device-wide wait may not be used while another thread captures a CUDA graph: the pass thread's capture of a decode step
 //then failed ("operation failed due to a previous error during capture") and every request of that step ended with an
-//error (Gemma 4 31B, tool chats of 10 users: 10 of 192 checks, 2026-11-17; the rule of qml_kv_pool's stream zs)
+//error (Gemma 4 31B, tool chats of 10 users: 10 of 192 checks; the rule of qml_kv_pool's stream zs)
 //  in: none
 // out: the stream (made at the first call), NULL when it cannot be made (the copies then use the default stream)
 //------------------------------------------------------------
@@ -933,17 +933,17 @@ const char * dec_kind_why(const qml_exec * x)
     // gated delta net layers and the attention output gate (Qwen3.5) are on the path; interleaved M-RoPE (Qwen3.5, Qwen3-VL) is
     // NEOX RoPE for text tokens (every section at the same position; image rows bring their h / w positions), and decode steps
     // are text tokens
-    // Gemma 3 (2026-11-06): GELU-gated dense FFN, embedding scale, post norms, Q scale, the sliding-window layers' own RoPE
-    // Gemma 4 dense (2026-11-08): each layer kind's head width, KV heads and RoPE, V = K without a V projection, the V norm, the
-    // layer output scale, the logit softcap; per-layer embeddings and shared KV layers (E2B / E4B, 2026-11-10); the dense FFN
-    // beside GELU-gated experts (26B-A4B, 2026-11-10)
+    // Gemma 3: GELU-gated dense FFN, embedding scale, post norms, Q scale, the sliding-window layers' own RoPE
+    // Gemma 4 dense: each layer kind's head width, KV heads and RoPE, V = K without a V projection, the V norm, the
+    // layer output scale, the logit softcap; per-layer embeddings and shared KV layers (E2B / E4B); the dense FFN
+    // beside GELU-gated experts (26B-A4B)
     const bool g4 = x->spec->layer == QML_SPEC_LAYER_G4;
-    // deepseek2 latent attention from an MLA GGUF (2026-11-09): k_b / v_b per head, V = the latent of the K row; ggml's YaRN ramp
-    // as frequency factors (runner_open); the older GGUF's attn_kv_b split at load (split_kv_b, 2026-11-10)
+    // deepseek2 latent attention from an MLA GGUF: k_b / v_b per head, V = the latent of the K row; ggml's YaRN ramp
+    // as frequency factors (runner_open); the older GGUF's attn_kv_b split at load (split_kv_b)
     const bool mla = x->spec->layer == QML_SPEC_LAYER_MLA && x->mla && !x->mrope;
-    // Raon-1 mini (2026-12-04): SiTU-GLU in the dense FFN, the shared expert and the experts
+    // Raon-1 mini: SiTU-GLU in the dense FFN, the shared expert and the experts
     const bool situ = x->spec->mhc && x->spec->act == QML_SPEC_ACT_SITU && x->spec->moe_act == QML_SPEC_ACT_SITU;
-    // Amazon Ergo (2026-12-12): ReLU^2 without a gate in every FFN, the residual blend, the experts' output norms
+    // Amazon Ergo: ReLU^2 without a gate in every FFN, the residual blend, the experts' output norms
     const bool ergo = x->spec->layer == QML_SPEC_LAYER_ERGO && x->spec->act == QML_SPEC_ACT_RELU2 && x->spec->moe_act == QML_SPEC_ACT_RELU2;
     if ((x->spec->layer != QML_SPEC_LAYER_STD && !g4 && !mla && !ergo) || (x->spec->act != QML_SPEC_ACT_SILU && x->spec->act != QML_SPEC_ACT_GELU && !situ && !ergo) ||
         (h.n_expert && x->spec->moe_act != QML_SPEC_ACT_SILU && x->spec->moe_act != QML_SPEC_ACT_OAI && !g4 && !situ && !ergo) ||
@@ -2851,7 +2851,7 @@ static qml_status_t ring_prepare(qml_exec * x, uint32_t slot, uint32_t pos0, uin
 //a forward batch on the DeepSeek-V4.1 executor: every sequence's rows (decode rows together, longer ones in passes of its
 //pass size), the logits of the sequences that want them packed in batch order. A decode row whose sampling is greedy
 //without banned tokens (temperature <= 0, no block_char_china / block_char_other) takes its argmax from the GPU as
-//tokens_out (as ds41_h200 decodes); with ignore_eos an end-of-generation argmax goes back to the host draw (logits). The
+//tokens_out (as the standalone program decodes); with ignore_eos an end-of-generation argmax goes back to the host draw (logits). The
 //one-token rows' logits are copied back only when a row needs them; tokens_out stays -2 for the rows drawn on the host
 //  in: x; batch; logits (out) — NULL: none wanted (a restore's prefill)
 // out: QML_OK, or the executor's error
@@ -3133,7 +3133,7 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
     }
     // batch_invariant 1, tokens drawn on the host (no GPU draw, or a request with logprobs, a grammar or a penalty): the rows
     // the decode step takes when they come alone (one token with its logits) run on it beside other sequences too, the rest as
-    // a pass of its own; as one pass they were rows of the prefill path, their bits other than alone (H200, 2026-11-29,
+    // a pass of its own; as one pass they were rows of the prefill path, their bits other than alone (H200,
     // Qwen3.5-0.8B, four requests started together: other answers than each alone). Logits back in batch order
     if (x->batch_invariant && x->dec && logits && !batch->tokens_out && !batch->n_rows && !batch->n_hidden && !x->ring_r)
     {
@@ -3975,7 +3975,7 @@ qml_status_t qml_exec_state_cut(qml_exec_t * x, uint32_t slot, uint32_t a, uint3
         std::vector<int32_t> & rr = x->ring_row[slot];
         // every row of the new window must still be in the ring: the rows of the cut span and the tail took R entries
         // after the rows before the cut, so a long span overwrote some of those (a reference-data block of 1,538 rows or
-        // more on Gemma 4: ring 2,560, window 1,024; 2026-11-24). Nothing is changed then: the caller drops the slot's KV
+        // more on Gemma 4: ring 2,560, window 1,024). Nothing is changed then: the caller drops the slot's KV
         // and the next request computes it again (before, the cut went on and that request failed on the missing rows)
         for (int32_t k = std::max<int32_t>(0, p - QML_CAST(int32_t, x->m->hparams.n_swa) + 1); k < p; k++)
         {

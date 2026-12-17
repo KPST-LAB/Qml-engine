@@ -71,7 +71,7 @@ bool archive_first_step(qml_engine * e, const std::vector<req_t *> & running)
         tq.r.sampling.n_predict = s.arch_np;
         qml_tm_session_t * ts = qml_tm_session_acquire(e->tm, &s.id);
         tq.tms = ts ? ts : &e->tms_dummy;
-        // a longer next turn archives by the turn as before; a larger estimate archived a small window at every turn (640 rows: test_m8)
+        // a longer next turn archives by the turn as before; a larger estimate archived a small window at every turn (640 rows)
         const uint32_t W = std::min(e->p.restore_window, s.arch_cap);
         std::vector<qml_token_rec_t> next(std::max<uint32_t>(16, std::min(2 * last, W / 8)));
         memset(next.data(), 0, next.size() * sizeof next[0]);

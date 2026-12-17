@@ -16,7 +16,7 @@
 // Blob backend of profiles LOCAL and PG_IPC (qml_blob_ops_t). LMDB is a
 // local file store; profile PG_TCP uses store/postgres/qml_pg_blob.h.
 //
-// One LMDB environment per user session (decision 2026-10-05):
+// One LMDB environment per user session (decision:
 // <path>/<owner_hash 16 hex>.mdb (+ -lock). Environments open on first use and stay open up to
 // max_open (LRU close of idle ones); a session's map starts at 64 MiB and doubles on
 // MDB_MAP_FULL up to map_bytes; deleting or evicting a whole session deletes its files, so the

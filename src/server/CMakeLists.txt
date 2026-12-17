@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
-# src/server/CMakeLists.txt — libqml_server, qml_serve (split from src/CMakeLists.txt 2026-12-14; the layers: src/CMakeLists.txt)
+# src/server/CMakeLists.txt — libqml_server, qml_serve (split from src/CMakeLists.txt; the layers: src/CMakeLists.txt)
 
 # server (libevent evhttp): optional, qml_core does not depend on it
 find_library(EVENT_CORE_LIB event_core)
@@ -46,5 +46,5 @@ if(EVENT_CORE_LIB AND EVENT_EXTRA_LIB AND EVENT_PTHREADS_LIB AND EVENT_INCLUDE)
     add_executable(qml_serve qml_serve_main.cpp)
     target_link_libraries(qml_serve qml_server)
 else()
-    message(STATUS "libevent (core, extra, pthreads) not found: server, qml_serve and test_m7_server not built")
+    message(STATUS "libevent (core, extra, pthreads) not found: server and qml_serve not built")
 endif()

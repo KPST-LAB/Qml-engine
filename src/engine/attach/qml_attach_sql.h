@@ -50,7 +50,7 @@
 
 //------------------------------------------------------------
 //Func : QML_ATT_DDL_COLUMNS
-//columns added to att after its first layout (2026-10-09): each ALTER is run on its own and
+//columns added to att after its first layout: each ALTER is run on its own and
 //"duplicate column" ignored, so an older attachments.db opens as it is (its rows: library scope user, no tags)
 //------------------------------------------------------------
 #define QML_ATT_DDL_COLUMNS                                                                                    \

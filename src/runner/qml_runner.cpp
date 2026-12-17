@@ -1606,7 +1606,7 @@ qml_tensor_status_t ple_ngram(qml_runner * d, const qml_runner_layer_t & y, cons
     };
     // the conv of an MTP check: the token row then the draft row n_seqs rows on in one call (as the delta net's conv). Two calls
     // let the second read the history before its wait for the first (conv_step_k reads the history early, as an earlier
-    // step's): replies differed run to run with PDL on, an id of another context drawn now and then (H200 Qwen4, 2026-12-09)
+    // step's): replies differed run to run with PDL on, an id of another context drawn now and then (H200 Qwen4)
     auto conv = [&]() -> qml_tensor_status_t {
         if (!seqs_b)
             return qml_tensor_conv(&c, seqs, n_seqs, d->st);
@@ -2139,7 +2139,7 @@ void xcache_set(const qml_runner * d, size_t l, qml_tensor_moe_dec_t & e)
 //------------------------------------------------------------
 //Func : xexp_ok
 //whether the one-call block expands experts of a type: qml_tensor_dequant_experts_block's types (qml_tensor_dequant_block's
-//and IQ3_XXS, IQ4_XS; since 2026-12-10 also without the expert cache: RTX 4090 Qwen3.5-35B-A3B Q3_K_M took the decode kernel's
+//and IQ3_XXS, IQ4_XS; also without the expert cache: RTX 4090 Qwen3.5-35B-A3B Q3_K_M took the decode kernel's
 //64-row pieces past 33 rows)
 //  in: d; type
 // out: true when it does
@@ -2255,7 +2255,7 @@ qml_tensor_status_t plan_down(qml_runner * d, const qml_runner_layer_t & y, uint
 //Func : dense_ffn
 //a decode step's dense FFN of the ffn_norm rows of h: gate and up (the spec's activation: SiLU, or GELU with ffn_act) as one
 //gated matvec, or as two calls and an element-wise product (GELU on int8-input weights, or gate and up of different types:
-//the two calls keep their paths and bits, as before 2026-11-18), then down into out; h's int8 codes only for quantized gate
+//the two calls keep their paths and bits, as), then down into out; h's int8 codes only for quantized gate
 //weights (the matvec reads h with the norm otherwise)
 //  in: d; y; S; out — rows of n_embd at that stride; op — QML_TENSOR_MV_STORE or ADD for the down rows; xin — the ffn_norm rows
 //      of h as bf16 (n_embd apart) when the caller wrote them (is_plan_ffn only), or NULL
@@ -3655,7 +3655,7 @@ qml_tensor_status_t record(qml_runner * d, uint32_t S, uint32_t rows, const std:
     if ((r = layer_at(m.n_layer)) != QML_TENSOR_OK)
         return r;
     // (a quantized output layer reads the rows' int8 codes: made here as for the stack's logits; GGUF qwen4exp's Q8_0 output
-    // layer read the codes left by the layer before, and every proposal was wrong, 2026-12-10)
+    // layer read the codes left by the layer before, and every proposal was wrong)
     if ((r = mhc_final(d, d->mb, d->h, S, m.mtp.out.norm, m.mtp.out.down, m.mtp.out.up)) != QML_TENSOR_OK ||
         (!out_plan && quantized(m.output) && (r = quant(d, d->h, E, S, E, nullptr)) != QML_TENSOR_OK) ||
         (r = out_plan ? dec_mm(d, m.output, d->h, E, S, d->mtp_logits, m.n_vocab, QML_TENSOR_T_F32)
@@ -5538,7 +5538,7 @@ qml_tensor_status_t pf_dense_mm(qml_runner * d, const qml_tensor_dense_call_t & 
     if (!dn)
         return QML_TENSOR_E_SPACE;
     // weight_cache_mb: a quantized weight's BF16 form is kept after its first conversion and handed on as a BF16 weight (the
-    // GEMM's operand as it is: the conversion of the whole weight at every call was most of a short pass. H200 2026-11-30,
+    // GEMM's operand as it is: the conversion of the whole weight at every call was most of a short pass. H200,
     // Llama-3.1-8B Q8_0, batch_invariant 1: first token of a 44-token prompt 20 -> 12 ms, of 752 tokens 34 -> 27 ms; the same
     // values, so the same logprobs)
     qml_tensor_dense_call_t cw = c;
@@ -5593,7 +5593,7 @@ const uint32_t k_pf_i8_rows_cc8 = 256;
 // grows with the rows)
 // batch_invariant 1: neither this nor the int8 kernel, every weight matmul of a pass on the bf16 path. A pass's rows are those
 // of all its sequences, so a choice by the rows gave a prompt other values beside other prompts than alone: the int8 kernels
-// read int8 codes of the input rows (H200, 2026-11-29, first-token logprob of a prompt alone / in a pass of eight:
+// read int8 codes of the input rows (H200, first-token logprob of a prompt alone / in a pass of eight:
 // Llama-3.1-8B Q8_0 up to 0.036 apart, Qwen3.5-0.8B Q8_0 up to 0.04 and another answer; 0 with every pass on the bf16 path)
 const uint32_t k_pf_mv_rows = 4;
 
@@ -5714,7 +5714,7 @@ const uint32_t k_pf_em_min_s = 8;
 // a long pass's expert block on the device's expert path when GPU memory is short for the one-call block's buffers: calls
 // of this many rows (its workspace about 120 MB for Qwen3-30B-A3B against 1 GB for 8,192 rows)
 const uint32_t k_pf_moe_piece = 1024;
-// rows of a qml_tensor_moe_decode call with the router GEMM's logits (its limit; 1,024 before 2026-12-10: RTX 4090 Qwen3.5-35B-A3B,
+// rows of a qml_tensor_moe_decode call with the router GEMM's logits (its limit; 1,024 earlier: RTX 4090 Qwen3.5-35B-A3B,
 // each call reads and decodes every used expert's weights once, calls of 2,048 rows half as often; the same bits)
 const uint32_t k_pf_dmoe_rows = 2048;
 // experts the grouped int8 matmuls do not take (gpt-oss: not pf_dmoe_grouped): the one-call block (the used experts expanded
@@ -5810,7 +5810,7 @@ bool pf_grow(qml_runner * d, uint32_t T)
               cudaMalloc(&d->pf_t, QML_CAST(size_t, cap) * E * 4) == cudaSuccess && cudaMalloc(&d->pf_w, QML_CAST(size_t, cap) * k * 4) == cudaSuccess &&
               // the queries hold one piece of k_pf_sdpa_rows more than the pass: a long pass's later piece starts inside them and the
               // cuDNN plan reads its queries as k_pf_sdpa_rows rows from there (before: an illegal address on the second piece
-              // when nothing was mapped past the buffer, the context lost; H200 2026-10-25, ctx 8192 one slot, 2,290 rows)
+              // when nothing was mapped past the buffer, the context lost; H200, ctx 8192 one slot, 2,290 rows)
               cudaMalloc(&d->pf_qh, QML_CAST(size_t, cap + k_pf_sdpa_rows) * HQD * 2) == cudaSuccess && cudaMalloc(&d->pf_ids, QML_CAST(size_t, cap) * k * 4) == cudaSuccess &&
               cudaMalloc(&d->pf_lg, QML_CAST(size_t, cap) * std::max<uint32_t>(m.n_expert, 1) * 4) == cudaSuccess &&
               cudaMalloc(&d->pf_in, QML_CAST(size_t, cap) * 24) == cudaSuccess && cudaMallocHost(&d->pf_in_host, QML_CAST(size_t, cap) * 24) == cudaSuccess;
@@ -6528,7 +6528,7 @@ qml_tensor_status_t attn_gdn_pass(pass_t & c, uint32_t l)
             if (ch)
                 g.g = d->pf_mb.gch, g.g_ch = 1, g.v_scale = d->pf_mb.vs;
             // the device kernel set's chunk kernel where the set has one and it takes the call (H200: sm90_gdn, default since
-            // 2026-12-06); QML_NK_GDN_PATH=simt / tc (diagnosis) keep the tensor library's kernels
+            //; QML_NK_GDN_PATH=simt / tc (diagnosis) keep the tensor library's kernels
             g.any_order = m.batch_invariant ? 0u : 1u;
             const bool on_dev = gdn_dev && d->dev && d->dev->gdn && d->dev->gdn_supported && d->dev->gdn_supported(&g);
             if (qkv_bf && !on_dev)
@@ -6896,7 +6896,7 @@ qml_tensor_status_t ffn_moe_pass(pass_t & c, uint32_t l)
         xexp_ok(d, y.gate_exps.type) && xexp_ok(d, y.up_exps.type) && xexp_ok(d, y.down_exps.type))
     {
         // (sigmoid gating with a selection bias: qml_tensor_route takes it since sel_bias; open for the SiTU-GLU experts of
-        // Raon-1 mini, 2026-12-04 — the GGUF models with that router, GLM-4.7-Flash, keep the pieces until measured on it)
+        // Raon-1 mini — the GGUF models with that router, GLM-4.7-Flash, keep the pieces until measured on it)
         // gpt-oss style experts past one piece: router with its bias and gating, then the one-call block with the
         // expert biases and the activation (the used experts' weights expanded once per pass, GEMMs) into pf_t; types the
         // block does not expand to bf16 (IQ3_XXS, IQ4_XS) go to the pieces below
@@ -7767,7 +7767,7 @@ qml_status_t pf_ws_grow(qml_runner * d, uint32_t T, const std::vector<qml_tensor
         {
             // optional (above): the pass runs without them, and the failed call's error is cleared so that it does not reach
             // the next CUDA call (it failed the next request's state reset: every request of the session after one shortage,
-            // Jetson AGX Orin 32 GB at 16,600 tokens, 2026-12-15)
+            // Jetson AGX Orin 32 GB at 16,600 tokens)
             cudaGetLastError();
             d->pf_nk_ws = nullptr;
             qml_log(QML_LOG_WARN, "runner", "prefill pass: no device memory for the attention partials (%zu bytes); the pass runs without them", nb);
@@ -7778,7 +7778,7 @@ qml_status_t pf_ws_grow(qml_runner * d, uint32_t T, const std::vector<qml_tensor
     // the decode expert kernel's workspace for pieces of its row limit, or of k_pf_dmoe_rows once a long pass may
     // use the router GEMM; its first 256 bytes zero
     // (the pass's rows up to k_pf_dmoe_rows, in steps of 256: the workspace of 2,048-row calls is about 300 MB for Qwen3.5-35B-A3B,
-    // which a GPU nearly full of weights may not have for every pass; 2026-12-10)
+    // which a GPU nearly full of weights may not have for every pass)
     const uint32_t dmoe_rows = T > QML_TENSOR_MV_MAX_S && d->pf_route && d->dev->i8_group_gemm ? std::min(k_pf_dmoe_rows, (T + 255) / 256 * 256) : QML_TENSOR_MV_MAX_S;
     if (d->pf_dmoe_rows < dmoe_rows && pf_dec_moe(d))
     {
@@ -7989,7 +7989,7 @@ qml_status_t qml_runner_prefill_out(qml_runner_t * d, const int32_t * tokens, co
     if (!pf_grow(d, T + (fp.empty() ? 0 : k_pf_full_q)) || (!d->pf_moe && d->dev->moe_create(&d->pf_moe) != QML_TENSOR_OK) || ((T >= k_pf_sdpa_seq || !m.batch_invariant || (T >= k_pf_dmoe_block_min && pf_dec_moe(d)) || (T > (d->sm_mma ? small_rows_of(d->m) : k_pf_small_rows) && is_block_exps(d))) && !pf_long(d, T)))
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_NO_MEMORY), "prefill pass: buffers for %u rows", T);
     // the tensor-core attention's records: only the sequences it takes (pf_record: the long ones go to cuDNN when the plan
-    // exists; counted with them, a KV repair of 8,192-row passes at 16K asked 22 GB and failed: H200 2026-10-25, Qwen3-32B,
+    // exists; counted with them, a KV repair of 8,192-row passes at 16K asked 22 GB and failed: H200, Qwen3-32B,
     // TAWT archive 40,641 -> 20,479 rows)
     // (with the causal table, apc: Gemma 4, whose full layers' heads are wider than the sliding-window ones': sized on the
     // first layer of each kind with the table it takes)

@@ -90,52 +90,52 @@ typedef struct
     // a VLA policy of its own next to the language model (qml_serve --vla): a flow matching policy's
     // directory ("" = the engine's model is checked for an OpenVLA VLA as before)
     char     vla_dir[512];
-    // work records for training data (qml_serve --train-expert-dir, appended 2026-11-02): the folder of
+    // work records for training data (qml_serve --train-expert-dir): the folder of
     // train_expert.db and its blobs ("" = off: /v1/qml/train-expert answers 501)
     char     train_expert_dir[512];
-    // the model's vision file (qml_serve --vision, appended 2026-11-06; the engine's qml_engine_params_t.vision_path): image_url
+    // the model's vision file (qml_serve --vision; the engine's qml_engine_params_t.vision_path): image_url
     // images go to the engine as images (qml_request_t.images), not as attachment markers ("" = off: attachments + OCR)
     char     vision_path[512];
-    // qml_serve --file-inline-tokens (appended 2026-11-07; the engine's qml_engine_params_t.file_inline_tokens): > 0 = the text
+    // qml_serve --file-inline-tokens (the engine's qml_engine_params_t.file_inline_tokens): > 0 = the text
     // of a document attached in a message is read when the message comes (not by the first qml__read_attachment), so the
     // engine finds it kept and puts it after the file's marker (default 4096); 0 = off
     uint32_t file_inline_tokens;
-    // qml_serve --video-fps / --video-max-frames (appended 2026-11-15): the frames taken from a video_url video on a --vision
+    // qml_serve --video-fps / --video-max-frames: the frames taken from a video_url video on a --vision
     // server with a Qwen3-VL vision file: video_fps per second of video (0 = 2), at most video_max_frames (0 = 32), at least 4
     float    video_fps;
     uint32_t video_max_frames;
-    // qml_serve --price-file (appended 2026-11-17): a JSON file {"in_per_mtok", "out_per_mtok", "gpu_per_hour"} with the
+    // qml_serve --price-file: a JSON file {"in_per_mtok", "out_per_mtok", "gpu_per_hour"} with the
     // prices GET /v1/qml/sessions/{id}/cost applies to the session's usage record; "" = "cost" is null
     char     price_file[512];
-    // qml_serve --stall-ms (appended 2026-11-19): a chat whose round generated a token and then none for stall_ms, while no
+    // qml_serve --stall-ms: a chat whose round generated a token and then none for stall_ms, while no
     // server tool runs (a round's slot wait and prompt never count), is stopped as an error ("no token for N s"); 0 = off (default)
     uint32_t stall_ms;
-    // qml_serve --tool-images (appended 2026-11-20): 1 = the images a server tool returns (a slide deck's preview, a made
+    // qml_serve --tool-images: 1 = the images a server tool returns (a slide deck's preview, a made
     // picture) go to a --vision model as images in the next tool round, so it sees what it made; 0 = off (default: the
     // model reads only the tool's text)
     uint32_t tool_images;
-    // qml_serve --image-gen (appended 2026-11-25): 1 = the tool image__create runs in the server on the model's generation
+    // qml_serve --image-gen: 1 = the tool image__create runs in the server on the model's generation
     // layers (qml_engine_gen_image) in place of an MCP server's; 0 = off (default)
     uint32_t image_gen;
-    // qml_serve --block-char-china (appended 2026-12-09): 1 = a request that does not name block_char_china is drawn without the tokens
+    // qml_serve --block-char-china: 1 = a request that does not name block_char_china is drawn without the tokens
     // holding a Han ideograph or kana (qml_sampling_params_t.block_char_china: Korean answers without Hanzi / Hanja / Japanese);
-    // 0 = off (default); 2 = auto (appended value 2026-12-10): so unless the request's last user message asks for Japanese (then
+    // 0 = off (default); 2 = auto (appended value: so unless the request's last user message asks for Japanese (then
     // none) or Hanja (then the kana only), script_asked
     uint32_t block_char_china;
-    // a video model folder (qml_serve --model DIR holding Wan2.2 T2V-A14B's expert folders, appended 2026-12-11;
+    // a video model folder (qml_serve --model DIR holding Wan2.2 T2V-A14B's expert folders;
     // gen/qml_gen_video.h): the server runs it for OpenAI's Videos API (QML_API_OAI_VIDEOS) with no language model
     // (qml_server_create's engine NULL); "" = none
     char     video_dir[512];
-    // qml_serve --block-char-other (appended 2026-12-11): 1 = a request that does not name block_char_other is drawn without the
+    // qml_serve --block-char-other: 1 = a request that does not name block_char_other is drawn without the
     // tokens holding a letter of a script other than Hangul, Latin, Greek and Han / kana (qml_sampling_params_t.block_char_other:
     // Korean answers without Cyrillic / Arabic / Thai ... letters); 0 = off (default); 2 = auto: so unless the request's last user
     // message holds such a letter or names such a language (other_asked)
     uint32_t block_char_other;
-    // qml_serve --image-model DIR (appended 2026-12-12): an image model folder (Qwen-Image; engine/gen/
+    // qml_serve --image-model DIR: an image model folder (Qwen-Image; engine/gen/
     // qml_gen_image.h) beside a video model's server: OpenAI's Images API (QML_API_OAI_IMAGES), the folder opened at the first
     // request; "" = none
     char     image_dir[512];
-    // qml_serve --music-model DIR (appended 2026-12-12): a music model folder (ACE-Step 1.5: acestep-v15-base/,
+    // qml_serve --music-model DIR: a music model folder (ACE-Step 1.5: acestep-v15-base/,
     // Qwen3-Embedding-0.6B/, vae/; gen/qml_gen_music.h) beside a video model's server: the music API (QML_API_QML_MUSIC),
     // jobs like the videos'; the folder opened at the first job; "" = none
     char     music_dir[512];

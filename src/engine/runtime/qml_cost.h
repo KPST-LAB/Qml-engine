@@ -12,8 +12,8 @@
 // archive passes, token selection on the host.
 //
 // Versions of the record (the old ones are still read; missing numbers are 0):
-//   qml-cost-1  tokens_in tokens_out gpu_us                               (up to 3f91be9, git tag cost-record-1)
-//   qml-cost-2  tokens_in tokens_out gpu_us prompt_tokens cached_tokens   (2026-11-18: sums on the basis of the OpenAI usage)
+//   qml-cost-1  tokens_in tokens_out gpu_us                               (the first version)
+//   qml-cost-2  tokens_in tokens_out gpu_us prompt_tokens cached_tokens   (sums on the basis of the OpenAI usage)
 
 #ifndef QML_COST_H
 #define QML_COST_H

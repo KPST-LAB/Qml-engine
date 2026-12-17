@@ -11,7 +11,7 @@
 // (qml_tensor_dequant_bf16_experts), and one batched GEMM per bucket with a fixed algorithm (qml_tensor_gemm_plan_create_batched)
 // computes them; the rows go back to their slots. A row's result depends only on its token's input and its expert, not on
 // the other tokens of the pass. BF16 weights are not converted: the GEMMs take the experts' weights where they are, by
-// address arrays (qml_tensor_gemm_run_ptrs; the same bits as the converted copy, H200 2026-11-05). In qml_tensor_moe_ffn
+// address arrays (qml_tensor_gemm_run_ptrs; the same bits as the converted copy, H200). In qml_tensor_moe_ffn
 // an expert of more than k_gu_rows rows is padded to a multiple of k_gu_rows instead and its rows are cut in pieces of one
 // row count (split_rows), so that one GEMM call computes the pieces of all experts.
 
@@ -1242,7 +1242,7 @@ bool peer_join(qml_tensor_moe * m, cudaStream_t st)
 //the uncached experts of one matrix kind into m->stage, when the call has the expert cache and the rows allow it: by the
 //copy engine, one cudaMemcpyAsync an expert (the host knows the used experts, ord, and reads the cache's slot table back),
 //else by stage_k. Kernel reads of host memory do not pass 8.5 GB/s where the copy engine moves 11.6 - 11.9 GB/s (RTX 4070
-//Laptop, PCIe 4.0 x8, 2026-12-12: stage_k was 41 - 56% of a prefill pass of Qwen3-30B-A3B)
+//Laptop, PCIe 4.0 x8: stage_k was 41 - 56% of a prefill pass of Qwen3-30B-A3B)
 //  in: m; f; src, nb1, rows — the matrix kind; order (device), ord (the same experts on the host), ne; st
 // out: the stage for the dequant call (NULL: none, the dequant reads src)
 //------------------------------------------------------------

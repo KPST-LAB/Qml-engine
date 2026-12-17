@@ -3,7 +3,7 @@
 //
 // security/qml_keyring.h
 //
-// Encryption at rest for sessions with the encryption option (2026-10-05 policy: only those
+// Encryption at rest for sessions with the encryption option (policy: only those
 // sessions; the others keep the plain path). AES-256-GCM (OpenSSL EVP).
 //   key hierarchy : a KEK (key encryption key) wraps one DEK (data encryption key) per session;
 //                   the wrapped DEK is a row of qml_session_key; deleting that row is
@@ -104,7 +104,7 @@ typedef struct qml_keyring qml_keyring_t;
 QML_API qml_status_t qml_keyring_open_file(const char * path, qml_keyring_t ** out);
 
 //------------------------------------------------------------
-//Type : qml_kek_pkcs11_t — a KEK source through a PKCS#11 HSM (qml_serve --kek-pkcs11-*, --kek-wrapped-file; 2026-12-02)
+//Type : qml_kek_pkcs11_t — a KEK source through a PKCS#11 HSM (qml_serve --kek-pkcs11-*, --kek-wrapped-file)
 //------------------------------------------------------------
 typedef struct
 {

@@ -7,8 +7,8 @@
 # Tongyi-MAI/Z-Image-Turbo (Apache 2.0, 8 steps, a Qwen3 text encoder that reads Korean descriptions). Run with a Python
 # that has torch and diffusers (the stack's image-venv). The model is loaded when the server starts (from a network disk
 # that takes minutes); a call made before that waits for it.
-# Remote mode (2026-11-19, until the qml-os router routes tools): with QML_IMAGE_REMOTE_URL, the address of another
-# qml_serve whose tool servers run this "image" server (the second H200), no model is loaded here; a call goes to that
+# Remote mode (until the qml-os router routes tools): with QML_IMAGE_REMOTE_URL, the address of another
+# qml_serve whose tool servers run this "image" server, no model is loaded here; a call goes to that
 # server's POST /v1/qml/tools/image__create/call signed in gateway mode with the secret in QML_IMAGE_REMOTE_SECRET_FILE
 # (tenant "default", user "image-remote"), and the PNG it made is read back and returned as made here.
 # That server keeps its copy as the image-remote user's attachment.

@@ -6,7 +6,7 @@
 // Native tokenizer (no llama.cpp / HF runtime dependency). Built from the
 // vocabulary inside the model: GGUF tokenizer.ggml.* (phase 1), HF
 // tokenizer.json later. Results are checked token-for-token against HF
-// tokenizers in tests/test_m4_tokenizer.cpp.
+// tokenizers.
 //
 // Supported: byte-level BPE ("gpt2" model) of the families in
 // qml_pretok_specs.inc — Llama 3, Qwen 2/2.5/3, Qwen 3.5, DeepSeek V3 / LLM /

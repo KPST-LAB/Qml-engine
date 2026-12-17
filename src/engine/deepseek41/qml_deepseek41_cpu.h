@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
-// engine/deepseek41/qml_deepseek41_cpu.h — the job board between the GPU and the CPU expert workers (ds41_h200 --expert-cpu N,
-// temporary name); in mapped host memory: the GPU writes the job and then seq, the CPU writes out and then done
+// engine/deepseek41/qml_deepseek41_cpu.h — the job board between the GPU and the CPU expert workers (--expert-cpu N);
+// in mapped host memory: the GPU writes the job and then seq, the CPU writes out and then done
 #pragma once
 #include <cstdint>
 

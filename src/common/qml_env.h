@@ -7,7 +7,7 @@
 // switch), what applies when it is unset, what it does. Modules read them through qml_env_get (never getenv with a
 // literal name), the server lists them (GET /v1/qml/env) and logs the set ones at start. qml_env_get reads the value
 // now, as getenv; many modules keep the first value read (static). Switches are read by qml_env_flag and numbers by
-// qml_env_int, so every switch takes the same words (2026-10-31).
+// qml_env_int, so every switch takes the same words.
 // The kernels (tensor) read them too: this file and qml_env.cpp are the library qml_env, below qml_tensor.
 
 #ifndef QML_ENV_H
@@ -48,7 +48,7 @@ typedef enum
     QML_ENV_DEC_OVERLAP,
     QML_ENV_EXEC_SLOT_SPANS,
     QML_ENV_PREFIX_MAP,
-    // read with getenv outside the table before 2026-10-31
+    // read with getenv outside the table
     QML_ENV_NK_ATTN_ROWS,
     QML_ENV_NK_ATTN_WAY,
     QML_ENV_NK_ATTN_DEC,
@@ -103,7 +103,7 @@ QML_API int64_t qml_env_int(qml_env_id_t id, int64_t def);
 //------------------------------------------------------------
 //Func : qml_env_flag
 //a switch: 1 / on / true / yes (any case) and any other number than 0 turn it on; 0 / off / false / no and the empty
-//string turn it off; any other text turns it on, as the presence-only reading before 2026-10-31 did
+//string turn it off; any other text turns it on, as the presence-only reading earlier did
 //  in: id; def — when unset
 // out: 1 on, 0 off, def when unset
 //------------------------------------------------------------
