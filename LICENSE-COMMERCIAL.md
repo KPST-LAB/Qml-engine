@@ -13,4 +13,4 @@ qml-engine is available under two licenses:
 The commercial license is a separate written agreement; its terms (scope, patent rights,
 support) are set in that agreement. Nothing in this repository grants a commercial license.
 
-Contact for a commercial license: jun@kpst.co.kr.
+For a commercial license, open an issue in this repository.

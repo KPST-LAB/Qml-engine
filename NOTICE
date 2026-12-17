@@ -35,6 +35,8 @@ Libraries linked or loaded at run time, not redistributed
   at build time.
 - OpenSSL (Apache License 2.0), SQLite (public domain), LMDB (OpenLDAP Public License),
   libevent (BSD 3-Clause License), PostgreSQL client library libpq (PostgreSQL License).
+- FFmpeg libavcodec / libavutil (LGPL 2.1 or later), linked only when CMake finds them, for the AAC
+  sound track of generated videos.
 
 Models and datasets
 
