@@ -479,6 +479,228 @@ template <int T, int OP> bool xr_launch(const qml_tensor_mv_t & p, uint32_t s0, 
 }
 
 //------------------------------------------------------------
+//Func : matvec_xs_k
+//2 .. 4 input rows' matvec_k (not gated) for F16 / BF16 weights of K = 1,024 KS values a row: two groups of 128 threads, group g
+//the input rows 2 g and 2 g + 1, each thread with its slices t, t + 128, ... of both rows (normed by norm_w) in registers; the
+//weight rows reach shared memory by bulk copies, k_xs_rows rows a step in k_xs_stages stages ahead (one block a SM, rows
+//blockIdx.x * k_xs_rows + i * gridDim.x * k_xs_rows), and each group decodes a weight slice once for its two rows. Per
+//(row, input row) the same products, sums, butterfly and warp order as matvec_k (the same bits). B200, 4 input rows, against
+//matvec_k: 8192 x 8192 BF16 54.3 -> 27.2 us, with the norm 66.8 -> 27.9, 10240 x 8192 65.9 -> 33.1, 8192 x 4096 27.6 -> 17.4,
+//262144 x 8192 1602 -> 727
+//  in: p — call; s0 — first input row; ns — input rows (1 .. 4); KS — K / 1024
+// out: none
+//------------------------------------------------------------
+constexpr uint32_t k_xs_rows = 4, k_xs_groups = 2, k_xs_per = 2;
+template <uint32_t KS> __host__ __device__ constexpr uint32_t xs_stages() { return KS == 8 ? 2u : 4u; }
+template <uint32_t KS> __host__ __device__ constexpr size_t xs_smem() { return QML_CAST(size_t, xs_stages<KS>()) * k_xs_rows * KS * 2048; }
+template <int T, int OP, uint32_t KS> __global__ void __launch_bounds__(k_threads * k_xs_groups, 1) matvec_xs_k(qml_tensor_mv_t p, uint32_t s0, uint32_t ns)
+{
+    if constexpr (qml_dk_has_cluster)
+    {
+        constexpr uint32_t RP = k_xs_rows, ST = xs_stages<KS>(), GR = k_xs_per, RB = KS * 1024 * 2;
+        extern __shared__ __align__(128) uint8_t wsm[];                // [ST][RP] weight rows
+        __shared__ float part[2][k_xs_groups * k_xs_per][RP][k_warps], ssp[k_xs_groups * k_xs_per][k_warps];
+        __shared__ uint64_t bar[ST];
+        constexpr uint32_t NT = QML_CAST(uint32_t, k_threads);
+        const uint32_t tid = threadIdx.x, g = tid / NT, vt = tid % NT, lane = vt & 31u, vw = vt >> 5;
+        const uint32_t step_rows = gridDim.x * RP, first = blockIdx.x * RP;
+        const uint32_t nsteps = first < p.n_out ? (p.n_out - first + step_rows - 1) / step_rows : 0;
+        const auto issue = [&](uint32_t i) {
+            const uint32_t r0 = first + i * step_rows, nr = min(RP, p.n_out - r0);
+            uint8_t * dst = wsm + QML_CAST(size_t, i % ST) * RP * RB;
+            for (uint32_t r = 0; r < nr; r++)                          // a bulk copy a row (the rows' stride nb1)
+                qml_dk_bulk_load(dst + QML_CAST(size_t, r) * RB, QML_PTR_CAST(const uint8_t *, p.w) + QML_CAST(uint64_t, r0 + r) * p.nb1, RB, &bar[i % ST]);
+        };
+        if (tid == 0)
+        {
+            for (uint32_t i = 0; i < ST; i++)
+                qml_dk_mbar_init(&bar[i], k_xs_rows);                  // one arrival a row copy (a last step's fewer rows: below)
+            qml_dk_mbar_fence();
+            for (uint32_t i = 0; i < ST && i < nsteps; i++)
+                issue(i);
+        }
+        qml_tensor_griddep_wait();
+        const bool norm = p.norm_w != nullptr;
+        float xv[GR][KS][8], sc[GR];
+#pragma unroll
+        for (uint32_t u = 0; u < GR; u++)
+        {
+            const uint32_t s = g * GR + u;
+            const float * x = p.x + QML_CAST(uint64_t, s0 + (s < ns ? s : 0)) * p.x_rs;
+            float ss = 0.0f;
+#pragma unroll
+            for (uint32_t k = 0; k < KS; k++)
+            {
+                const uint32_t k0 = (vt + k * NT) * 8;
+                const float4 a = __ldg(QML_PTR_CAST(const float4 *, x + k0)), b = __ldg(QML_PTR_CAST(const float4 *, x + k0) + 1);
+                xv[u][k][0] = a.x, xv[u][k][1] = a.y, xv[u][k][2] = a.z, xv[u][k][3] = a.w, xv[u][k][4] = b.x, xv[u][k][5] = b.y, xv[u][k][6] = b.z, xv[u][k][7] = b.w;
+                if (norm)
+                {
+                    const float4 ga = __ldg(QML_PTR_CAST(const float4 *, p.norm_w + k0)), gb = __ldg(QML_PTR_CAST(const float4 *, p.norm_w + k0) + 1);
+                    const float gg[8] = { ga.x, ga.y, ga.z, ga.w, gb.x, gb.y, gb.z, gb.w };
+#pragma unroll
+                    for (int i = 0; i < 8; i++)
+                    {
+                        ss = __fmaf_rn(xv[u][k][i], xv[u][k][i], ss);
+                        xv[u][k][i] = __fmul_rn(xv[u][k][i], gg[i]);
+                    }
+                }
+            }
+            if (norm)
+            {
+                const float v = warp_sum(ss);
+                if (lane == 0)
+                    ssp[s][vw] = v;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (uint32_t u = 0; u < GR; u++)
+        {
+            sc[u] = 1.0f;
+            if (norm)
+            {
+                // x * rsqrt(mean(x^2) + eps), as ggml_rms_norm (matvec_k's order)
+                const uint32_t s = g * GR + u;
+                float t = ssp[s][0];
+#pragma unroll
+                for (int q = 1; q < k_warps; q++)
+                    t = __fadd_rn(t, ssp[s][q]);
+                sc[u] = rsqrtf(__fadd_rn(__fdiv_rn(t, QML_CAST(float, p.K)), p.norm_eps));
+            }
+        }
+        for (uint32_t i = 0; i < nsteps; i++)
+        {
+            const uint32_t r0 = first + i * step_rows, nr = min(RP, p.n_out - r0);
+            if (tid == 0 && nr < RP)
+                for (uint32_t r = nr; r < RP; r++)                     // the rows a last step does not copy: their arrivals
+                    qml_dk_mbar_arrive(&bar[i % ST]);
+            qml_dk_mbar_wait(&bar[i % ST], (i / ST) & 1u);
+            const uint4 * ws = QML_PTR_CAST(const uint4 *, wsm + QML_CAST(size_t, i % ST) * RP * RB);
+            float acc[RP][GR];
+#pragma unroll
+            for (uint32_t r = 0; r < RP; r++)
+            {
+#pragma unroll
+                for (uint32_t u = 0; u < GR; u++)
+                    acc[r][u] = 0.0f;
+                if (r >= nr)
+                    continue;
+#pragma unroll
+                for (uint32_t k = 0; k < KS; k++)
+                {
+                    float q[8];
+                    h8_f<T>(ws[QML_CAST(size_t, r) * (RB / 16) + vt + k * NT], q);
+#pragma unroll
+                    for (uint32_t u = 0; u < GR; u++)
+                    {
+                        float t = __fmul_rn(q[0], xv[u][k][0]);
+#pragma unroll
+                        for (int j = 1; j < 8; j++)
+                            t = __fmaf_rn(q[j], xv[u][k][j], t);
+                        acc[r][u] = __fmaf_rn(1.0f, t, acc[r][u]);
+                    }
+                }
+            }
+#pragma unroll
+            for (uint32_t r = 0; r < RP; r++)
+#pragma unroll
+                for (uint32_t u = 0; u < GR; u++)
+                {
+                    const float v = warp_sum(acc[r][u]);
+                    if (lane == 0)
+                        part[i & 1u][g * GR + u][r][vw] = v;
+                }
+            __syncthreads();                                           // stage i read by both groups, the parts written
+            if (tid == 0 && i + ST < nsteps)
+                issue(i + ST);
+            if (vt < RP * GR)
+            {
+                const uint32_t r = vt / GR, u = vt % GR, s = g * GR + u, row = r0 + r;
+                if (r < nr && s < ns)
+                {
+                    float o = part[i & 1u][s][r][0];
+#pragma unroll
+                    for (int q = 1; q < k_warps; q++)
+                        o = __fadd_rn(o, part[i & 1u][s][r][q]);
+                    if (norm)
+                        o = __fmul_rn(o, sc[u]);
+                    if (p.bias)
+                        o = __fadd_rn(o, p.bias[row]);
+                    float * d = p.out + QML_CAST(uint64_t, s0 + s) * p.out_rs + row;
+                    *d = OP == QML_TENSOR_MV_ADD ? __fadd_rn(*d, o) : o;
+                }
+            }
+        }
+    }
+    else
+    {
+        QML_CAST(void, p), QML_CAST(void, s0), QML_CAST(void, ns);
+        __trap();                                                      // not launched on a kind without bulk copies (xs_blocks)
+    }
+}
+
+//------------------------------------------------------------
+//Func : xs_blocks
+//matvec_xs_k's grid for a device: one block a SM, its shared memory limit set once; only on compute capability 10 (B200, where
+//it was measured) and a kind with bulk copies
+//  in: T, OP, KS
+// out: blocks (0: the kernel does not run here)
+//------------------------------------------------------------
+template <int T, int OP, uint32_t KS> uint32_t xs_blocks()
+{
+    if constexpr (!qml_dk_has_cluster)
+        return 0u;
+    else
+        return qml_tensor_per_device<uint32_t>([] {
+            int dev = 0, sms = 0, major = 0, lim = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&lim, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess)
+            {
+                cudaGetLastError();
+                return 0u;
+            }
+            if (major != 10 || QML_CAST(size_t, lim) < xs_smem<KS>() + 8192 ||
+                cudaFuncSetAttribute(matvec_xs_k<T, OP, KS>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, xs_smem<KS>())) != cudaSuccess)
+            {
+                cudaGetLastError();
+                return 0u;
+            }
+            return QML_CAST(uint32_t, sms);
+        });
+}
+
+//------------------------------------------------------------
+//Func : xs_launch
+//input rows s0 .. s0 + ns - 1 (1 .. 4) by matvec_xs_k when it takes the call: F16 / BF16, K 4,096 or 8,192, ungated (store
+//or add), the input, weights, row stride and norm 16-byte aligned
+//  in: p; s0, ns; st
+// out: true when launched
+//------------------------------------------------------------
+template <int T, int OP> bool xs_launch(const qml_tensor_mv_t & p, uint32_t s0, uint32_t ns, cudaStream_t st)
+{
+    if constexpr ((T != QML_TENSOR_T_BF16 && T != QML_TENSOR_T_F16) || is_gated(OP))
+        return false;
+    else
+    {
+        const auto a16 = [](uint64_t v) { return v % 16 == 0; };
+        if (ns < 1 || ns > k_xs_groups * k_xs_per || (p.K != 4096 && p.K != 8192) || !a16(QML_PTR_CAST(uintptr_t, p.w)) || !a16(p.nb1) ||
+            !a16(QML_PTR_CAST(uintptr_t, p.x)) || !a16(p.x_rs * 4) || (p.norm_w && !a16(QML_PTR_CAST(uintptr_t, p.norm_w))))
+            return false;
+        const uint32_t b = p.K == 8192 ? xs_blocks<T, OP, 8>() : xs_blocks<T, OP, 4>();
+        if (!b)
+            return false;
+        const dim3 g(std::min(b, (p.n_out + k_xs_rows - 1) / k_xs_rows)), blk(k_threads * k_xs_groups);
+        if (p.K == 8192)
+            qml_tensor_launch(matvec_xs_k<T, OP, 8>, g, blk, xs_smem<8>(), st, p, s0, ns);
+        else
+            qml_tensor_launch(matvec_xs_k<T, OP, 4>, g, blk, xs_smem<4>(), st, p, s0, ns);
+        return true;
+    }
+}
+
+//------------------------------------------------------------
 //Func : mv_ahead
 //whether one input row's matvec_k reads ahead (k_mv_ahead): BF16 weights of at least k_mv_ahead_k values a row, k_mv_ahead_rows
 //rows and k_mv_ahead_values values (the shapes where it was measured faster)
@@ -503,6 +725,14 @@ template <int T, int OP> void launch_ns(const qml_tensor_mv_t & p, uint32_t s0, 
     const dim3 g1(p.n_out), g2((p.n_out + 1) / 2), g4((p.n_out + 3) / 4), block(k_threads);
     if (xr_launch<T, OP>(p, s0, ns, st))
         return;
+    // matvec_xs_k: K 8,192 from 2 input rows (four a launch); K 4,096 only 3 or 4 rows (B200: 2 rows 16.5 -> 19.4 us and 5 .. 8
+    // rows 34-38 -> 39 us slower there, 3 and 4 rows 22.8 / 24.0 -> 19.6)
+    if (ns >= 2 && (p.K == 8192 || ns == 3 || ns == 4) && xs_launch<T, OP>(p, s0, ns < 4 ? ns : 4, st))
+    {
+        if (ns > 4 && !xs_launch<T, OP>(p, s0 + 4, ns - 4, st))
+            launch_ns<T, OP>(p, s0 + 4, ns - 4, st);
+        return;
+    }
     if (ns == 1 && mv_ahead<T>(p))
         qml_tensor_launch(matvec_k<T, 1, OP, 1, true>, dim3(g1), dim3(block), 0, st, p, s0, ns);
     else if (ns == 1)

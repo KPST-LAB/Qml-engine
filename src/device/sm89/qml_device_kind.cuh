@@ -112,3 +112,16 @@ __device__ __forceinline__ float2 qml_dk_fp4x2_f(uint32_t v)
     const float lo = __uint_as_float(((v & 0x7u) << 22) | ((v & 0x8u) << 28)), hi = __uint_as_float(((v & 0x70u) << 18) | ((v & 0x80u) << 24));
     return make_float2(lo * 0x1p126f, hi * 0x1p126f);
 }
+
+//------------------------------------------------------------
+//Func : qml_dk_mbar_init, qml_dk_mbar_fence, qml_dk_bulk_load, qml_dk_mbar_wait, qml_dk_mbar_arrive
+//shared-memory mbarriers and bulk copies (compute capability 9.0 and later): not on this kind (qml_dk_has_cluster false; the
+//common code calls them only under if constexpr (qml_dk_has_cluster))
+//  in: as the sm100 kind's
+// out: none
+//------------------------------------------------------------
+__device__ __forceinline__ void qml_dk_mbar_init(uint64_t *, uint32_t) {}
+__device__ __forceinline__ void qml_dk_mbar_fence() {}
+__device__ __forceinline__ void qml_dk_bulk_load(void *, const void *, uint32_t, uint64_t *) {}
+__device__ __forceinline__ void qml_dk_mbar_wait(uint64_t *, uint32_t) {}
+__device__ __forceinline__ void qml_dk_mbar_arrive(uint64_t *) {}

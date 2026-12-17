@@ -497,6 +497,10 @@ static void * dalloc(size_t n)
 // least recently used GPU expert (RAM -> GPU staging, GPU -> the freed RAM slot, staging -> the GPU slot). The store is
 // read at start (O_DIRECT at each expert's 4 KB-aligned file offset). Engram tables are read from the store's mapping by
 // the host (rows gathered per pass). Temporary names: --expert-store, LMDB databases expert / engram
+// SSD tier (TIER.ssd; tier_fill chooses it when the experts not on the GPU do not fit in host memory, or the GPU shares the
+// CPU's memory): no RAM tier; an expert is in a GPU slot or only in the store. tier_cache_k's plan then names store reads, host
+// threads (ssd_reader) read them with O_DIRECT into pinned staging slots, tier_read_k waits for them and tier_copy_k moves them
+// into the GPU slots; a victim is dropped (the store keeps every expert). The same experts, so the same bits
 //------------------------------------------------------------
 static long RAM_BYTES_MAX = 0;   // --expert-host-bytes: the RAM tier's limit (0: what the experts not on the GPU need)
 // the tier tables live on the GPU (tier_cache_k decides hits, victims and copies with no host sync, so a decode step is one
@@ -504,7 +508,7 @@ static long RAM_BYTES_MAX = 0;   // --expert-host-bytes: the RAM tier's limit (0
 // mapped pinned RAM)
 struct tier_dev_t
 {
-    int * where;              // expert key (layer * NE + e) -> GPU slot (>= 0) or -(RAM slot + 1)
+    int * where;              // expert key (layer * NE + e) -> GPU slot (>= 0) or -(RAM slot + 1) (ssd: -(key + 1))
     int * gown;               // GPU slot -> expert key (-1: a spare)
     unsigned * last;          // GPU slot -> tick of its last use (0xffffffff: a spare, never a victim)
     int * gsp, * rsp;         // [nspare] spare GPU slots / spare RAM slots
@@ -512,7 +516,8 @@ struct tier_dev_t
     unsigned long long * stat;   // [0] hits, [1] swaps, [2] swaps of the next-layer prefetch
     int * pn, * p_src, * p_dst, * p_vic, * p_out;   // this round's plan: RAM p_src -> GPU p_dst, GPU p_vic -> RAM p_out
                                                      // (pn [CX_SETS]: --expert-cpu keeps a plan per set of layers, nspare / CX_SETS each)
-    int nphys, nspare;
+                                                     // (ssd: p_src = the expert's key, staged in slot j of plan entry j; no p_out)
+    int nphys, nspare, ssd;
     // --expert-cpu: the side swaps go by the copy engines, issued by a host thread (cx_copier) from a board in mapped host
     // memory: the plan (p_* and pn above live there), pseq [CX_SETS] bumped by the GPU after a set's plan, dseq set by the host
     // when its copies are done; a set is planned again only when dseq = pseq
@@ -530,6 +535,8 @@ struct tier_t
     int dfd = -1;
     uint8_t * gpool = nullptr, * hpool = nullptr, * hpool_d = nullptr, * plan_h = nullptr;
     int nslot = 0, nram = 0, nspare = 32;
+    bool ssd = false;
+    std::vector<size_t> off;   // ssd: every expert's file offset (key order)
     tier_dev_t d{};
     // engram (layers 1, 14): chunk pointers of embed.weight / embed.scale in the mapping; compact rows of a pass
     std::vector<const uint8_t *> ew[2], esc[2];
@@ -667,6 +674,15 @@ __global__ void __launch_bounds__(1024) tier_cache_k(tier_dev_t t, const int * e
     }
     if (tid < m) {
         const int j = base + tid;
+        if (t.ssd) {   // read from the store into staging slot j; the victim is dropped
+            const int x = l * NE + miss[tid], g2 = t.gsp[j], sv = vic[tid], v = t.gown[sv];
+            if (v < 0) __trap();
+            t.p_src[j] = x, t.p_dst[j] = g2, t.p_vic[j] = sv;
+            t.where[x] = g2, t.gown[g2] = x, t.last[g2] = now;
+            t.where[v] = -(v + 1);
+            t.gown[sv] = -1, t.last[sv] = 0xffffffffu;
+            t.gsp[j] = sv;
+        } else {
         const int x = l * NE + miss[tid], r = -t.where[x] - 1, g2 = t.gsp[j], sv = vic[tid], v = t.gown[sv], r2 = t.rsp[j];
         if (v < 0) __trap();
         t.p_src[j] = r, t.p_dst[j] = g2, t.p_vic[j] = sv, t.p_out[j] = r2;
@@ -674,6 +690,7 @@ __global__ void __launch_bounds__(1024) tier_cache_k(tier_dev_t t, const int * e
         t.where[v] = -(r2 + 1);
         t.gown[sv] = -1, t.last[sv] = 0xffffffffu;
         t.gsp[j] = sv, t.rsp[j] = r;   // after the copies: the victim's GPU slot and the incoming expert's RAM slot are spares
+        }
     }
     if (tid == 0) atomicAdd(&t.stat[pf || cx ? 2 : 1], (unsigned long long)m);
     __threadfence_system();
@@ -681,6 +698,25 @@ __global__ void __launch_bounds__(1024) tier_cache_k(tier_dev_t t, const int * e
     if (cx && tid == 0 && m) t.pseq[par] = ++t.pseq_dev[par];   // the copier thread takes the set's plan
     if (!cx)
         for (int i = tid; i < n; i += blockDim.x) eslot[i] = t.where[l * NE + se[i]];
+}
+// ssd: the round's plan handed to the host (pseq[0]); ends when its experts are in the staging slots (dseq[0] = pseq[0]). A stall
+// of 120 s traps (an NVMe command can take its 30 s timeout)
+__global__ void tier_read_k(tier_dev_t t)
+{
+    gd_wait();
+    gd_launch();
+    if (threadIdx.x || !t.pn[0]) return;
+    __threadfence_system();
+    const unsigned s = ++t.pseq_dev[0];
+    t.pseq[0] = s;
+    __threadfence_system();
+    unsigned long long t0, t1;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    while (t.dseq[0] != s) {
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t1));
+        if (t1 - t0 > 120000000000ull) __trap();
+    }
+    __threadfence_system();
 }
 // the plan's copies, both PCIe directions at once: RAM p_src -> GPU p_dst, GPU p_vic -> RAM p_out, in 64 KB pieces (one
 // division a piece; a 16-byte piece with its own 64-bit division, the engine's copy_k layout, took 18.2 against 15.8 ms a step)
@@ -690,11 +726,12 @@ __global__ void __launch_bounds__(512) tier_copy_k(tier_dev_t t, uint8_t * gpool
     gd_wait();
     gd_launch();
     const int n = t.pn[par], base = cx_base(par, t.nspare);
-    const long CH = 1 << 16, nch = (estride + CH - 1) / CH, items = 2L * n * nch;
+    // ssd: the staging slots -> GPU p_dst only
+    const long CH = 1 << 16, nch = (estride + CH - 1) / CH, items = (t.ssd ? 1L : 2L) * n * nch;
     for (long it = blockIdx.x; it < items; it += gridDim.x) {
-        const int dir = (int)(it & 1);
-        const long rest = it >> 1, e = base + rest / nch, c = rest % nch, off = c * CH, len = min(CH, estride - off);
-        const uint8_t * src = dir ? gpool + (long)t.p_vic[e] * estride : hpool + (long)t.p_src[e] * estride;
+        const int dir = t.ssd ? 0 : (int)(it & 1);
+        const long rest = t.ssd ? it : it >> 1, e = base + rest / nch, c = rest % nch, off = c * CH, len = min(CH, estride - off);
+        const uint8_t * src = dir ? gpool + (long)t.p_vic[e] * estride : hpool + (t.ssd ? e : (long)t.p_src[e]) * estride;
         uint8_t * dst = dir ? hpool + (long)t.p_out[e] * estride : gpool + (long)t.p_dst[e] * estride;
         const int4 * s4 = (const int4 *)(src + off);
         int4 * d4 = (int4 *)(dst + off);
@@ -854,6 +891,89 @@ static void cx_copier(int cpu)
 #endif
     }
 }
+// ssd: the store reads of a plan. ssd_reader watches pseq[0], hands the plan's experts in pieces to SSD_THREADS readers
+// (O_DIRECT into the pinned staging slots; Jetson AGX Thor NVMe: 1 / 4 / 8 / 16 readers 3.7 / 4.5 / 4.6 / 4.9 GB/s), then dseq[0]
+constexpr int SSD_THREADS = 8, SSD_PIECES = 4;
+static struct ssd_t
+{
+    std::thread main;
+    std::vector<std::thread> th;
+    std::mutex mu;
+    std::condition_variable go, fin;
+    unsigned gen = 0;
+    int items = 0, next = 0, left = 0;
+    bool stop = false;
+    double busy = 0;   // seconds with reads outstanding
+    long n = 0;        // experts read
+} SSD;
+static void ssd_worker()
+{
+    const size_t piece = ((size_t)ESTRIDE / SSD_PIECES + 4095) / 4096 * 4096;
+    const int * src = (const int *)TIER.plan_h + CX_SETS;
+    unsigned seen = 0;
+    std::unique_lock<std::mutex> g(SSD.mu);
+    for (;;) {
+        SSD.go.wait(g, [&] { return SSD.stop || (SSD.gen != seen && SSD.next < SSD.items); });
+        if (SSD.stop) return;
+        while (SSD.next < SSD.items) {
+            const int i = SSD.next++;
+            g.unlock();
+            const int j = i / SSD_PIECES;
+            const size_t p = (size_t)(i % SSD_PIECES) * piece, n = std::min(piece, (size_t)ESTRIDE - p);
+            read_direct(TIER.hpool + (size_t)j * ESTRIDE + p, TIER.off[src[j]] + p, n);
+            g.lock();
+            if (!--SSD.left) SSD.fin.notify_one();
+        }
+        seen = SSD.gen;
+    }
+}
+static void ssd_reader()
+{
+    const int * pn = (const int *)TIER.plan_h;
+    volatile unsigned * pseq = (volatile unsigned *)(pn + CX_SETS + 4 * TIER.nspare), * dseq = pseq + CX_SETS;
+    double idle = now_s();
+    for (;;) {
+        const unsigned s = pseq[0];
+        if (s == dseq[0]) {
+            {
+                std::lock_guard<std::mutex> g(SSD.mu);
+                if (SSD.stop) return;
+            }
+            // between the passes of a running request a plan comes within a millisecond; idle: 1 ms naps
+            if (now_s() - idle > 0.05) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            else std::this_thread::yield();
+            continue;
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const double t0 = now_s();
+        {
+            std::unique_lock<std::mutex> g(SSD.mu);
+            SSD.items = SSD.left = pn[0] * SSD_PIECES, SSD.next = 0, SSD.gen++, SSD.n += pn[0];
+            SSD.go.notify_all();
+            SSD.fin.wait(g, [] { return SSD.left == 0; });
+        }
+        idle = now_s(), SSD.busy += idle - t0;
+        std::atomic_thread_fence(std::memory_order_release);
+        dseq[0] = s;
+    }
+}
+static void ssd_start()
+{
+    for (int i = 0; i < SSD_THREADS; i++) SSD.th.emplace_back(ssd_worker);
+    SSD.main = std::thread(ssd_reader);
+}
+static void ssd_stop()
+{
+    if (!SSD.main.joinable()) return;
+    {
+        std::lock_guard<std::mutex> g(SSD.mu);
+        SSD.stop = true;
+        SSD.go.notify_all();
+    }
+    SSD.main.join();
+    for (auto & t : SSD.th) t.join();
+    SSD.th.clear();
+}
 static cx_job_t * CX_JOB = nullptr, * CX_JOB_D = nullptr;
 static cx_dev_t * CX_DEV = nullptr;
 static void tier_open()
@@ -883,6 +1003,17 @@ static void tier_open()
         if (TIER.ew[li].empty() || TIER.esc[li].empty()) { fprintf(stderr, "expert store: engram layer %d missing\n", l); exit(1); }
     }
 }
+// bytes of host memory the kernel can give (MemAvailable: free and reclaimable page cache), 0 when unknown
+static size_t host_avail()
+{
+    unsigned long long kb = 0;
+    if (FILE * f = fopen("/proc/meminfo", "r")) {
+        char line[128];
+        while (fgets(line, sizeof line, f)) if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
+        fclose(f);
+    }
+    return (size_t)kb << 10;
+}
 // after the dense weights and buffers: GPU slots from the free memory (a margin kept), RAM slots for the rest, nspare spares
 // of each; every expert read from the store once (8 threads, O_DIRECT), the first nslot (expert-major over the layers) to the
 // GPU; the tables to the GPU
@@ -890,11 +1021,27 @@ static void tier_fill()
 {
     const int NX = NL * NE, NS = TIER.nspare;
     size_t fr, tot;
+    int shared = 0;
     CK(cudaMemGetInfo(&fr, &tot));
-    const size_t margin = 1ull << 30;   // peak use while running (8 users, two halves): 6.2 of a 6 GB margin left free
+    CK(cudaDeviceGetAttribute(&shared, cudaDevAttrIntegrated, 0));
+    size_t margin = 1ull << 30;   // peak use while running (8 users, two halves): 6.2 of a 6 GB margin left free
+    const size_t avail = host_avail(), keep = 8ull << 30;
+    if (shared) {
+        // the GPU's memory is the host's: what the kernel can give (page cache included), less the staging slots and keep (the
+        // system, the server, buffers made later)
+        fr = std::min(tot, std::max(fr, avail)), margin = keep + (size_t)NS * ESTRIDE;
+        if (fr < margin + (size_t)(NE + NS) * ESTRIDE) { fprintf(stderr, "expert tiers: %.1f GB of memory left, too little for the experts of one layer\n", fr / 1e9); exit(1); }
+    }
     TIER.nslot = (int)std::min<long>(NX, (long)((fr - margin) / ESTRIDE) - NS);
     TIER.nram = NX - TIER.nslot;
-    fprintf(stderr, "expert tiers: GPU free %.1f of %.1f GB after the dense weights -> %d GPU slots\n", fr / 1e9, tot / 1e9, TIER.nslot);
+    TIER.ssd = TIER.nram && (shared || (avail && (size_t)(TIER.nram + NS) * ESTRIDE + keep > avail));
+    if (TIER.ssd) {
+        TIER.nram = 0;   // hpool: the NS staging slots
+        TIER.off.resize(NX);
+        for (int x = 0; x < NX; x++) TIER.off[x] = expert_off(x / NE, x % NE);
+    }
+    fprintf(stderr, "expert tiers: GPU free %.1f of %.1f GB after the dense weights -> %d GPU slots%s\n", fr / 1e9, tot / 1e9, TIER.nslot,
+            TIER.ssd ? "; the other experts are read from the store when they are chosen" : "");
     if (RAM_BYTES_MAX && (long)(TIER.nram + NS) * ESTRIDE > RAM_BYTES_MAX) {
         fprintf(stderr, "expert tiers: %d experts need %.1f GB of RAM, --expert-host-bytes allows %.1f GB (the SSD tier is not in this version)\n",
                 TIER.nram + NS, (TIER.nram + NS) * (double)ESTRIDE / 1e9, RAM_BYTES_MAX / 1e9);
@@ -933,6 +1080,8 @@ static void tier_fill()
                     read_direct(stage, off, ESTRIDE);
                     CK(cudaMemcpy(TIER.gpool + (size_t)i * ESTRIDE, stage, ESTRIDE, cudaMemcpyHostToDevice));
                     where[key] = i, gown[i] = key;
+                } else if (TIER.ssd) {
+                    where[key] = -(key + 1);
                 } else {
                     const int r = i - TIER.nslot;
                     read_direct(TIER.hpool + (size_t)r * ESTRIDE, off, ESTRIDE);
@@ -971,7 +1120,7 @@ static void tier_fill()
         d.nr = (int *)dalloc(4);
         d.rank = (int *)dalloc(4 * NE);
     }
-    d.nphys = nphys, d.nspare = NS;
+    d.nphys = nphys, d.nspare = NS, d.ssd = TIER.ssd;
     if ((long)C.tmax * TOPE > TIER_NMAX) { fprintf(stderr, "expert tiers: --tmax %d x %d route ids > %d\n", C.tmax, TOPE, TIER_NMAX); exit(1); }
     // engram: compact row buffers of a pass (24 rows a token) and the identity ids the gather kernel reads them by
     for (int li = 0; li < 2; li++) {
@@ -984,6 +1133,11 @@ static void tier_fill()
     for (size_t i = 0; i < ident.size(); i++) ident[i] = (long long)i;
     TIER.eid_ident = (long long *)dalloc(ident.size() * 8);
     CK(cudaMemcpy(TIER.eid_ident, ident.data(), ident.size() * 8, cudaMemcpyHostToDevice));
+    if (TIER.ssd) {
+        ssd_start();
+        fprintf(stderr, "expert tiers: %d GPU slots (%.1f GB) + %d spare, filled from the store in %.0f s; %d experts in the store only\n", TIER.nslot,
+                TIER.nslot * (double)ESTRIDE / 1e9, NS, now_s() - t0, NX - TIER.nslot);
+    } else
     fprintf(stderr, "expert tiers: %d GPU slots (%.1f GB) + %d spare, %d RAM slots (%.1f GB pinned) + %d spare, filled from the store in %.0f s\n",
             TIER.nslot, TIER.nslot * (double)ESTRIDE / 1e9, NS, TIER.nram, TIER.nram * (double)ESTRIDE / 1e9, NS, now_s() - t0);
 }
@@ -1001,6 +1155,18 @@ static long ENG_N = 0;
 static void tier_engram(int li, const long long * ids, int T)
 {
     const long n = (long)T * ENG_COLS;
+    if (TIER.ssd) {
+        // little memory is left for the page cache: the rows' pages asked for at once (the reads run together), then the copies
+        // below; one after another a row waited for its own disk read (as the runner's --ple-host file, gather_rows)
+        auto ask = [](const uint8_t * p, size_t b) {
+            const uintptr_t a0 = (uintptr_t)p & ~(uintptr_t)4095, a1 = ((uintptr_t)p + b + 4095) & ~(uintptr_t)4095;
+            madvise((void *)a0, a1 - a0, MADV_WILLNEED);
+        };
+        for (long r = 0; r < n; r++) {
+            const size_t wo = (size_t)ids[r] * 256, so = (size_t)ids[r] * 8;
+            ask(TIER.ew[li][wo / TIER.echunk] + wo % TIER.echunk, 256), ask(TIER.esc[li][so / TIER.echunk] + so % TIER.echunk, 8);
+        }
+    }
     for (long r = 0; r < n; r++) {
         const size_t wo = (size_t)ids[r] * 256, so = (size_t)ids[r] * 8;
         memcpy(TIER.etab_h[li] + r * 256, TIER.ew[li][wo / TIER.echunk] + wo % TIER.echunk, 256);
@@ -1855,6 +2021,7 @@ static void tier_resident(gpu_t & g, int l, int T, int tope)
     }
     for (int r = 0; r < rounds; r++) {
         kl(tier_cache_k, 1, 1024, 0, g.st, TIER.d, (const int *)g.eidx, n, l, r, g.eslot, 0, 0, 0, (const int *)nullptr, 0, 0);
+        if (TIER.ssd) kl(tier_read_k, 1, 32, 0, g.st, TIER.d);
         kl(tier_copy_k, 264, 512, 0, g.st, TIER.d, TIER.gpool, TIER.hpool_d, (long)ESTRIDE, 0);
     }
 }
@@ -3018,6 +3185,11 @@ int deepseek41_open(const deepseek41_opts_t & o, std::string & err)
     for (const state_part_t & q : state_parts()) SNAP.push_back(dalloc((size_t)C.slots * q.bytes));
     SNAP_POS.assign(C.slots, -1);
     tier_fill();
+    if (TIER.ssd && CX_WORKERS) {
+        err = "--expert-store-cpu: the experts not on the GPU do not fit in host memory (they are read from the store)";
+        ssd_stop();
+        return -1;
+    }
     if (CX_WORKERS) {
         const int nboard = USE_TBO ? 2 : 1;
         CK(cudaHostAlloc((void **)&CX_JOB, sizeof(cx_job_t) * nboard, cudaHostAllocMapped | cudaHostAllocPortable));
@@ -3264,8 +3436,10 @@ void deepseek41_close()
             fprintf(stderr, "DeepSeek-V4.1 DSpark: %ld verification steps, %.2f drafts kept a step (of %d), %.2f tokens a step\n", SPEC_N,
                     (double)SPEC_KEPT / SPEC_N, DB, 1. + (double)SPEC_KEPT / SPEC_N);
         if (!TP) fprintf(stderr, "DeepSeek-V4.1 engram rows gathered by the host: %.3f ms a pass (%ld passes); expert tiers: %lld GPU hits, %lld swapped in "
-                        "from RAM (%.1f%% hits)\n", ENG_T * 1e3 / std::max(1L, ENG_N), ENG_N, h, w, 100. * h / std::max(1LL, h + w));
+                        "from %s (%.1f%% hits)\n", ENG_T * 1e3 / std::max(1L, ENG_N), ENG_N, h, w, TIER.ssd ? "the store" : "RAM", 100. * h / std::max(1LL, h + w));
+        if (SSD.n) fprintf(stderr, "DeepSeek-V4.1 store reads: %ld experts, %.2f GB/s while reading\n", SSD.n, SSD.n * (double)ESTRIDE / 1e9 / std::max(1e-9, SSD.busy));
     }
+    ssd_stop();
     if (CX_WORKERS) {
         CX_COPIER_STOP = true;
         if (CX_COPIER.joinable()) CX_COPIER.join();

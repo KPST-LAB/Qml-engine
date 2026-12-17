@@ -113,3 +113,63 @@ __device__ __forceinline__ float2 qml_dk_fp4x2_f(uint32_t v)
     const uint32_t b = qml_dk_fp4x2_bits(v);
     return __half22float2(*(const __half2 *)&b);
 }
+
+//------------------------------------------------------------
+//Func : qml_dk_mbar_init
+//a shared-memory mbarrier for count arrivals (thread 0 before the block's first wait; qml_dk_mbar_fence after the inits)
+//  in: b — the barrier (8 bytes of shared memory); count
+// out: none
+//------------------------------------------------------------
+__device__ __forceinline__ void qml_dk_mbar_init(uint64_t * b, uint32_t count)
+{
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(static_cast<uint32_t>(__cvta_generic_to_shared(b))), "r"(count));
+}
+
+//------------------------------------------------------------
+//Func : qml_dk_mbar_fence
+//makes the mbarrier inits visible to the bulk copies (after qml_dk_mbar_init, before the first qml_dk_bulk_load)
+//  in: none
+// out: none
+//------------------------------------------------------------
+__device__ __forceinline__ void qml_dk_mbar_fence()
+{
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+}
+
+//------------------------------------------------------------
+//Func : qml_dk_bulk_load
+//one arrival on b that expects bytes, then a bulk copy of bytes from global memory into shared memory that completes them
+//(dst and src 16-byte aligned, bytes a multiple of 16)
+//  in: dst — shared memory; src — global memory; bytes; b — the barrier
+// out: none
+//------------------------------------------------------------
+__device__ __forceinline__ void qml_dk_bulk_load(void * dst, const void * src, uint32_t bytes, uint64_t * b)
+{
+    const uint32_t bs = static_cast<uint32_t>(__cvta_generic_to_shared(b));
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bs), "r"(bytes) : "memory");
+    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                 ::"r"(static_cast<uint32_t>(__cvta_generic_to_shared(dst))), "l"(src), "r"(bytes), "r"(bs) : "memory");
+}
+
+//------------------------------------------------------------
+//Func : qml_dk_mbar_wait
+//waits until the barrier's phase of the given parity is complete (the bulk copies of qml_dk_bulk_load arrived)
+//  in: b; parity — 0 for the first use of the barrier, then 1, 0, ...
+// out: none
+//------------------------------------------------------------
+__device__ __forceinline__ void qml_dk_mbar_wait(uint64_t * b, uint32_t parity)
+{
+    asm volatile("{\n .reg .pred p;\n W: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra W;\n}"
+                 ::"r"(static_cast<uint32_t>(__cvta_generic_to_shared(b))), "r"(parity) : "memory");
+}
+
+//------------------------------------------------------------
+//Func : qml_dk_mbar_arrive
+//one arrival on the barrier without bytes (a slot of the phase that has no copy)
+//  in: b — the barrier
+// out: none
+//------------------------------------------------------------
+__device__ __forceinline__ void qml_dk_mbar_arrive(uint64_t * b)
+{
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(static_cast<uint32_t>(__cvta_generic_to_shared(b))) : "memory");
+}
