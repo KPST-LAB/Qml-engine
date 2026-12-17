@@ -127,6 +127,15 @@ typedef struct
     // caller makes the calls one by one). NULL entries: the kind has none
     int             (*dense_set_supported)(const qml_tensor_dense_call_t * c, uint32_t n);
     qml_tensor_status_t (*dense_set)(const qml_tensor_dense_call_t * c, uint32_t n, cudaStream_t st);
+    // values of the build's device (its folder src/device/sm<QML_SM>/) that the shared code reads instead of the compute
+    // capability. mhc_dot_warps: warps a block of a decode step's gated hyper-connection dot (g_dot_k, up to 8 rows), 0: as many
+    // as hold the outputs in the fewest blocks. mhc_q8r: 1 = a GGUF file's gated hyper-connection Q8_0 weights stay Q8_0 rows
+    // (QML_TENSOR_T_Q8_0R). moe_down_pipe: 1 = a decode step's token-major expert down by down_pipe_k (GPUs of few SMs).
+    // host_shared: 1 = the GPU shares its memory with the CPU (the runner makes no expert cache and lends it no buffers)
+    uint32_t        mhc_dot_warps;
+    int             mhc_q8r;
+    int             moe_down_pipe;
+    int             host_shared;
 } qml_device_ops_t;
 
 //------------------------------------------------------------
@@ -160,6 +169,16 @@ const qml_device_ops_t * sm90_ops(void);
 // out: the set, NULL in a build without sm_89
 //------------------------------------------------------------
 const qml_device_ops_t * sm89_ops(void);
+
+//------------------------------------------------------------
+//Func : sm86_ops, sm87_ops, sm110_ops
+//the sets of the targets without kernels of their own: their kind's set with the target's values (device/sm86, sm87, sm110)
+//  in: none
+// out: the set
+//------------------------------------------------------------
+const qml_device_ops_t * sm86_ops(void);
+const qml_device_ops_t * sm87_ops(void);
+const qml_device_ops_t * sm110_ops(void);
 
 #ifdef __cplusplus
 }

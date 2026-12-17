@@ -18,7 +18,7 @@ message(STATUS "qml_device: ${QML_SM_DIR} for sm_${CMAKE_CUDA_ARCHITECTURES}, ki
 add_library(qml_device_obj OBJECT qml_device.cpp)
 target_include_directories(qml_device_obj PUBLIC ${PROJECT_SOURCE_DIR})
 target_link_libraries(qml_device_obj PUBLIC qml_attention_obj qml_tensor_obj qml_common_obj CUDA::cudart CUDA::cuda_driver)
-target_compile_definitions(qml_device_obj PRIVATE QML_DEVICE_KIND_${QML_SM_KIND})   # qml_device.cpp: the one kind's ops
+target_compile_definitions(qml_device_obj PRIVATE QML_DEVICE_DIR_${QML_SM_DIR})   # qml_device.cpp: the one folder's ops
 set(QML_DEVICE_KIND_OBJECTS $<TARGET_OBJECTS:qml_device_kind>)
 add_library(qml_device SHARED ${QML_DEVICE_KIND_OBJECTS})
 target_link_libraries(qml_device PUBLIC qml_device_obj qml_attention qml_tensor qml_common)

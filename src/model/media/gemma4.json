@@ -1,0 +1,12 @@
+{
+  "media": "gemma4",
+  "note": "Gemma 4 (Gemma4Processor of the model's processor_config.json): an image as its rows between the image marks; a video as up to 32 frames, each at most 70 rows of the video token between the image marks after its time \"MM:SS \", the frames joined by a space. No audio encoder on the 31B and 26B models (E2B, E4B and 12B have one: not read by this engine yet).",
+  "match": { "projector": ["gemma4v"] },
+  "image": { "encoder": "gemma4v" },
+  "video": {
+    "encoder": "gemma4v",
+    "frames_max": 32,
+    "rows_max": 70,
+    "layout": { "wrap": false, "frame_text": "{mm}:{ss} ", "join": " ", "pad": "<|video|>" }
+  }
+}

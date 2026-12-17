@@ -2160,19 +2160,12 @@ template <int T, int R, uint32_t KW, bool CPU> void launch_down_k(const qml_tens
 //------------------------------------------------------------
 //Func : down_pipe_ok
 //  in: p; cpu — the call has CPU pairs
-// out: SMs of the device when down_pipe_k takes the call (compute capability 11.x: Jetson AGX Thor, 20 SMs, expert block of
-//      Qwen4 Q8_0 156.7 -> 135.7 us), else 0
+// out: the device's SMs when down_pipe_k takes the call (p.down_pipe_sms, the device's value: Jetson AGX Thor, 20 SMs, expert
+//      block of Qwen4 Q8_0 156.7 -> 135.7 us), else 0
 //------------------------------------------------------------
 uint32_t down_pipe_ok(const qml_tensor_moe_dec_t & p, bool cpu)
 {
-    const uint32_t sms = qml_tensor_per_device<uint32_t>([] {
-        int dev = 0, major = 0, n = 0;
-        return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major == 11 &&
-                       cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0
-                   ? QML_CAST(uint32_t, n)
-                   : 0u;
-    });
-    return !cpu && p.F == 512 && p.top_k == 8 && p.E % 64 == 0 && !p.down_b && !p.exp_out_norm && p.down_nb1 % 16 == 0 ? sms : 0u;
+    return !cpu && p.F == 512 && p.top_k == 8 && p.E % 64 == 0 && !p.down_b && !p.exp_out_norm && p.down_nb1 % 16 == 0 ? p.down_pipe_sms : 0u;
 }
 
 //------------------------------------------------------------

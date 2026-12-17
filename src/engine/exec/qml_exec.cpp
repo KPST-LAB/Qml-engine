@@ -20,6 +20,7 @@
 #include "engine/exec/qml_exec.h"
 #include "model/yarn/qml_rope_yarn.h"
 #include "tensor/qml_gpu.h"
+#include "device/qml_device.h"
 #include "common/qml_env.h"
 #include "model/qml_model_load.h"
 #include "model/qml_model_spec.h"
@@ -1397,12 +1398,11 @@ void wconv_plan(qml_exec * x, const qml_model_base_t * mb, std::vector<uint32_t>
     x->wconv.clear();
     if (!x->spec || x->spec->mhc != QML_SPEC_MHC_GATED)
         return;
-    // compute capability 8.x (RTX 4090, RTX A6000) and 11.x (Jetson AGX Thor): the hyper-connections' Q8_0 weights as QML_TENSOR_T_Q8_0R rows, which the
+    // devices whose set says mhc_q8r (sm89 kind, Jetson AGX Thor): the hyper-connections' Q8_0 weights as QML_TENSOR_T_Q8_0R rows, which the
     // route reads as the bf16 values the conversion would give (half the bytes: RTX 4090 Qwen4 Q8_0 site 6.85 + 6.55 -> 5.20 +
     // 5.14 us; 328 MB less device memory)
-    int major = 0;
-    const bool q8r = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, QML_CAST(int, x->be->device_index)) == cudaSuccess &&
-                     (major == 8 || major == 11);
+    const qml_device_ops_t * ops = qml_device_ops(QML_CAST(int, x->be->device_index));
+    const bool q8r = ops && ops->mhc_q8r;                    // the device's value (RTX 4090, RTX A6000, Jetson AGX Orin and Thor)
     for (uint32_t i = 0; i < mb->n_tensors; i++)
     {
         const qml_tensor_desc_t & d = mb->tensors[i];

@@ -211,6 +211,7 @@ struct qml_runner
     float *                      pf_i8d = nullptr, * pf_i8s = nullptr;   // their scales and sums [k_pf_i8_rows][pf_i8_k / 32]
     uint32_t                     pf_i8_k = 0;
     const qml_device_ops_t *    dev = nullptr;           // the device's tensor-core kernel set (device), NULL: none
+    uint32_t                     pipe_sms = 0;            // the device's SMs when its set says moe_down_pipe (down_pipe_k), else 0
     void *                       pf_moe = nullptr;        // its expert block
     // long passes (pf_long): cuDNN attention, the one-call expert
     // block, the router logits as one GEMM
@@ -1357,6 +1358,7 @@ qml_tensor_mhc_t mhc_of(const qml_runner * d, const SITE * t, const qml_runner::
             p.kind = QML_TENSOR_MHC_GATED, p.rank = m.mhc_rank, p.norm_w = QML_PTR_CAST(const float *, t->norm.data);
             p.w_down = t->down.data, p.w_up = t->up.data, p.w_inj = t->inj.data, p.ws = b.ws, p.w_pre = nullptr;
             p.dense = d->pf_hc, p.w_type = t->down.type, p.w_bf = d->hc_wbf;
+            p.dot_warps = d->dev ? d->dev->mhc_dot_warps : 0;
         }
     }
     return p;
@@ -1880,7 +1882,7 @@ void graphs_drop(qml_runner * d)
 //row; one table [layers][experts], one LRU order (a layer whose routing spreads more takes more slots; RTX 4090
 //Qwen3.5-35B-A3B Q8_0, 110 slots a layer: decode 14.70 -> 12.91 ms/token, 8 users 157 -> 189 tok/s against slots of each
 //layer's own). Table and slot keys -1 (no expert cached), stamps 0
-//A GPU that shares its memory with the CPU (cudaDevAttrIntegrated: Jetson AGX Orin) gets no cache: the host arena is the
+//A GPU that shares its memory with the CPU (the device's host_shared: Jetson AGX Orin, Thor) gets no cache: the host arena is the
 //same DRAM and the GPU reads it as fast as its own allocations (Orin 163 vs 165 GB/s), so a copy into the cache only reads
 //and writes it once more (89 GB/s). The experts are read in place, as when no slot fits (Qwen4-35B-A3B UD-Q4_K_XL, Orin
 //32 GB: decode 25.6 -> 33.8 tok/s, the same answers)
@@ -1892,8 +1894,7 @@ bool xcache_open(qml_runner * d)
     const qml_runner_model_t & m = d->m;
     if (!m.expert_keep_bytes || !m.n_expert)
         return true;
-    int dev = 0, integrated = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess && integrated)
+    if (d->dev && d->dev->host_shared)                      // the device's value (Jetson AGX Orin, Thor)
     {
         qml_log(QML_LOG_INFO, "runner", "--expert-host: the GPU shares memory with the CPU; no expert cache, experts read in host memory");
         return true;
@@ -2205,6 +2206,7 @@ qml_tensor_status_t g4_moe_dec(qml_runner * d, const qml_runner_layer_t & y, uin
     xcache_set(d, l, e);
     e.exp_scale = has(y.down_exps_s) ? QML_PTR_CAST(const float *, y.down_exps_s.data) : nullptr;
     e.n_expert_groups = m.n_expert_groups, e.n_group_used = m.n_group_used;
+    e.down_pipe_sms = d->pipe_sms;
     return qml_tensor_moe_decode(&e, d->st);
 }
 
@@ -2453,7 +2455,9 @@ bool copy_open(qml_runner * d)
 //------------------------------------------------------------
 qml_tensor_status_t moe_dec(qml_runner * d, const qml_tensor_moe_dec_t & e)
 {
-    return d->cp_st && e.cache_slot ? qml_tensor_moe_decode_split(&e, d->st, d->cp_st, d->cp_fork, d->cp_join) : qml_tensor_moe_decode(&e, d->st);
+    qml_tensor_moe_dec_t c = e;
+    c.down_pipe_sms = d->pipe_sms;                                   // the device's value (down_pipe_k)
+    return d->cp_st && c.cache_slot ? qml_tensor_moe_decode_split(&c, d->st, d->cp_st, d->cp_fork, d->cp_join) : qml_tensor_moe_decode(&c, d->st);
 }
 
 //------------------------------------------------------------
@@ -3965,6 +3969,9 @@ qml_status_t qml_runner_create(const qml_runner_model_t * m, uint32_t max_seqs, 
     int dev = 0;
     if (cudaGetDevice(&dev) == cudaSuccess)
         d->dev = qml_device_ops(dev);
+    int sms = 0;
+    if (d->dev && d->dev->moe_down_pipe && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0)
+        d->pipe_sms = QML_CAST(uint32_t, sms);
     if (m->kv_dtype == QML_DTYPE_I8)
     {
         // rows of codes and scales: the device kind's decode kernel must take them (asked with the first layer's call)
@@ -4350,11 +4357,7 @@ qml_status_t qml_runner_create(const qml_runner_model_t * m, uint32_t max_seqs, 
         // rows; the cache's tables and the vision lending not counted)
         // (not on a GPU that shares memory with the CPU: it makes no cache to lend to, xcache_open)
         bool lend = m->expert_lend_pass == 1;
-        int dev_i = 0, integrated = 0;
-        if (cudaGetDevice(&dev_i) == cudaSuccess)
-            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev_i);
-        cudaGetLastError();
-        if (m->expert_lend_pass == 2 && !m->expert_ram_slots && !integrated)
+        if (m->expert_lend_pass == 2 && !m->expert_ram_slots && !(d->dev && d->dev->host_shared))
         {
             uint64_t one = 0, n_moe = 0;
             for (const qml_runner_layer_t & y : d->layers)
@@ -7008,6 +7011,7 @@ qml_tensor_status_t ffn_moe_pass(pass_t & c, uint32_t l)
             // the expert-major matmuls on the device set's grouped int8 kernel where it has one
             e.i8_group_supported = d->dev->i8_group_supported, e.i8_group_gemm = d->dev->i8_group_gemm;
             e.logits = lg ? d->pf_lg + QML_CAST(size_t, off) * m.n_expert : nullptr;
+            e.down_pipe_sms = d->pipe_sms;
             if ((r = qml_tensor_moe_decode(&e, d->st)) != QML_TENSOR_OK)
                 return pf_fail(d, __LINE__, r);
         }

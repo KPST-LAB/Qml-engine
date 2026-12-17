@@ -16,22 +16,25 @@ const int k_max_devices = 16;
 
 //------------------------------------------------------------
 //Func : pick
-//the build's one kind (QML_SM -> QML_DEVICE_KIND_<kind>, src/device/CMakeLists.txt) when the device is of its generation
+//the build's one device folder (QML_SM -> QML_DEVICE_DIR_sm<QML_SM>, src/device/CMakeLists.txt) when the device is of its target
 //  in: major, minor
 // out: its set, or NULL (a GPU of another generation: this build does not run on it)
 //------------------------------------------------------------
 const qml_device_ops_t * pick(int major, int minor)
 {
-#if defined(QML_DEVICE_KIND_sm100)
-    // B200, B300 data center Blackwell (sm_100a); Jetson AGX Thor (sm_110a)
-    return major == 10 || (major == 11 && minor == 0) ? sm100_ops() : nullptr;
-#elif defined(QML_DEVICE_KIND_sm90)
-    return major == 9 && minor == 0 ? sm90_ops() : nullptr;   // H100, H200 (sm_90a)
-#elif defined(QML_DEVICE_KIND_sm89)
-    // RTX 4090 (sm_89); RTX A6000, RTX 3090 (sm_86); Jetson AGX Orin (sm_87): the same int8 mma.sync, ldmatrix and cp.async,
-    // 99 KB of shared memory per block
-    return major == 8 && (minor == 9 || minor == 6 || minor == 7) ? sm89_ops() : nullptr;
-#elif defined(QML_DEVICE_KIND_sm61)
+#if defined(QML_DEVICE_DIR_sm100)
+    return major == 10 ? sm100_ops() : nullptr;                 // B200, B300 data center Blackwell (sm_100a)
+#elif defined(QML_DEVICE_DIR_sm110)
+    return major == 11 && minor == 0 ? sm110_ops() : nullptr;   // Jetson AGX Thor (sm_110a)
+#elif defined(QML_DEVICE_DIR_sm90)
+    return major == 9 && minor == 0 ? sm90_ops() : nullptr;     // H100, H200 (sm_90a)
+#elif defined(QML_DEVICE_DIR_sm89)
+    return major == 8 && minor == 9 ? sm89_ops() : nullptr;     // RTX 4090, RTX 40 series (sm_89)
+#elif defined(QML_DEVICE_DIR_sm86)
+    return major == 8 && minor == 6 ? sm86_ops() : nullptr;     // RTX A6000, RTX 30 series (sm_86)
+#elif defined(QML_DEVICE_DIR_sm87)
+    return major == 8 && minor == 7 ? sm87_ops() : nullptr;     // Jetson AGX Orin (sm_87)
+#elif defined(QML_DEVICE_DIR_sm61)
     return major == 6 && minor == 1 ? sm61_ops() : nullptr;   // TITAN Xp, GTX 10x0 (sm_61)
 #else
 #error "qml_device: no device kind (QML_SM in src/CMakeLists.txt)"

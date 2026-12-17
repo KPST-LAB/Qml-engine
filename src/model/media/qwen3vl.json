@@ -1,0 +1,12 @@
+{
+  "media": "qwen3vl",
+  "note": "Qwen3-VL / Qwen3.5 (the HF Qwen3-VL processor): a video as frame pairs the encoder merges, each pair's rows of <|video_pad|> between the vision marks after its time \"<1.5 seconds>\", the whole between the vision marks. The number of frames and their size follow qml_serve --video-fps / --video-max-frames (0 here).",
+  "match": { "projector": ["qwen3vl_merger"] },
+  "image": { "encoder": "qwen3vl_merger" },
+  "video": {
+    "encoder": "qwen3vl_merger",
+    "frames_max": 0,
+    "rows_max": 0,
+    "layout": { "wrap": true, "frame_text": "<{s1} seconds>", "join": "", "pad": "<|video_pad|>" }
+  }
+}

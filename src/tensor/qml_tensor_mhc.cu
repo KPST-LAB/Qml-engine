@@ -1386,26 +1386,6 @@ __global__ void __launch_bounds__(NT) q8r_bf_k(const uint8_t * w, uint32_t K, si
 }
 
 //------------------------------------------------------------
-//Func : dot_warps
-//  in: none (the current device)
-// out: warps a block of a decode step's g_dot_k (up to 8 rows), 0: as many as hold the outputs in the fewest blocks. Same
-//      products per warp, the same bits.
-//      compute capability 8.x (RTX 4090, RTX A6000): 3 (192 blocks at 260 outputs rather than 64 of 9 warps: the 128 SMs all
-//      read; RTX 4090 Qwen4 site W_down + W_inj Q8_0R 6.05 -> 5.20 us)
-//      11.x (Jetson AGX Thor): 6, with W_up pulled into L2 by g_dot_k (Qwen4 site Q8_0R 34.0 -> 31.4 us)
-//------------------------------------------------------------
-uint32_t dot_warps()
-{
-    static const uint32_t w = [] {
-        int dev = 0, major = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        return major == 8 ? 3u : major == 11 ? 6u : 0u;
-    }();
-    return w;
-}
-
-//------------------------------------------------------------
 //Func : g_fused_ok
 //  in: p — a gated site
 // out: true when the tensor-core read (g_dot_k, g_rz_k, g_up_k) takes the site (any rows: 64-row groups past 64)
@@ -1463,7 +1443,7 @@ qml_tensor_status_t g_route(const qml_tensor_mhc_t * p, cudaStream_t st)
         // warps; 3 blocks of 8 put 384 blocks a 32-row site on the device, past one wave of 2 blocks an SM: 14.6 -> 13.4 us)
         const uint32_t T = (O + 15) / 16, TB = (T + k_dw_max - 1) / k_dw_max, TW = std::max(k_dw, (T + TB - 1) / TB);
         const uint32_t S = p->rows;
-        const uint32_t dw = S <= 8 ? dot_warps() : 0;           // smaller blocks of g_dot_k (dot_warps)
+        const uint32_t dw = S <= 8 ? p->dot_warps : 0;          // smaller blocks of g_dot_k (the device's value)
         const dim3 gt(dw ? (T + dw - 1) / dw : TB, n * (E / k_ch), RG);
         // mix_coef: only where g_dot_k reads the streams (up to 64 rows, fp32 streams, 16-byte pieces)
         if (p->mix_coef && (RG > 1 || p->x_type != QML_TENSOR_T_F32 || !p->mix_h || !p->mix_a || !p->x_out || p->x_out == p->x || E % 4 || p->mix_h_rs % 4 ||

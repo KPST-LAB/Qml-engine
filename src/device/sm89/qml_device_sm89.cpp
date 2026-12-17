@@ -17,7 +17,11 @@ char g_moe_handle;      // the expert block's handle: there is no state to keep
 
 const qml_device_ops_t k_set = { "sm89 mma.sync", sm89_moe_create, sm89_moe_destroy, sm89_moe_supported, sm89_moe_ffn,
                                   sm89_attn_supported, sm89_attn_ws_bytes, sm89_attn, sm89_i8_supported, sm89_i8_rows, sm89_i8_gemm,
-                                  sm89_i8_group_supported, sm89_i8_group_gemm, sm89_attn_dev_supported, sm89_attn_dev_ws_bytes, sm89_attn_dev };
+                                  sm89_i8_group_supported, sm89_i8_group_gemm, sm89_attn_dev_supported, sm89_attn_dev_ws_bytes, sm89_attn_dev,
+                                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                  3,      // mhc_dot_warps: 192 blocks at 260 outputs (RTX 4090 Qwen4 site 6.05 -> 5.20 us)
+                                  1,      // mhc_q8r: Q8_0 rows read as they are (RTX 4090 site 6.85 + 6.55 -> 5.20 + 5.14 us)
+                                  0, 0 };
 }   // namespace
 
 //------------------------------------------------------------

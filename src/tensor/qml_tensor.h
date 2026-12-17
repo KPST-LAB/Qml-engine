@@ -497,6 +497,9 @@ typedef struct
     // BF16 as above). A route of up to 64 rows reads them as they are; one of more rows first writes their bf16 values to
     // w_bf ([(2 rank + n) n E] bf16, 16-byte aligned: W_down, W_inj, W_up) and reads those (the same bits as bf16 weights)
     void *        w_bf;
+    // gated kind, routes of up to 8 rows: warps a block of g_dot_k (the device's qml_device_ops_t.mhc_dot_warps), 0: as many as
+    // hold the outputs in the fewest blocks. The same products per warp, the same bits
+    uint32_t      dot_warps;
 } qml_tensor_mhc_t;
 
 #define QML_TENSOR_MHC_GATED 1u
@@ -1503,6 +1506,8 @@ typedef struct
     // and up sums of an expert times its own before the activation; the down part is the caller's exp_scale (the routing
     // weights). Not with cpu_job or the grouped int8 matmuls
     const float *   exp_gscale;
+    // the device's SMs when it takes a token-major down by down_pipe_k (qml_device_ops_t.moe_down_pipe: GPUs of few SMs), 0: not
+    uint32_t        down_pipe_sms;
 } qml_tensor_moe_dec_t;
 
 #define QML_TENSOR_MOE_PEER_WORDS 16   // qml_tensor_moe_dec_t.peer_board: its words
