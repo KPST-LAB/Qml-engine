@@ -147,7 +147,7 @@ detected, deleting a session deletes its key, and access, keys and tool calls go
 ## 7. Build and run
 
 ```
-cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQML_SM=90   # 86, 87, 89, 90 or 100 (section 3)
+cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQML_SM=90   # 86, 87, 89, 90, 100 or 110 (section 3)
 cmake --build build
 hf download CompendiumLabs/bge-m3-gguf bge-m3-f16.gguf --local-dir models   # embedding model for RIG
 mkdir -p store

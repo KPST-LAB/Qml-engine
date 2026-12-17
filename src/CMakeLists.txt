@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 cmake_minimum_required(VERSION 3.22)
-project(qml_engine VERSION 0.1.0 LANGUAGES C CXX)   # 0.1.0: the restructured tree
+project(qml_engine VERSION 0.1.1 LANGUAGES C CXX)   # 0.1.1: one device folder per GPU target
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
