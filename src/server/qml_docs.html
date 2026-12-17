@@ -1,0 +1,355 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Copyright (c) 2026 Korea Platform Service Technology Co., Inc. -->
+<!-- server/qml_docs.html — GET /docs: the engine's own API reference for GET /openapi.json. Everything is in this file
+     (no CDN, no font or script from elsewhere): it opens on a closed network. Built into qml_serve by CMake. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QML API</title>
+<style>
+:root { --bg: #ffffff; --fg: #1d2330; --muted: #5c6577; --line: #dde2ea; --side: #f5f7fa; --code: #f1f3f7; --accent: #1f5fbf;
+        --get: #1d7f4e; --post: #1f5fbf; --put: #9a6400; --patch: #7a4fb8; --delete: #b3261e; --ok: #1d7f4e; --warn: #9a6400; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #14171c; --fg: #e3e7ee; --muted: #9aa3b2; --line: #2b313b; --side: #1a1e25; --code: #222833; --accent: #6ea8ff;
+          --get: #4cc38a; --post: #6ea8ff; --put: #e0a83a; --patch: #b392f0; --delete: #ff7b72; --ok: #4cc38a; --warn: #e0a83a; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+code, pre, textarea, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 12.5px; }
+header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+header h1 { font-size: 16px; margin: 0 8px 0 0; }
+header .ver { color: var(--muted); font-size: 12px; }
+header input[type=search] { flex: 1 1 220px; min-width: 160px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); color: var(--fg); }
+header label { color: var(--muted); font-size: 13px; white-space: nowrap; }
+button { cursor: pointer; border: 1px solid var(--line); background: var(--side); color: var(--fg); border-radius: 6px; padding: 5px 10px; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+#wrap { display: flex; min-height: calc(100vh - 52px); }
+nav { width: 320px; flex: 0 0 320px; border-right: 1px solid var(--line); background: var(--side); overflow-y: auto; max-height: calc(100vh - 52px);
+  position: sticky; top: 0; padding: 8px 0; }
+nav h3 { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 14px 14px 4px; }
+nav a { display: flex; gap: 8px; padding: 3px 14px; color: var(--fg); text-decoration: none; font-size: 12.5px; align-items: baseline; }
+nav a:hover, nav a.on { background: var(--code); }
+nav a .p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m { font-weight: 700; font-size: 10.5px; width: 46px; flex: 0 0 46px; text-transform: uppercase; }
+.m.get { color: var(--get); } .m.post { color: var(--post); } .m.put { color: var(--put); } .m.patch { color: var(--patch); } .m.delete { color: var(--delete); }
+main { flex: 1; min-width: 0; padding: 18px 28px 60px; max-width: 1100px; }
+h2 { font-size: 20px; margin: 0 0 6px; word-break: break-all; }
+h4 { font-size: 13px; margin: 22px 0 6px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.badge { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted); margin-left: 6px; vertical-align: 2px; }
+.badge.implemented { color: var(--ok); border-color: var(--ok); } .badge.defined, .badge.planned { color: var(--warn); border-color: var(--warn); }
+.md p { margin: 6px 0; } .md code { background: var(--code); padding: 1px 4px; border-radius: 4px; }
+.md table, table.t { border-collapse: collapse; margin: 8px 0; width: 100%; font-size: 13px; }
+.md th, .md td, table.t th, table.t td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
+.md th, table.t th { background: var(--side); }
+pre { background: var(--code); padding: 10px; border-radius: 6px; overflow: auto; max-height: 420px; margin: 6px 0; white-space: pre-wrap; word-break: break-word; }
+.schema { border-left: 2px solid var(--line); margin: 4px 0 4px 2px; padding-left: 10px; }
+.prop { margin: 3px 0; }
+.prop .n { font-family: ui-monospace, Menlo, monospace; font-weight: 600; }
+.prop .ty { color: var(--muted); font-size: 12px; margin-left: 6px; }
+.prop .req { color: var(--delete); font-size: 11px; margin-left: 4px; }
+.prop .d { color: var(--muted); font-size: 12.5px; }
+details > summary { cursor: pointer; color: var(--accent); font-size: 12.5px; }
+.resp { margin: 8px 0; padding: 6px 0; border-top: 1px dashed var(--line); }
+.code200 { color: var(--ok); font-weight: 700; } .codeErr { color: var(--delete); font-weight: 700; }
+#try { border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-top: 18px; }
+#try input, #try textarea, #cfg input { width: 100%; padding: 5px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--fg); }
+#try textarea { min-height: 160px; }
+.row { display: grid; grid-template-columns: 160px 1fr; gap: 6px 10px; align-items: center; margin: 4px 0; }
+#cfg { display: none; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--side); }
+#cfg.open { display: block; }
+.muted { color: var(--muted); }
+@media (max-width: 760px) { #wrap { display: block; } nav { width: auto; position: static; max-height: 40vh; } main { padding: 14px 16px 40px; } .row { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>QML API</h1><span class="ver" id="ver"></span>
+  <input type="search" id="q" placeholder="Search paths and summaries">
+  <label><input type="checkbox" id="qmlOnly"> QML only</label>
+  <button id="cfgBtn">Credentials</button>
+  <a href="openapi.yaml" download class="muted">openapi.yaml</a> <a href="openapi.json" class="muted">openapi.json</a>
+</header>
+<div id="cfg">
+  <div class="muted" style="margin-bottom:6px">Kept in this browser only (localStorage). Sent with "Try it" as the request headers.</div>
+  <div class="row"><label>Authorization key</label><input id="c_key" type="password" autocomplete="off" placeholder="API key or JWT"></div>
+  <div class="row"><label>X-QML-User</label><input id="c_user"></div>
+  <div class="row"><label>X-QML-Tenant</label><input id="c_tenant" placeholder="default"></div>
+  <div class="row"><label>X-QML-Agent</label><input id="c_agent"></div>
+  <div class="row"><label>X-QML-Role</label><input id="c_role" placeholder="user"></div>
+</div>
+<div id="wrap"><nav id="nav"></nav><main id="main"><p class="muted">Loading openapi.json…</p></main></div>
+<script>
+"use strict";
+let spec = null, ops = [], cur = null;
+const OTHER = { openai: "OpenAI-compatible", compat: "llama.cpp-compatible" };   // not the QML API: listed after it, hidden by "QML only"
+const $ = (id) => document.getElementById(id);
+
+//Func : esc — in: s; out: s as HTML text
+function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+
+//Func : inline — in: s (escaped); out: s with `code` and **bold**
+function inline(s) { return s.replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>"); }
+
+//Func : md — in: text (Markdown: paragraphs, - lists, | tables |, `code`, **bold**); out: HTML
+function md(text) {
+  if (!text) return "";
+  const lines = esc(text).split("\n"), out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const l = lines[i];
+    if (/^\s*\|/.test(l)) {
+      const rows = [];
+      while (i < lines.length && /^\s*\|/.test(lines[i])) rows.push(lines[i++]);
+      const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
+      let h = "<table><tr>" + cells(rows[0]).map((c) => "<th>" + c + "</th>").join("") + "</tr>";
+      for (const r of rows.slice(1)) if (!/^\s*\|[\s|:-]+\|\s*$/.test(r)) h += "<tr>" + cells(r).map((c) => "<td>" + c + "</td>").join("") + "</tr>";
+      out.push(h + "</table>");
+      continue;
+    }
+    if (/^\s*- /.test(l)) {
+      let h = "<ul>";
+      while (i < lines.length && (/^\s*- /.test(lines[i]) || (/^\s{2,}\S/.test(lines[i]) && h !== "<ul>"))) {
+        const m = lines[i++];
+        h += /^\s*- /.test(m) ? "<li>" + inline(m.replace(/^\s*- /, "")) : " " + inline(m.trim());
+      }
+      out.push(h + "</ul>");
+      continue;
+    }
+    if (!l.trim()) { i++; continue; }
+    const p = [];
+    while (i < lines.length && lines[i].trim() && !/^\s*(\||- )/.test(lines[i])) p.push(lines[i++].trim());
+    out.push("<p>" + inline(p.join(" ")) + "</p>");
+  }
+  return '<div class="md">' + out.join("") + "</div>";
+}
+
+//Func : deref — in: s — schema or {$ref}; out: the schema it names (one level)
+function deref(s) {
+  let guard = 0;
+  while (s && s.$ref && guard++ < 20) {
+    const parts = s.$ref.replace(/^#\//, "").split("/");
+    let t = spec;
+    for (const p of parts) t = t ? t[p.replace(/~1/g, "/").replace(/~0/g, "~")] : null;
+    s = t ? Object.assign({ __ref: parts[parts.length - 1] }, t) : null;
+  }
+  return s;
+}
+
+//Func : tyOf — in: s — schema; out: a short type label
+function tyOf(s) {
+  s = deref(s) || {};
+  if (s.__ref && !s.type) return s.__ref;
+  if (s.type === "array") return "array of " + tyOf(s.items || {});
+  let t = s.type || (s.oneOf ? "one of" : s.anyOf ? "any of" : s.allOf ? "all of" : s.properties ? "object" : "any");
+  if (s.__ref) t = s.__ref + " (" + t + ")";
+  if (s.format) t += ", " + s.format;
+  if (s.enum) t += ": " + s.enum.map((e) => JSON.stringify(e)).join(" | ");
+  return t;
+}
+
+//Func : schemaHtml — in: s — schema; depth; out: HTML tree of its properties (refs resolved, deep ones folded)
+function schemaHtml(s, depth) {
+  s = deref(s);
+  if (!s || depth > 8) return "";
+  let h = "";
+  const head = (x) => {
+    let r = "";
+    if (x.description) r += '<div class="d">' + md(x.description) + "</div>";
+    if (x.example !== undefined) r += '<div class="d">example: <code>' + esc(JSON.stringify(x.example)) + "</code></div>";
+    if (x.default !== undefined) r += '<div class="d">default: <code>' + esc(JSON.stringify(x.default)) + "</code></div>";
+    return r;
+  };
+  for (const k of ["oneOf", "anyOf", "allOf"]) if (s[k]) h += s[k].map((x, n) => '<div class="prop"><span class="ty">' + k + " " + (n + 1) + ": " + esc(tyOf(x)) + "</span>" + schemaHtml(x, depth + 1) + "</div>").join("");
+  if (s.type === "array" && s.items) { const it = deref(s.items); if (it && (it.properties || it.oneOf || it.allOf)) h += schemaHtml(it, depth + 1); }
+  const req = new Set(s.required || []);
+  for (const [n, p0] of Object.entries(s.properties || {})) {
+    const p = deref(p0) || {}, inner = (p.properties || (p.type === "array" && deref(p.items || {}) && (deref(p.items).properties)) || p.oneOf || p.allOf) ? schemaHtml(p, depth + 1) : "";
+    const st = p["x-qml-status"] || (p0 && p0["x-qml-status"]);
+    h += '<div class="prop"><span class="n">' + esc(n) + '</span><span class="ty">' + esc(tyOf(p0)) + "</span>" + (req.has(n) ? '<span class="req">required</span>' : "") +
+         (st ? '<span class="badge ' + esc(st) + '">' + esc(st) + "</span>" : "") + head(p) +
+         (inner ? (depth >= 2 ? "<details><summary>fields</summary>" + inner + "</details>" : inner) : "") + "</div>";
+  }
+  return h ? '<div class="schema">' + h + "</div>" : "";
+}
+
+//Func : skeleton — in: s — schema; depth; out: an example value (example, default, first enum, or by type)
+function skeleton(s, depth) {
+  s = deref(s) || {};
+  if (s.example !== undefined) return s.example;
+  if (s.default !== undefined) return s.default;
+  if (s.enum) return s.enum[0];
+  if (depth > 4) return null;
+  if (s.oneOf || s.anyOf) return skeleton((s.oneOf || s.anyOf)[0], depth + 1);
+  if (s.allOf) return Object.assign({}, ...s.allOf.map((x) => skeleton(x, depth + 1)).filter((x) => x && typeof x === "object"));
+  if (s.type === "array") return [skeleton(s.items || {}, depth + 1)];
+  if (s.type === "object" || s.properties) {
+    const o = {}, req = new Set(s.required || []);
+    for (const [n, p] of Object.entries(s.properties || {})) if (req.has(n) || depth === 0) o[n] = skeleton(p, depth + 1);
+    return o;
+  }
+  const v = { string: "", integer: 0, number: 0, boolean: false }[s.type];
+  return v === undefined ? null : v;
+}
+
+//Func : build — the operation list from the spec; in: none; out: none (ops filled)
+function build() {
+  const order = (spec.tags || []).map((t) => t.name);
+  ops = [];
+  for (const [path, item] of Object.entries(spec.paths || {}))
+    for (const m of ["get", "post", "put", "patch", "delete"]) {
+      const o = item[m];
+      if (!o) continue;
+      const tag = (o.tags && o.tags[0]) || "other";
+      ops.push({ id: m + " " + path, m, path, o, item, tag, qml: !(tag in OTHER) });
+    }
+  const rank = (t) => (t === "openai" ? 1000 : t in OTHER ? 1001 : order.indexOf(t) < 0 ? 999 : order.indexOf(t));
+  ops.sort((a, b) => rank(a.tag) - rank(b.tag));
+}
+
+//Func : nav — the side list for the search and the QML-only switch; in: none; out: none
+function nav() {
+  const q = $("q").value.trim().toLowerCase(), only = $("qmlOnly").checked;
+  let h = '<a href="#/" class="' + (cur ? "" : "on") + '"><span class="p"><b>Overview</b></span></a>', tag = null;
+  for (const x of ops) {
+    if (only && !x.qml) continue;
+    if (q && !(x.path.toLowerCase().includes(q) || (x.o.summary || "").toLowerCase().includes(q) || x.tag.includes(q))) continue;
+    if (x.tag !== tag) {
+      tag = x.tag;
+      const t = (spec.tags || []).find((y) => y.name === tag);
+      h += "<h3>" + esc(OTHER[tag] || tag) + (t && t.description ? ' <span style="text-transform:none;letter-spacing:0">— ' + esc(t.description) + "</span>" : "") + "</h3>";
+    }
+    h += '<a href="#/op/' + encodeURIComponent(x.id) + '" class="' + (cur === x ? "on" : "") + '" title="' + esc(x.o.summary || "") + '"><span class="m ' + x.m + '">' + x.m + '</span><span class="p">' + esc(x.path) + "</span></a>";
+  }
+  $("nav").innerHTML = h;
+}
+
+//Func : overview — the document's info and its auth schemes; in: none; out: none
+function overview() {
+  let h = "<h2>" + esc(spec.info.title) + "</h2>" + md(spec.info.description || "");
+  const ss = (spec.components || {}).securitySchemes || {};
+  if (Object.keys(ss).length) {
+    h += '<h4>Authentication</h4><table class="t"><tr><th>scheme</th><th>where</th><th>meaning</th></tr>';
+    for (const [n, s] of Object.entries(ss)) h += "<tr><td><code>" + esc(n) + "</code></td><td>" + esc(s.type === "http" ? "Authorization: " + s.scheme : s.in + ": " + s.name) + "</td><td>" + md(s.description || "") + "</td></tr>";
+    h += "</table>";
+  }
+  const n = ops.length, q = ops.filter((x) => x.qml).length;
+  h += '<p class="muted">' + n + " operations: " + q + " QML API, " + (n - q) + " compatible with other servers (OpenAI, llama.cpp).</p>";
+  $("main").innerHTML = h;
+}
+
+//Func : show — one operation; in: x; out: none
+function show(x) {
+  const o = x.o, st = o["x-qml-status"] || x.item["x-qml-status"];
+  const params = [...(x.item.parameters || []), ...(o.parameters || [])].map(deref);
+  let h = '<h2><span class="m ' + x.m + '" style="font-size:14px;margin-right:8px">' + x.m + "</span>" + esc(x.path) +
+          (st ? '<span class="badge ' + esc(st) + '">' + esc(st) + "</span>" : "") + "</h2>";
+  if (o.summary) h += "<div><b>" + esc(o.summary) + "</b></div>";
+  h += md(o.description || "");
+  const sec = o.security !== undefined ? o.security : spec.security;
+  h += '<div class="muted" style="font-size:12.5px">' + (sec && sec.length ? "Authentication: " + esc(sec.map((r) => Object.keys(r).join(" + ")).filter(Boolean).join(" or ")) : "No authentication") + "</div>";
+  if (params.length) {
+    h += '<h4>Parameters</h4><table class="t"><tr><th>name</th><th>in</th><th>type</th><th>description</th></tr>';
+    for (const p of params) h += "<tr><td><code>" + esc(p.name) + "</code>" + (p.required ? ' <span class="req" style="color:var(--delete);font-size:11px">required</span>' : "") + "</td><td>" + esc(p.in) + "</td><td>" + esc(tyOf(p.schema || {})) + "</td><td>" + md(p.description || "") + "</td></tr>";
+    h += "</table>";
+  }
+  const rb = deref(o.requestBody);
+  if (rb && rb.content) {
+    h += "<h4>Request body" + (rb.required ? " (required)" : "") + "</h4>" + md(rb.description || "");
+    for (const [ct, c] of Object.entries(rb.content)) {
+      h += '<div class="muted mono">' + esc(ct) + " — " + esc(tyOf(c.schema || {})) + "</div>" + schemaHtml(c.schema, 0);
+      if (c.example !== undefined) h += "<details><summary>example</summary><pre>" + esc(JSON.stringify(c.example, null, 2)) + "</pre></details>";
+      for (const [en, e] of Object.entries(c.examples || {})) h += "<details><summary>example: " + esc(en) + "</summary><pre>" + esc(JSON.stringify(deref(e).value, null, 2)) + "</pre></details>";
+    }
+  }
+  h += "<h4>Responses</h4>";
+  for (const [code, r0] of Object.entries(o.responses || {})) {
+    const r = deref(r0) || {};
+    h += '<div class="resp"><span class="' + (/^2/.test(code) ? "code200" : "codeErr") + '">' + esc(code) + "</span> " + esc(r.description || "");
+    for (const [ct, c] of Object.entries(r.content || {})) {
+      h += '<div class="muted mono">' + esc(ct) + " — " + esc(tyOf(c.schema || {})) + "</div>";
+      const sh = schemaHtml(c.schema, 1);
+      if (sh) h += "<details><summary>fields</summary>" + sh + "</details>";
+      if (c.example !== undefined) h += "<details><summary>example</summary><pre>" + esc(JSON.stringify(c.example, null, 2)) + "</pre></details>";
+    }
+    h += "</div>";
+  }
+  // try it
+  const json = rb && rb.content && rb.content["application/json"];
+  const body = json ? (json.example !== undefined ? json.example : skeleton(json.schema, 0)) : null;
+  h += '<div id="try"><h4 style="margin-top:0">Try it</h4>';
+  for (const p of params.filter((p) => p.in === "path" || p.in === "query"))
+    h += '<div class="row"><label class="mono">' + esc(p.name) + " (" + esc(p.in) + ')</label><input data-p="' + esc(p.name) + '" data-in="' + esc(p.in) + '" placeholder="' + esc(p.example === undefined ? "" : p.example) + '"></div>';
+  if (rb) h += '<textarea id="tbody">' + esc(body === null ? "" : JSON.stringify(body, null, 2)) + "</textarea>";
+  h += '<div style="margin:8px 0"><button class="primary" id="send">Send</button> <span class="muted" id="tinfo"></span></div><pre id="tout" style="display:none"></pre></div>';
+  $("main").innerHTML = h;
+  $("send").onclick = () => send(x);
+  window.scrollTo(0, 0);
+}
+
+//Func : send — the "Try it" request from this page (same origin); in: x — operation; out: none (result shown)
+async function send(x) {
+  let path = x.path;
+  const qs = new URLSearchParams();
+  for (const el of document.querySelectorAll("#try input[data-p]")) {
+    if (el.dataset.in === "path") path = path.replace("{" + el.dataset.p + "}", encodeURIComponent(el.value));
+    else if (el.value) qs.append(el.dataset.p, el.value);
+  }
+  const url = path.replace(/^\//, "") + (qs.toString() ? "?" + qs : "");
+  const h = {};
+  const c = cfg();
+  if (c.key) h["Authorization"] = "Bearer " + c.key;
+  for (const [k, n] of [["user", "X-QML-User"], ["tenant", "X-QML-Tenant"], ["agent", "X-QML-Agent"], ["role", "X-QML-Role"]]) if (c[k]) h[n] = c[k];
+  const init = { method: x.m.toUpperCase(), headers: h };
+  const tb = $("tbody");
+  if (tb && tb.value.trim()) { init.body = tb.value; h["Content-Type"] = "application/json"; }
+  const out = $("tout"), t0 = performance.now();
+  out.style.display = "block"; out.textContent = "…";
+  try {
+    const r = await fetch(url, init), text = await r.text();
+    $("tinfo").textContent = r.status + " " + r.statusText + " · " + Math.round(performance.now() - t0) + " ms" +
+      (r.headers.get("x-qml-session") ? " · X-QML-Session " + r.headers.get("x-qml-session") : "");
+    try { out.textContent = JSON.stringify(JSON.parse(text), null, 2); } catch (e) { out.textContent = text; }
+  } catch (e) { $("tinfo").textContent = "request failed"; out.textContent = String(e); }
+}
+
+//Func : cfg — in: none; out: the credentials kept in this browser
+function cfg() {
+  const c = {};
+  for (const k of ["key", "user", "tenant", "agent", "role"]) { try { c[k] = localStorage.getItem("qmlapi." + k) || ""; } catch (e) { c[k] = ""; } }
+  return c;
+}
+
+//Func : route — the page for location.hash; in: none; out: none
+function route() {
+  const m = location.hash.match(/^#\/op\/(.+)$/);
+  cur = m ? ops.find((x) => x.id === decodeURIComponent(m[1])) || null : null;
+  nav();
+  if (cur) show(cur); else overview();
+}
+
+(async () => {
+  const c = cfg();
+  for (const k of Object.keys(c)) {
+    const el = $("c_" + k);
+    el.value = c[k];
+    el.oninput = () => { try { localStorage.setItem("qmlapi." + k, el.value); } catch (e) {} };
+  }
+  $("cfgBtn").onclick = () => $("cfg").classList.toggle("open");
+  try { $("qmlOnly").checked = localStorage.getItem("qmlapi.qmlOnly") === "1"; } catch (e) {}
+  $("qmlOnly").onchange = () => { try { localStorage.setItem("qmlapi.qmlOnly", $("qmlOnly").checked ? "1" : "0"); } catch (e) {} nav(); };
+  $("q").oninput = nav;
+  try {
+    const r = await fetch("openapi.json");
+    spec = await r.json();
+  } catch (e) { $("main").innerHTML = "<p>openapi.json could not be read: " + esc(String(e)) + "</p>"; return; }
+  $("ver").textContent = "API version " + (spec.info && spec.info.version) + " · OpenAPI " + spec.openapi;
+  build();
+  window.onhashchange = route;
+  route();
+})();
+</script>
+</body>
+</html>

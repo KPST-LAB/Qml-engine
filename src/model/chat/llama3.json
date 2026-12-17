@@ -1,0 +1,24 @@
+{
+  "format": "llama3",
+  "note": "Llama 3.x: header per role, every content trimmed; tool results as ipython messages; the tool list in the first user turn.",
+  "priority": 10,
+  "match": { "vocab": ["<|start_header_id|>", "<|eot_id|>"] },
+  "kind": "llama3",
+  "turns": {
+    "style": "pieces",
+    "system": { "head": "<|start_header_id|>system<|end_header_id|>\n\n", "tail": "<|eot_id|>" },
+    "user": { "head": "<|start_header_id|>user<|end_header_id|>\n\n", "tail": "<|eot_id|>" },
+    "assistant": { "head": "<|start_header_id|>assistant<|end_header_id|>\n\n", "tail": "<|eot_id|>" },
+    "tool": { "head": "<|start_header_id|>ipython<|end_header_id|>\n\n", "tail": "<|eot_id|>" },
+    "eog": "<|eot_id|>",
+    "trim": "all"
+  },
+  "system_text": "llama3_dates",
+  "date_turn": "llama3",
+  "tools": "llama3_ipython",
+  "calls": "llama3_params",
+  "results": "llama3_ipython",
+  "user_prefix": "llama3",
+  "answer": "llama3_json",
+  "forced_call": "json_params"
+}

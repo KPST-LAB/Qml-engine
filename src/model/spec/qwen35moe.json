@@ -1,0 +1,69 @@
+{
+  "arch": "qwen35moe",
+  "base": "qwen35",
+  "note": "Qwen3.5 MoE: as qwen35 with MoE FFN and a sigmoid-gated shared expert. HF: all experts in one gate_up_proj / down_proj tensor (split per expert as llama.cpp conversion/qwen.py does), shared_expert_gate kept F32. GGUF: a next-token prediction (MTP) layer after the stack (nextn_predict_layers: blk.N with mtp_fc_embd / mtp_fc_hidden / mtp_norm_embd / mtp_norm_hidden / mtp_norm) is kept as layer n_layer; its input is the stack's normed output and the next token's embedding, its own final norm before the shared output layer.",
+  "match": {
+    "gguf": [
+      "qwen35moe"
+    ],
+    "hf": [
+      "Qwen3_5MoeForConditionalGeneration",
+      "Qwen3_5MoeForCausalLM"
+    ]
+  },
+  "exec": {
+    "layer": "std",
+    "act": "silu",
+    "q_gate": true,
+    "qk_norm": true,
+    "ffn_norm_from_post": true,
+    "moe": "always",
+    "shared_expert": "sigmoid_gate",
+    "recurrent": true
+  },
+  "hparams": {
+    "gguf": [
+      {
+        "set": "expert_weights_norm",
+        "value": 1
+      },
+      {
+        "set": "mtp_layers",
+        "key": "{arch}.nextn_predict_layers",
+        "default": 0
+      }
+    ],
+    "hf": [
+      {
+        "set": "n_expert",
+        "key": "num_experts",
+        "default": 0
+      },
+      {
+        "set": "n_expert_used",
+        "key": "num_experts_per_tok",
+        "default": 0
+      },
+      {
+        "set": "n_ff_exp",
+        "key": "moe_intermediate_size",
+        "default": 0
+      },
+      {
+        "set": "expert_weights_norm",
+        "value": 1
+      }
+    ]
+  },
+  "tensors": {
+    "hf_names": {
+      "mlp.shared_expert.gate_proj.weight": "ffn_gate_shexp.weight",
+      "mlp.shared_expert.up_proj.weight": "ffn_up_shexp.weight",
+      "mlp.shared_expert.down_proj.weight": "ffn_down_shexp.weight",
+      "mlp.shared_expert_gate.weight": "ffn_gate_inp_shexp.weight"
+    },
+    "hf_xforms": [
+      "qwen35_linear_attn"
+    ]
+  }
+}

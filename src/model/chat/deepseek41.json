@@ -1,0 +1,24 @@
+{
+  "format": "deepseek41",
+  "note": "DeepSeek-V4.1 (its encoding/encoding.py, thinking_mode thinking by default): the <｜System｜> turn after the BOS (the vocabulary's add_bos), with thinking its reasoning-effort line first (system_text deepseek41: low 50, else 75) even without a system text; <｜User｜> turns; the generation prompt <｜Assistant｜> then <think> (thinking) or </think> (chat) from the template (enable_thinking alias); an answer in history form <｜Assistant｜></think>answer<｜end▁of▁sentence｜> (its reasoning dropped, the template's drop_thinking). Tools (dsml): the request's tools as the \"## Tools\" section after the system text (\"\" when it has none) with one schema line per tool; an assistant turn with calls keeps its reasoning and ends with a <｜DSML｜ calls> block (dsml, also the answer parser and the forced call); tool results in one user turn as <tool_result> blocks (dsml_result).",
+  "priority": 15,
+  "match": { "vocab": ["<｜System｜>", "<｜User｜>", "<｜Assistant｜>"] },
+  "kind": "jinja",
+  "turns": {
+    "style": "pieces",
+    "system": { "head": "<｜System｜>", "tail": "" },
+    "user": { "head": "<｜User｜>", "tail": "" },
+    "assistant": { "head": "<｜Assistant｜></think>", "tail": "<｜end▁of▁sentence｜>" },
+    "generation": "<｜Assistant｜>",
+    "eog": "<｜end▁of▁sentence｜>",
+    "trim": "none"
+  },
+  "system_text": "deepseek41",
+  "date_turn": "none",
+  "tools": "dsml",
+  "calls": "dsml",
+  "results": "dsml_result",
+  "think_from_template": true,
+  "answer": "dsml",
+  "forced_call": "dsml"
+}

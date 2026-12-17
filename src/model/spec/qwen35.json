@@ -1,0 +1,48 @@
+{
+  "arch": "qwen35",
+  "note": "Qwen3.5: gated delta net layers, every full_attention_interval-th layer gated attention, interleaved M-RoPE over part of the head; the NextN (MTP) blocks are not run.",
+  "match": { "gguf": ["qwen35"], "hf": ["Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"] },
+  "exec": { "layer": "std", "act": "silu", "q_gate": true, "qk_norm": true, "ffn_norm_from_post": true, "recurrent": true },
+  "rope": "neox",
+  "hparams": {
+    "gguf": [
+      { "set": "full_attn_interval", "key": "{arch}.full_attention_interval", "default": 4 },
+      { "set": "ssm_d_conv", "key": "{arch}.ssm.conv_kernel", "default": 0 },
+      { "set": "ssm_d_inner", "key": "{arch}.ssm.inner_size", "default": 0 },
+      { "set": "ssm_d_state", "key": "{arch}.ssm.state_size", "default": 0 },
+      { "set": "ssm_dt_rank", "key": "{arch}.ssm.time_step_rank", "default": 0 },
+      { "set": "ssm_n_group", "key": "{arch}.ssm.group_count", "default": 0 },
+      { "set": "n_layer", "key": "{arch}.nextn_predict_layers", "default": 0, "op": "reduce_by" },
+      { "set": "rope_sections", "key": "{arch}.rope.dimension_sections", "op": "array4" }
+    ],
+    "hf": [
+      { "set": "full_attn_interval", "key": "full_attention_interval", "default": 4 },
+      { "set": "ssm_d_conv", "key": "linear_conv_kernel_dim", "default": 4 },
+      { "set": "ssm_d_state", "key": "linear_key_head_dim", "default": 128 },
+      { "set": "ssm_n_group", "key": "linear_num_key_heads", "default": 0 },
+      { "set": "ssm_dt_rank", "key": "linear_num_value_heads", "default": 0 },
+      { "set": "ssm_d_inner", "key": "linear_value_head_dim", "default": 128, "op": "mul:@ssm_dt_rank" },
+      { "set": "rope_freq_base", "scope": "rope_parameters", "key": ["rope_theta", "^rope_theta"], "default": 10000 },
+      { "set": "n_rot", "scope": "rope_parameters", "key": ["partial_rotary_factor", "^partial_rotary_factor"], "default": 0.25, "op": "mul:@head_dim_k" },
+      { "set": "rope_sections", "scope": "rope_parameters", "key": "mrope_section", "default": [11, 11, 10, 0], "op": "array4" },
+      { "set": "norm_eps", "key": "rms_norm_eps", "default": 1e-6 }
+    ]
+  },
+  "tensors": {
+    "hf_names": {
+      "post_attention_layernorm.weight": "post_attention_norm.weight",
+      "linear_attn.in_proj_qkv.weight": "attn_qkv.weight",
+      "linear_attn.in_proj_z.weight": "attn_gate.weight",
+      "linear_attn.in_proj_a.weight": "ssm_alpha.weight",
+      "linear_attn.in_proj_b.weight": "ssm_beta.weight",
+      "linear_attn.A_log": "ssm_a",
+      "linear_attn.dt_bias": "ssm_dt.bias",
+      "linear_attn.conv1d.weight": "ssm_conv1d.weight",
+      "linear_attn.norm.weight": "ssm_norm.weight",
+      "linear_attn.out_proj.weight": "ssm_out.weight"
+    },
+    "norm_add_one": true,
+    "hf_xforms": ["qwen35_linear_attn"]
+  },
+  "tokenizer": { "hf_pre": "qwen35" }
+}

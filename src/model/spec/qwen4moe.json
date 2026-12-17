@@ -1,0 +1,90 @@
+{
+  "arch": "qwen4moe",
+  "base": "qwen35moe",
+  "note": "Qwen4 MoE (Qwen4-35B-A3B): as qwen35moe without the layers' input norms; hc_count residual streams (gated hyper-connections) read before attention and before the FFN and read once more into the final hidden state (no final norm); a per-layer embedding of kind ngram (hashed n-gram tables) on the layers of ple_layer_ids (1-based); a QSA indexer on the attention layers (each query attends to idx_budget tokens of whole groups and the unfinished group, so up to idx_budget + idx_group - 1 tokens it is full attention). The MTP layer (mtp.*) is kept as layer n_layer: its fusion weights, its layer and its final stream read. GGUF (llama.cpp qwen4exp): the qwen4exp hook names its tensors, splits the merged ones (hc_*_down_inject, attn_qkv_gate, ssm_beta_alpha) by rows, puts the n-gram tables (per_layer_token_embd, the split file) on the layer of ple.layers and reads the indexer group from attention.compress_ratios; its hash constants are checked against the seed's.",
+  "match": {
+    "gguf": [
+      "qwen4exp"
+    ],
+    "hf": [
+      "Qwen4MoeForConditionalGeneration",
+      "Qwen4MoeForCausalLM"
+    ]
+  },
+  "exec": {
+    "layer": "std",
+    "act": "silu",
+    "q_gate": true,
+    "qk_norm": true,
+    "moe": "always",
+    "shared_expert": "sigmoid_gate",
+    "recurrent": true,
+    "mhc": "gated"
+  },
+  "hooks": {
+    "gguf": "qwen4exp"
+  },
+  "hparams": {
+    "gguf": [
+      { "set": "mhc_n_stream", "key": "{arch}.hyper_connection.count", "default": 0 },
+      { "set": "mhc_rank", "key": "{arch}.hyper_connection.low_rank", "default": 0 },
+      { "set": "ple_kind", "value": 1 },
+      { "set": "ple_ngram", "key": "{arch}.ple.ngram_size", "default": 0 },
+      { "set": "ple_heads", "key": "{arch}.ple.heads_per_ngram", "default": 0 },
+      { "set": "ple_dim", "key": "{arch}.embedding_length_per_layer_input", "default": 0 },
+      { "set": "ple_conv", "key": "{arch}.ple.conv_kernel", "default": 0 },
+      { "set": "ple_eos", "key": "{arch}.ple.eos_token_id", "default": 0 },
+      { "set": "ple_seed", "value": 1234 },
+      { "set": "ssm_gate_sigmoid", "value": 1 },
+      { "set": "idx_n_head", "key": "{arch}.attention.indexer.head_count", "default": 0 },
+      { "set": "idx_head_dim", "key": "{arch}.attention.indexer.key_length", "default": 0 },
+      { "set": "idx_budget", "key": "{arch}.attention.indexer.top_k", "default": 0 }
+    ],
+    "hf": [
+      { "set": "mhc_n_stream", "key": "hc_count", "default": 0 },
+      { "set": "mhc_rank", "key": "hc_lowrank", "default": 0 },
+      { "set": "ple_kind", "value": 1 },
+      { "set": "ple_ngram", "key": "ngram_size", "default": 0 },
+      { "set": "ple_heads", "key": "heads_per_ngram", "default": 0 },
+      { "set": "ple_vocab_base", "key": "ngram_vocab_size_base", "default": 0 },
+      { "set": "ple_dim", "key": "ple_embed_dim", "default": 0 },
+      { "set": "ple_conv", "key": "ple_conv_kernel_size", "default": 0 },
+      { "set": "ple_eos", "key": "eos_token_id", "default": 0 },
+      { "set": "ple_seed", "key": "seed", "default": 1234 },
+      { "set": "ssm_gate_sigmoid", "value": 1 },
+      { "set": "idx_n_head", "key": "indexer_n_heads", "default": 0 },
+      { "set": "idx_head_dim", "key": "indexer_head_dim", "default": 0 },
+      { "set": "idx_budget", "key": "indexer_budget", "default": 0 },
+      { "set": "idx_group", "key": "indexer_compress_ratio", "default": 0 },
+      { "set": "mtp_layers", "key": "mtp_num_hidden_layers", "default": 0 }
+    ]
+  },
+  "tensors": {
+    "hf_names": {
+      "attn_hyper_connection.hc_norm.weight": "mhc_attn_norm.weight",
+      "attn_hyper_connection.input_mix_weight_down.weight": "mhc_attn_down.weight",
+      "attn_hyper_connection.input_mix_weight_up.weight": "mhc_attn_up.weight",
+      "attn_hyper_connection.block_inject_weight.weight": "mhc_attn_inj.weight",
+      "mlp_hyper_connection.hc_norm.weight": "mhc_ffn_norm.weight",
+      "mlp_hyper_connection.input_mix_weight_down.weight": "mhc_ffn_down.weight",
+      "mlp_hyper_connection.input_mix_weight_up.weight": "mhc_ffn_up.weight",
+      "mlp_hyper_connection.block_inject_weight.weight": "mhc_ffn_inj.weight",
+      "ple.key_proj.weight": "ple_key.weight",
+      "ple.value_proj.weight": "ple_value.weight",
+      "ple.norm_key.weight": "ple_key_norm.weight",
+      "ple.norm_query.weight": "ple_query_norm.weight",
+      "ple.norm_conv.weight": "ple_conv_norm.weight",
+      "ple.conv1d.weight": "ple_conv.weight",
+      "self_attn.indexer.index_qk_proj.weight": "idx_qk.weight",
+      "self_attn.indexer.q_layernorm.weight": "idx_q_norm.weight",
+      "self_attn.indexer.k_layernorm.weight": "idx_k_norm.weight",
+      "fc_embedding.weight": "mtp_fc_embd.weight",
+      "fc_hidden.weight": "mtp_fc_hidden.weight",
+      "pre_fc_norm_embedding.weight": "mtp_norm_embd.weight",
+      "pre_fc_norm_hidden.weight": "mtp_norm_hidden.weight",
+      "hyper_connection_mixer.hc_norm.weight": "mhc_out_norm.weight",
+      "hyper_connection_mixer.input_mix_weight_down.weight": "mhc_out_down.weight",
+      "hyper_connection_mixer.input_mix_weight_up.weight": "mhc_out_up.weight"
+    }
+  }
+}

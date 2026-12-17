@@ -1,0 +1,36 @@
+{
+  "arch": "gpt-oss",
+  "note": "gpt-oss: every 2nd layer full attention with the same RoPE, attention sinks, top-k on the router logits then softmax of those, its own SwiGLU. YaRN with the correction range not rounded (config.json rope_scaling truncate false; the GGUF has no key for it, so yarn_exact is set here).",
+  "match": { "gguf": ["gpt-oss"], "hf": ["GptOssForCausalLM"] },
+  "exec": { "layer": "std", "act": "silu", "moe_act": "oai", "qkv_bias": true, "sinks": true, "ffn_norm_from_post": true, "moe": "always", "swa": true },
+  "rope": "neox",
+  "hparams": {
+    "gguf": [
+      { "set": "swa_pattern", "key": "{arch}.attention.sliding_window_pattern", "default": 2, "zero_unless": "n_swa" },
+      { "set": "rope_freq_base_swa", "key": "{arch}.rope.freq_base_swa", "default": "@rope_freq_base" },
+      { "set": "rope_freq_scale_swa", "copy": "rope_freq_scale" },
+      { "set": "expert_gating", "value": "softmax_weight" },
+      { "set": "yarn_exact", "value": 1 }
+    ],
+    "hf": [
+      { "set": "n_expert", "key": "num_local_experts", "default": 0 },
+      { "set": "n_expert_used", "key": ["num_experts_per_tok", "experts_per_token"], "default": 0 },
+      { "set": "n_ff_exp", "copy": "n_ff" },
+      { "set": "n_swa", "key": "sliding_window", "default": 0 },
+      { "set": "swa_pattern", "value": 2 },
+      { "set": "swa_pattern", "key": "layer_types", "op": "first_index_plus1:full_attention" },
+      { "set": "swa_pattern", "zero_unless": "n_swa" },
+      { "set": "rope_freq_base_swa", "copy": "rope_freq_base" },
+      { "set": "rope_freq_scale_swa", "copy": "rope_freq_scale" },
+      { "set": "expert_gating", "value": "softmax_weight" }
+    ]
+  },
+  "tensors": {
+    "hf_names": {
+      "post_attention_layernorm.weight": "post_attention_norm.weight",
+      "mlp.router.weight": "ffn_gate_inp.weight",
+      "mlp.router.bias": "ffn_gate_inp.bias"
+    }
+  },
+  "tokenizer": { "hf_pre": "gpt-4o" }
+}

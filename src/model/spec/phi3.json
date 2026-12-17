@@ -1,0 +1,24 @@
+{
+  "arch": "phi3",
+  "note": "Phi-3 / Phi-3.5 mini: fused Q | K | V, gate | up in ffn_up, LongRoPE factors (short / long by the slot size against the original context), Q scaled by 1 / sqrt(head_dim) before attention, sliding window off as in llama.cpp. HF: factors and attn_factor from rope_scaling as convert_hf_to_gguf writes them.",
+  "match": { "gguf": ["phi3"], "hf": ["Phi3ForCausalLM"] },
+  "exec": { "layer": "std", "act": "silu" },
+  "rope": "neox",
+  "hparams": {
+    "gguf": [
+      { "set": "n_swa", "value": 0 },
+      { "set": "attn_scale", "default": "@head_dim_k", "op": "inv_sqrt" }
+    ],
+    "hf": [
+      { "set": "n_swa", "value": 0 },
+      { "set": "n_ctx_orig_yarn", "key": ["original_max_position_embeddings", "rope_scaling.original_max_position_embeddings"] },
+      { "set": "yarn_attn_factor", "op": "longrope_attn_factor" },
+      { "set": "attn_scale", "default": "@head_dim_k", "op": "inv_sqrt" }
+    ]
+  },
+  "tensors": {
+    "hf_names": { "mlp.gate_up_proj.weight": "ffn_up.weight" },
+    "hf_xforms": ["longrope_factors"]
+  },
+  "tokenizer": { "hf_vocab": "spm", "hf_pre": "spm" }
+}

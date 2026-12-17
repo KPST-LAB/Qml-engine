@@ -1,0 +1,20 @@
+{
+  "format": "gemma",
+  "note": "Gemma 2 / 3: no system role (the system text opens the first user turn), model role for the assistant; no tool format of its own.",
+  "priority": 30,
+  "match": { "vocab": ["<start_of_turn>", "<end_of_turn>"] },
+  "kind": "gemma",
+  "turns": {
+    "style": "pieces",
+    "system": { "head": "<start_of_turn>user\n", "tail": "\n\n" },
+    "user": { "head": "<start_of_turn>user\n", "tail": "<end_of_turn>\n" },
+    "assistant": { "head": "<start_of_turn>model\n", "tail": "<end_of_turn>\n" },
+    "tool": { "head": "<start_of_turn>user\n", "tail": "<end_of_turn>\n" },
+    "eog": "<end_of_turn>",
+    "trim": "except_system",
+    "system_opens_user": true
+  },
+  "date_turn": "llama3",
+  "results": "user_text",
+  "answer": "none"
+}

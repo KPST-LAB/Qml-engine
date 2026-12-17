@@ -1,0 +1,28 @@
+{
+  "arch": "qwen3next",
+  "base": "qwen35",
+  "note": "Qwen3-Next: as qwen35moe; beta / alpha in one tensor (in_proj_ba), V heads grouped by key head (not reordered as Qwen3.5's), no M-RoPE (rope_sections 0). HF: in_proj_qkvz is [q, k, v, z] per key head, split into attn_qkv (all q, all k, all v) and attn_gate (all z) as llama.cpp conversion/qwen.py Qwen3NextModel does; experts numbered.",
+  "match": { "gguf": ["qwen3next"], "hf": ["Qwen3NextForCausalLM"] },
+  "exec": { "layer": "std", "act": "silu", "q_gate": true, "qk_norm": true, "ffn_norm_from_post": true, "moe": "always", "recurrent": true, "shared_expert": "sigmoid_gate" },
+  "hparams": {
+    "gguf": [ { "set": "expert_weights_norm", "value": 1 } ],
+    "hf": [
+      { "set": "n_expert", "key": "num_experts", "default": 0 },
+      { "set": "n_expert_used", "key": "num_experts_per_tok", "default": 0 },
+      { "set": "n_ff_exp", "key": "moe_intermediate_size", "default": 0 },
+      { "set": "expert_weights_norm", "value": 1 },
+      { "set": "rope_sections", "key": "rope_sections_of_qwen3next", "default": [0, 0, 0, 0], "op": "array4" }
+    ]
+  },
+  "tensors": {
+    "hf_names": {
+      "linear_attn.in_proj_ba.weight": "ssm_ba.weight",
+      "mlp.shared_expert.gate_proj.weight": "ffn_gate_shexp.weight",
+      "mlp.shared_expert.up_proj.weight": "ffn_up_shexp.weight",
+      "mlp.shared_expert.down_proj.weight": "ffn_down_shexp.weight",
+      "mlp.shared_expert_gate.weight": "ffn_gate_inp_shexp.weight"
+    },
+    "hf_xforms": ["qwen3next_linear_attn"]
+  },
+  "tokenizer": { "hf_pre": "qwen2" }
+}

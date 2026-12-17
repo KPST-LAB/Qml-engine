@@ -1,0 +1,24 @@
+{
+  "format": "ergo",
+  "note": "Amazon Ergo (its chat_template.jinja): a turn is Label<ctrl0>CONTENT<ctrl100>, turns joined by a line break (each head after the first turn starts with it); labels System / User / Assistant / CodeExecutor (one turn per tool result); without a system text the template's default system text (ergo_json); the tool definitions as a compact JSON array at the end of the system turn (ergo_json); an assistant turn <ctrl1>REASONING<ctrl2>CONTENT then <ctrl3>{\"name\",\"arguments\"}<ctrl4> per call (ergo_ctrl, also the results and the answer parser); the generation prompt opens the reasoning (<ctrl1>), enable_thinking false closes it (<ctrl2>, from the template).",
+  "priority": 12,
+  "match": { "vocab": ["<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>", "<ctrl100>"] },
+  "kind": "jinja",
+  "turns": {
+    "style": "pieces",
+    "system": { "head": "System<ctrl0>", "tail": "<ctrl100>" },
+    "user": { "head": "\nUser<ctrl0>", "tail": "<ctrl100>" },
+    "assistant": { "head": "\nAssistant<ctrl0><ctrl1><ctrl2>", "tail": "<ctrl100>" },
+    "tool": { "head": "\nCodeExecutor<ctrl0>", "tail": "<ctrl100>" },
+    "generation": "\nAssistant<ctrl0><ctrl1>",
+    "eog": "<ctrl100>",
+    "trim": "none"
+  },
+  "date_turn": "none",
+  "tools": "ergo_json",
+  "calls": "ergo_ctrl",
+  "think_from_template": true,
+  "answer": "ergo_ctrl",
+  "forced_call": "none",
+  "reasoning": [{ "contains": "<ctrl2>", "style": "think", "open": "<ctrl1>", "close": "<ctrl2>" }]
+}

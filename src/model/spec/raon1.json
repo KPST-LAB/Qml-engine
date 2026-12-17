@@ -1,0 +1,135 @@
+{
+  "arch": "raon1",
+  "note": "Raon-1 nano (KRAFTON): 4 residual streams (Raon-mHC) with a selector before attention and before the FFN; gated delta net layers with a decay per key channel and separate erase / write gates (RDA); latent attention without position rotation and with an output gate on the layers of rda_config.mla_layers; per-layer embeddings. The hook reads the latent attention widths and the attention layers; the transform stacks the Q / K / V projections and convs of a recurrent layer into attn_qkv / ssm_conv1d.",
+  "match": {
+    "hf": [
+      "Raon1NanoForCausalLM"
+    ]
+  },
+  "exec": {
+    "layer": "mla",
+    "act": "silu",
+    "recurrent": true,
+    "mhc": true
+  },
+  "rope": "none",
+  "hooks": {
+    "hf": "raon1"
+  },
+  "hparams": {
+    "hf": [
+      {
+        "set": "norm_eps",
+        "key": "rms_norm_eps",
+        "default": 1e-06
+      },
+      {
+        "set": "full_attn_interval",
+        "value": 4
+      },
+      {
+        "set": "ssm_d_conv",
+        "key": "rda_config.conv_kernel_size",
+        "default": 4
+      },
+      {
+        "set": "ssm_d_state",
+        "key": "rda_config.head_dim",
+        "default": 128
+      },
+      {
+        "set": "ssm_n_group",
+        "key": "rda_config.num_heads",
+        "default": 0
+      },
+      {
+        "set": "ssm_dt_rank",
+        "key": "rda_config.num_heads",
+        "default": 0
+      },
+      {
+        "set": "ssm_d_inner",
+        "key": "rda_config.head_dim",
+        "default": 128,
+        "op": "mul:@ssm_dt_rank"
+      },
+      {
+        "set": "ssm_gate_floor",
+        "key": "rda_config.gate_lower_bound",
+        "default": -5.0
+      },
+      {
+        "set": "ssm_decay_rank",
+        "key": "rda_decay_rank",
+        "default": 128
+      },
+      {
+        "set": "mhc_n_stream",
+        "key": "raon_mhc_streams",
+        "default": 4
+      },
+      {
+        "set": "mhc_post_factor",
+        "key": "raon_mhc_post_factor",
+        "default": 2.0
+      },
+      {
+        "set": "mhc_eps",
+        "key": "raon_mhc_selector_eps",
+        "default": 1e-05
+      },
+      {
+        "set": "n_embd_per_layer",
+        "key": "per_layer_embedding_dim",
+        "default": 0
+      }
+    ]
+  },
+  "tensors": {
+    "hf_names": {
+      "self_attn.b_proj.weight": "ssm_beta.weight",
+      "self_attn.rda_w_proj.weight": "ssm_write.weight",
+      "self_attn.f_a_proj.weight": "ssm_decay_a.weight",
+      "self_attn.f_b_proj.weight": "ssm_decay_b.weight",
+      "self_attn.A_log": "ssm_a",
+      "self_attn.dt_bias": "ssm_dt.bias",
+      "self_attn.g_proj.weight": "attn_gate.weight",
+      "self_attn.o_norm.weight": "ssm_norm.weight",
+      "self_attn.kv_a_proj_with_mqa.weight": "attn_kv_a_mqa.weight",
+      "self_attn.kv_a_layernorm.weight": "attn_kv_a_norm.weight",
+      "self_attn.kv_b_proj.weight": "attn_kv_b.weight",
+      "self_attn.q_a_proj.weight": "attn_q_a.weight",
+      "self_attn.q_a_layernorm.weight": "attn_q_a_norm.weight",
+      "self_attn.q_b_proj.weight": "attn_q_b.weight",
+      "per_layer_input_gate.gate": "inp_gate.weight",
+      "per_layer_input_gate.projection": "proj.weight",
+      "per_layer_input_gate.output_norm.weight": "post_norm.weight",
+      "self_attn_raon_mhc.phi_pre": "mhc_attn_pre.weight",
+      "self_attn_raon_mhc.alpha_pre": "mhc_attn_pre.scale",
+      "self_attn_raon_mhc.b_pre": "mhc_attn_pre.bias",
+      "self_attn_raon_mhc.phi_post": "mhc_attn_post.weight",
+      "self_attn_raon_mhc.alpha_post": "mhc_attn_post.scale",
+      "self_attn_raon_mhc.b_post": "mhc_attn_post.bias",
+      "self_attn_raon_mhc.res.phi_z": "mhc_attn_res.weight",
+      "self_attn_raon_mhc.res.alpha_z": "mhc_attn_res.scale",
+      "self_attn_raon_mhc.res.b_z": "mhc_attn_res.bias",
+      "self_attn_raon_mhc.res.eta": "mhc_attn_res.mix",
+      "mlp_raon_mhc.phi_pre": "mhc_ffn_pre.weight",
+      "mlp_raon_mhc.alpha_pre": "mhc_ffn_pre.scale",
+      "mlp_raon_mhc.b_pre": "mhc_ffn_pre.bias",
+      "mlp_raon_mhc.phi_post": "mhc_ffn_post.weight",
+      "mlp_raon_mhc.alpha_post": "mhc_ffn_post.scale",
+      "mlp_raon_mhc.b_post": "mhc_ffn_post.bias",
+      "mlp_raon_mhc.res.phi_z": "mhc_ffn_res.weight",
+      "mlp_raon_mhc.res.alpha_z": "mhc_ffn_res.scale",
+      "mlp_raon_mhc.res.b_z": "mhc_ffn_res.bias",
+      "mlp_raon_mhc.res.eta": "mhc_ffn_res.mix"
+    },
+    "hf_xforms": [
+      "raon1_linear_attn"
+    ]
+  },
+  "tokenizer": {
+    "hf_pre": "raon1"
+  }
+}

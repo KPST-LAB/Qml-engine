@@ -1,0 +1,42 @@
+{
+  "arch": "raon1moe",
+  "base": "raon1",
+  "note": "Raon-1 mini: as raon1 without per-layer embeddings; after a dense first layer every FFN is MoE (sigmoid router with a selection bias, the selected weights renormalized, one shared expert added as it is); SiTU-GLU activation; routed experts stored as MXFP8; reasoning-effort steering vectors on some layers.",
+  "match": {
+    "hf": [
+      "Raon1MiniForCausalLM"
+    ]
+  },
+  "exec": {
+    "layer": "mla",
+    "act": "situ",
+    "recurrent": true,
+    "mhc": true,
+    "moe": "when_experts",
+    "shared_expert": "plain"
+  },
+  "hparams": {
+    "hf": [
+      {
+        "set": "act_beta",
+        "key": "activation_situ_beta",
+        "default": 4.0
+      },
+      {
+        "set": "act_value_beta",
+        "key": "activation_situ_linear_beta",
+        "default": 25.0
+      }
+    ]
+  },
+  "tensors": {
+    "hf_names": {
+      "moe.gate.weight": "ffn_gate_inp.weight",
+      "moe.gate.e_score_correction_bias": "exp_probs_b.bias",
+      "moe.shared_experts.gate_proj.weight": "ffn_gate_shexp.weight",
+      "moe.shared_experts.up_proj.weight": "ffn_up_shexp.weight",
+      "moe.shared_experts.down_proj.weight": "ffn_down_shexp.weight",
+      "moe.reasoning_effort_steering": "ffn_steer.weight"
+    }
+  }
+}

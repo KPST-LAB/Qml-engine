@@ -1,0 +1,14 @@
+{
+  "arch": "neo",
+  "note": "SenseNova U1 / U1.5 8B (HF NEOChatModel, settings in llm_config): Qwen3 layers whose Q / K heads are normed in two halves (q_norm / k_norm the first, q_norm_hw / k_norm_hw the second) and turned by RoPE THW. The generation weights *_mot_gen are layers n_layer .. 2 n_layer - 1 of the same roles (model.norm_mot_gen: output_norm_gen); fm_modules are read by gen; the understanding vision part is not read yet.",
+  "match": { "hf": ["NEOChatModel"] },
+  "exec": { "layer": "std", "act": "silu", "qk_norm": true },
+  "rope": "thw",
+  "hparams": {
+    "hf": [
+      { "set": "n_rot", "default": 0.5, "op": "mul:@head_dim_k" },
+      { "set": "rope_freq_base_hw", "key": "rope_theta_hw", "default": 10000 }
+    ]
+  },
+  "tokenizer": { "hf_pre": "qwen2" }
+}

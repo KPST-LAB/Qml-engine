@@ -1,0 +1,14 @@
+{
+  "arch": "exaone",
+  "base": "llama",
+  "note": "EXAONE 3.x (LG AI Research): Llama blocks and tensor names, RoPE neox (llama.cpp llama_model_rope_type), its own GGUF architecture name.",
+  "match": {
+    "gguf": [
+      "exaone"
+    ],
+    "hf": [
+      "ExaoneForCausalLM"
+    ]
+  },
+  "rope": "neox"
+}

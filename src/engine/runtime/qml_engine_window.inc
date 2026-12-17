@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
+//
+// engine/runtime/qml_engine_window.inc — TAWT: room in the window, answer rewind, the cut of the front of the history (tawt_cut).
+// Part of engine/runtime/qml_engine.cpp (included inside its unnamed namespace; one translation unit).
+
+//------------------------------------------------------------
+//Func : chunk_tokens_of
+//  in: ps — KV pool stats
+// out: tokens one pool chunk holds
+//------------------------------------------------------------
+uint64_t chunk_tokens_of(const qml_kv_pool_stats_t & ps)
+{
+    return ps.tokens_per_chunk ? ps.tokens_per_chunk : (ps.token_stride ? ps.chunk_bytes / ps.token_stride : 0);
+}
+
+//------------------------------------------------------------
+//Func : kv_rest_of
+//what a running request still takes from the pool past its slot's mapped chunks: its rows and what it may still
+//write (an answer without a limit is planned at 2048: it runs to its end of turn), in the whole chunks the pool maps
+//(a slot a few rows short of its need still takes a full chunk)
+//  in: e — engine; t — slot with a running request; ps — pool stats; si — the slot's pool info
+// out: tokens
+//------------------------------------------------------------
+int64_t kv_rest_of(const qml_engine * e, const slot_t & t, const qml_kv_pool_stats_t & ps, const qml_kv_slot_info_t & si)
+{
+    const int32_t np = std::min<int32_t>(req_np(e, t.active->r), 2048);
+    // as the executor maps them: the rows, a step queued ahead (three rows more: an MTP check), up to a multiple of
+    // k_kv_pad (before, k_kv_pad on top: a 467-token prompt with a 256-token answer was planned at two chunks of 768
+    // tokens and took one, so the H200 Gemma 4 pool held 56 of 64 such requests and 8 waited for the others to end)
+    const uint64_t need = (t.rows.size() + QML_CAST(uint64_t, np) + 3 + k_kv_pad - 1) / k_kv_pad * k_kv_pad;
+    const int64_t chunks = ps.chunk_bytes ? QML_CAST(int64_t, (need * ps.token_stride + ps.chunk_bytes - 1) / ps.chunk_bytes) : 0;
+    return std::max<int64_t>(0, chunks - QML_CAST(int64_t, si.n_chunks)) * QML_CAST(int64_t, chunk_tokens_of(ps));
+}
+
+//------------------------------------------------------------
+//Func : kv_room
+//tokens the KV pool can give a slot now: its own mapped rows and the free chunks, less what running requests
+//of other slots still need past their mapped rows (their rows and n_predict, in the whole chunks the pool will
+//map for them). When that is below `want`, idle sessions (KV already captured) are evicted, least recently used
+//first, until it is enough or none is left.
+//  in: e — engine; i — slot; want — tokens the slot needs
+// out: tokens available to the slot (>= want when enough)
+//------------------------------------------------------------
+uint64_t kv_room(qml_engine * e, uint32_t i, uint64_t want)
+{
+    for (;;)
+    {
+        qml_kv_pool_stats_t ps;
+        qml_kv_pool_stats(e->pool, &ps);
+        int64_t room = QML_CAST(int64_t, ps.chunks_free) * QML_CAST(int64_t, chunk_tokens_of(ps));
+        int lru = -1;
+        for (size_t k = 0; k < e->slots.size(); k++)
+        {
+            const slot_t & t = e->slots[k];
+            qml_kv_slot_info_t si;
+            qml_kv_pool_slot_info(e->pool, QML_CAST(uint32_t, k), &si);
+            if (k == i)
+                room += si.mapped_tokens;
+            else if (t.owner && t.active)
+                room -= kv_rest_of(e, t, ps, si);
+            else if (t.owner && !t.repair && (lru < 0 || t.last_use_us < e->slots[QML_CAST(size_t, lru)].last_use_us))
+                lru = QML_CAST(int, k);                                  // not one in TAWT repair (pick_slot)
+        }
+        if (room >= QML_CAST(int64_t, want) || lru < 0)
+            return QML_CAST(uint64_t, std::max<int64_t>(0, room));
+        qml_log(QML_LOG_INFO, "engine", "KV pool short (%lld of %llu tokens for slot %u): idle session %s evicted", QML_CAST(long long, room),
+                QML_CAST(unsigned long long, want), i, e->slots[QML_CAST(size_t, lru)].id.session_id);
+        slot_evict(e, e->slots[QML_CAST(size_t, lru)], true);
+    }
+}
+
+//------------------------------------------------------------
+//Func : answer_rewind
+//the store part of answer_align while it waits for the session's commit shard (req_t.answer_from): the log back to
+//the rows the session kept, written here on the engine thread. Called before any other store write of the session
+//in this start (TAWT trim, the log append without a commit shard) and where the start ends before its rows are
+//published (from then on the position is the shard's: req_t.start_keep)
+//  in: e — engine; q — request (answer_from is cleared)
+// out: QML_OK (also nothing pending), a store status
+//------------------------------------------------------------
+qml_status_t answer_rewind(qml_engine * e, req_t * q)
+{
+    if (q->answer_from < 0)
+        return QML_OK;
+    const slot_t & s = e->slots[QML_CAST(size_t, q->slot)];
+    const int32_t R = q->answer_from;
+    q->answer_from = -1;
+    return e->store->ops->log_rewind(e->store, &s.id, s.epoch, R);
+}
+
+//------------------------------------------------------------
+//Func : tawt_cut
+//TAWT, kept-KV form: the history between the
+//system prefix and the kept tail goes to the archive (store renumbers the
+//tail and marks segments past the prefix STALE); on the device the tail rows
+//move down to the prefix end and their K is rotated by -M so positions stay
+//contiguous. The KV after the cut is not what a REBUILD from the token log
+//gives (the tail still carries what it read from the middle): the capture at
+//the end of this turn stores it as a new CHECKPOINT so a restore (USE)
+//reproduces it; a crash before that capture restores by REBUILD.
+//  in: e — engine; s — slot (KV complete: n_kv == rows); q — request
+//  in: rows — the new turn rows (positions shifted down with the tail)
+//  in: first — true: TAWT archive first, no request: rows stand for the next turn (archive_first_step); only the window archive, and only where the
+//      kept tail is repaired exactly
+// out: QML_OK (cut done or nothing to cut), QML_ERR_BUSY (fenced), store / exec errors
+//------------------------------------------------------------
+qml_status_t tawt_cut(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_token_rec_t> & rows, bool first = false)
+{
+    uint32_t W = window_of(e, q);
+    const uint32_t n = QML_CAST(uint32_t, s.rows.size());
+    const uint32_t reserve = reserve_of(e, req_np(e, q->r), W);
+    if (!W || s.n_kv != n)
+        return QML_OK;
+    if (n + rows.size() + reserve <= W)
+    {
+        if (first)
+            return QML_OK;
+        // inside the window: the history is cut only when the KV pool cannot hold the turn, after idle sessions
+        // were evicted (a context of the model's trained length fits as long as memory does)
+        const uint64_t need = QML_CAST(uint64_t, n) + rows.size() + reserve + k_kv_pad;
+        const uint64_t room = kv_room(e, QML_CAST(uint32_t, &s - e->slots.data()), need);
+        if (room >= need)
+            return QML_OK;
+        W = room > k_kv_pad ? QML_CAST(uint32_t, room - k_kv_pad) : 0;
+        qml_log(QML_LOG_INFO, "engine", "TAWT: KV pool holds %u tokens for %s (session %u + turn %zu): history archived", W,
+                s.id.session_id, n, rows.size());
+        if (!W)
+            return QML_OK;
+    }
+    uint32_t P = 0, c = 0;
+    if (!qml_window_plan(s.rows.data(), n, W, QML_CAST(uint32_t, rows.size()), reserve, e->p.tawt_keep, &P, &c))
+        return QML_OK;                                         // the new turn alone does not fit, or no history to cut
+    if (first && qml_exec_state_bytes(e->x) && !(e->p.tawt_repair_first && (!P || pfx_states_ok(s, P))))
+        return QML_OK;                                         // recurrent states without a repair: cut by the turn
+    const uint32_t M = c - P, T = n - c;
+    // archive text for search (control tokens left out); a generated answer can hold a cut multi-byte character, so
+    // the text is made valid UTF-8 (PostgreSQL refuses invalid text, SQLite would store it as it is)
+    std::string raw, text;
+    char piece[512];
+    for (uint32_t i = P; i < c; i++)
+    {
+        if (s.rows[i].flags & QML_TOK_RECALLED)
+            continue;                                          // a recalled copy: its source is in the archive already
+        int32_t k = qml_token_piece(e->tok, s.rows[i].token_id, 0, piece, sizeof piece);
+        if (k > 0)
+            raw.append(piece, QML_CAST(size_t, k));
+    }
+    qml_utf8_sanitize(QML_PTR_CAST(const uint8_t *, raw.data()), raw.size(), text);
+    // segments of earlier turns still in the persister queue were planned with the old positions:
+    // they must be written before the trim marks everything past the prefix STALE, or they would
+    // come back READY afterwards with a foreign lineage (restore would reject them: REBUILD)
+    qml_persist_flush(e->per, s.owner);
+    // a rewind answer_align left for the commit shard goes first: the trim renumbers the rows it keeps
+    qml_status_t r = answer_rewind(e, q);
+    if (r != QML_OK)
+        return r;
+    r = e->store->ops->log_trim_to_archive(e->store, &s.id, s.epoch, QML_CAST(int32_t, c), text.c_str());
+    if (r != QML_OK)
+    {
+        qml_log(QML_LOG_WARN, "engine", "TAWT archive of %s failed: %s", s.id.session_id, qml_last_error_detail());
+        return r;
+    }
+    qml_kv_l2_drop(e->l2, s.owner);                     // its segments past the prefix went STALE
+    const uint32_t slot = QML_CAST(uint32_t, &s - e->slots.data());
+    // recurrent layers: with a repair before the answer, the tail is recomputed from the states kept at
+    // the prefix end (zero states when there is no prefix); without them everything is recomputed from
+    // position 0; without a repair before the answer the states keep the cut history (as the tail's KV
+    // does) and stand at P + T
+    const bool rec = qml_exec_state_bytes(e->x) != 0;
+    bool rec_repair = rec && e->p.tawt_repair_first && (!P || pfx_states_ok(s, P));
+    bool rec_rebuild = rec && e->p.tawt_repair_first && !rec_repair;
+    if (T && !rec_rebuild)
+    {
+        // states without a repair keep the cut history and stand at P + T; a sliding-window ring drops the
+        // archived rows and renames the tail before its K turns
+        r = qml_kv_pool_move_rows(e->pool, slot, c, P, T, nullptr);
+        if (r == QML_OK && rec && !rec_repair)
+            r = qml_exec_state_cut(e->x, slot, P, M, s.owner);
+        // the tail's positions move by the archived rows, less what the archived images did not advance (img_delta)
+        int32_t d_arch = 0;
+        for (const img_block_t & b : img_blocks(s, c))
+            if (b.ref && b.row0 >= P)
+                d_arch += QML_CAST(int32_t, std::max(b.ref->nx, b.ref->ny)) - QML_CAST(int32_t, b.n);
+        if (r == QML_OK)
+            r = qml_exec_shift_k(e->x, slot, P, T, -QML_CAST(int32_t, M) - d_arch);
+        if (r != QML_OK)
+        {
+            s.n_kv = 0;                                         // KV unusable: the request fails, the slot is dropped
+            return r;                                           // and the next request rebuilds from the token log
+        }
+    }
+    if (rec_repair && P &&
+        qml_exec_state_load(e->x, slot, s.st_pfx.data(), s.st_pfx.size(), QML_CAST(int32_t, P), s.owner) != QML_OK)
+    {
+        rec_repair = false;
+        rec_rebuild = true;
+    }
+    s.rows.erase(s.rows.begin() + P, s.rows.begin() + c);
+    for (uint32_t i = P; i < s.rows.size(); i++)
+        s.rows[i].pos -= QML_CAST(int32_t, M);
+    {
+        // recalled turns that left the slot may be put in again
+        const int64_t first_turn = s.rows.size() > P ? s.rows[P].turn_no : INT64_MAX;
+        size_t w = 0;
+        for (size_t k = 0; k < s.injected.size(); k++)
+            if (k >= s.injected_turn.size() || s.injected_turn[k] >= first_turn)
+            {
+                s.injected[w] = s.injected[k];
+                if (k < s.injected_turn.size())
+                    s.injected_turn[w] = s.injected_turn[k];
+                w++;
+            }
+        s.injected.resize(w);
+        s.injected_turn.resize(std::min(w, s.injected_turn.size()));
+        s.recalled.erase(std::remove_if(s.recalled.begin(), s.recalled.end(), [&](const std::pair<int64_t, std::string> & x) {
+                             return x.first < first_turn;
+                         }),
+                         s.recalled.end());
+    }
+    s.n_kv = rec_rebuild ? 0 : P + T;
+    qml_kv_pool_set_used(e->pool, slot, s.n_kv);                // the chunks past the tail can go to other slots
+    if (rec_rebuild)
+        stat(e, ST_STATE_RESET, 1);
+    if (T && (!rec || rec_repair))
+        set_repair(e, s, true, P);                          // kept tail: recomputed (before the answer, or in the
+                                                            // background without recurrent layers)
+    for (auto & row : rows)
+        row.pos -= QML_CAST(int32_t, M);
+    q->res.n_archived += M;
+    qml_tm_write_begin(e->tm, q->tms);
+    q->tms->archive_tokens += M;
+    qml_tm_write_end(e->tm, q->tms);
+    qml_tm_event(e->tm, QML_TM_EV_TAWT, &s.id, M, T);
+    return QML_OK;
+}

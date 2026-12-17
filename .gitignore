@@ -1,0 +1,34 @@
+# credentials (qml-router rule: never commit)
+*.info
+*.info.key
+*.key
+gitinfo
+.webui_secret_key
+
+# build outputs
+build/
+build-fuzz/
+*.o
+*.so
+*.a
+__pycache__/
+
+# experiment binaries (sources and results are kept)
+test/t02_fa_layout/t02
+test/t02b_fa_q4/t02b
+test/t02b_fa_q4/t02_recheck
+test/t03_vmm/t03
+
+# tokenizer.json / vocab-only GGUF of the tokenizer families (tools/tok_families.py fetch|gguf)
+test/tokref/
+
+# downloaded Python wheels
+*.whl
+test/t05_span/t05
+
+# external test data (downloaded, licenses of their own)
+test/data_ext/
+test/memory_stress/data/
+# the web UI's own data and local settings
+ui/var/
+ui/config.json

@@ -1,0 +1,8 @@
+{
+  "arch": "qwen2",
+  "note": "Qwen2 / Qwen2.5: Q / K / V biases.",
+  "match": { "gguf": ["qwen2"], "hf": ["Qwen2ForCausalLM"] },
+  "exec": { "layer": "std", "act": "silu", "qkv_bias": true },
+  "rope": "neox",
+  "tokenizer": { "hf_pre": "qwen2" }
+}

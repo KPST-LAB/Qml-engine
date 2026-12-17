@@ -1,0 +1,21 @@
+{
+  "arch": "qwen3vlmoe",
+  "base": "qwen3moe",
+  "note": "Qwen3-VL MoE language model: Qwen3 MoE with interleaved M-RoPE (sections 24 / 20 / 20) and deepstack (the vision file's rows carry n_deepstack more parts, added to the outputs of the first layers; model/vision). HF: all experts in one gate_up_proj / down_proj tensor stored [n_expert, in, out] (transformers conversion_mapping qwen3_vl_moe transposes them at load).",
+  "match": { "gguf": ["qwen3vlmoe"], "hf": ["Qwen3VLMoeForConditionalGeneration"] },
+  "exec": { "layer": "std", "act": "silu", "qk_norm": true, "moe": "always" },
+  "hparams": {
+    "gguf": [
+      { "set": "expert_weights_norm", "value": 1 },
+      { "set": "rope_sections", "key": "{arch}.rope.dimension_sections", "op": "array4" }
+    ],
+    "hf": [
+      { "set": "n_expert", "key": "num_experts", "default": 0 },
+      { "set": "n_expert_used", "key": "num_experts_per_tok", "default": 0 },
+      { "set": "n_ff_exp", "key": "moe_intermediate_size", "default": 0 },
+      { "set": "expert_weights_norm", "value": 1 },
+      { "set": "rope_sections", "scope": "rope_scaling", "key": "mrope_section", "op": "array4" }
+    ]
+  },
+  "tensors": { "hf_xforms": ["qwen3vlmoe_experts"] }
+}

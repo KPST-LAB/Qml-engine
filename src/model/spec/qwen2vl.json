@@ -1,0 +1,12 @@
+{
+  "arch": "qwen2vl",
+  "base": "qwen2",
+  "note": "Qwen2-VL / Qwen2.5-VL language model: Qwen2 (Q / K / V biases) with M-RoPE in sections (t, h, w pairs in blocks, sections 16 / 24 / 24; llama.cpp LLAMA_ROPE_TYPE_MROPE); image rows from the vision file (model/vision).",
+  "match": { "gguf": ["qwen2vl"], "hf": ["Qwen2VLForConditionalGeneration", "Qwen2_5_VLForConditionalGeneration"] },
+  "rope": "mrope",
+  "hparams": {
+    "gguf": [
+      { "set": "rope_sections", "key": "{arch}.rope.dimension_sections", "op": "array4" }
+    ]
+  }
+}

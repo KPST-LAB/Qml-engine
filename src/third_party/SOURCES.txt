@@ -1,0 +1,5 @@
+minja: https://github.com/google/minja commit 021c229 (2025-09-22), MIT (LICENSE); local changes: adjacent string literals join (parseConstant); tojson takes ensure_ascii; capitalize filter (2026-11-11); dict(mapping, **kwargs) global (2026-12-12, DeepSeek-V4.1 chat template)
+nlohmann/json: v3.11.3, MIT (LICENSE.MIT)
+stb_image: v2.30 (http://nothings.org/stb), MIT or public domain (license at its end); as src/common/qml_image_decode.h, unchanged below its first comment
+openh264/codec_api.h, codec_app_def.h, codec_def.h, codec_ver.h: OpenH264 v2.6.0 API headers (https://github.com/cisco/openh264 codec/api/wels), BSD 2-Clause (LICENSE beside them), unchanged; the library libopenh264.so (Cisco's binary: http://ciscobinary.openh264.org/libopenh264-2.6.0-linux64.8.so.bz2, or a build of the source) is loaded at run time on devices without NVENC (engine/gen/qml_gen_mp4 h264_host, 2026-12-12)
+nvenc/nvEncodeAPI.h: NVIDIA Video Codec SDK 13.0 API header (NVENCAPI 13.0) from https://github.com/FFmpeg/nv-codec-headers tag n13.0.19.0, MIT (notice at its top), unchanged; the driver's libnvidia-encode.so.1 is loaded at run time (engine/gen/qml_gen_mp4, 2026-12-10)

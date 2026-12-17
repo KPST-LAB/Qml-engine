@@ -1,0 +1,12 @@
+{
+  "format": "derived",
+  "note": "Any other vocabulary: the turn pieces derived from the model's own jinja template (qml_jinja.h); tools, calls and results rendered by the template.",
+  "priority": 1000,
+  "kind": "jinja",
+  "turns": { "style": "derived" },
+  "tools": "template",
+  "calls": "template",
+  "results": "template",
+  "answer": "channel_or_tag",
+  "call_markers": ["<|tool_call>call:", "<tool_call>"]
+}

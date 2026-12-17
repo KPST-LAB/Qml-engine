@@ -1,0 +1,24 @@
+{
+  "format": "chatml",
+  "note": "ChatML (Qwen2 / Qwen3 / Qwen3.5): tools as the Qwen3 block, calls in <tool_call>; a template that writes tools its own way (Qwen3.5) is found by the probe and used for tools; enable_thinking from the template.",
+  "priority": 20,
+  "match": { "vocab": ["<|im_start|>", "<|im_end|>"] },
+  "kind": "chatml",
+  "turns": {
+    "style": "pieces",
+    "system": { "head": "<|im_start|>system\n", "tail": "<|im_end|>\n" },
+    "user": { "head": "<|im_start|>user\n", "tail": "<|im_end|>\n" },
+    "assistant": { "head": "<|im_start|>assistant\n", "tail": "<|im_end|>\n" },
+    "tool": { "head": "<|im_start|>user\n<tool_response>\n", "tail": "\n</tool_response><|im_end|>\n" },
+    "eog": "<|im_end|>",
+    "trim": "none"
+  },
+  "date_turn": "llama3",
+  "tools": "qwen",
+  "calls": "qwen_tag",
+  "results": "chatml_response",
+  "tools_probe": true,
+  "think_from_template": true,
+  "answer": "qwen_tag",
+  "forced_call": "tag_json"
+}

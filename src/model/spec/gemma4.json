@@ -1,0 +1,47 @@
+{
+  "arch": "gemma4",
+  "note": "Gemma 4: per-kind head widths, KV shared by the later layers, per-layer embeddings, V norm, MLP + experts; the hook reads the per-layer arrays. HF: the gemma4 hook reads text_config (layer_types, global_head_dim, KV-shared layers, PLE, double-wide FFN), norms without +1, rope_freqs for the proportional full-attention rotation, the SentencePiece BPE of tokenizer.json.",
+  "match": {
+    "gguf": [
+      "gemma4"
+    ],
+    "hf": [
+      "Gemma4ForConditionalGeneration",
+      "Gemma4ForCausalLM"
+    ]
+  },
+  "exec": {
+    "layer": "g4",
+    "act": "gelu",
+    "embd_scale": true,
+    "qk_norm": true,
+    "v_norm": true,
+    "post_norms": true,
+    "moe": "when_experts",
+    "swa": true
+  },
+  "rope": "neox",
+  "hooks": {
+    "gguf": "gemma4",
+    "hf": "gemma4"
+  },
+  "tensors": {
+    "hf_names": {
+      "post_attention_layernorm.weight": "post_attention_norm.weight",
+      "pre_feedforward_layernorm.weight": "ffn_norm.weight",
+      "post_feedforward_layernorm.weight": "post_ffw_norm.weight",
+      "per_layer_input_gate.weight": "inp_gate.weight",
+      "per_layer_projection.weight": "proj.weight",
+      "post_per_layer_input_norm.weight": "post_norm.weight",
+      "layer_scalar": "layer_output_scale.weight"
+    },
+    "hf_xforms": [
+      "gemma4_rope_freqs"
+    ]
+  },
+  "tokenizer": {
+    "hf_vocab": "bpe",
+    "hf_pre": "gemma4",
+    "hf_tie_default": true
+  }
+}

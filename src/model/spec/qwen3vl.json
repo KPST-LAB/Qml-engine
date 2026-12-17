@@ -1,0 +1,14 @@
+{
+  "arch": "qwen3vl",
+  "base": "qwen3",
+  "note": "Qwen3-VL dense language model: Qwen3 with interleaved M-RoPE (sections 24 / 20 / 20) and deepstack. MiniMax-H3 conditions on hidden_states[50] of Qwen3-VL-32B (gen/qml_gen_text kind qwen3vl); the engine opens this folder for its vocabulary (chat serving of the model not checked).",
+  "match": { "gguf": ["qwen3vl"], "hf": ["Qwen3VLForConditionalGeneration"] },
+  "hparams": {
+    "gguf": [
+      { "set": "rope_sections", "key": "{arch}.rope.dimension_sections", "op": "array4" }
+    ],
+    "hf": [
+      { "set": "rope_sections", "scope": "rope_scaling", "key": "mrope_section", "op": "array4" }
+    ]
+  }
+}

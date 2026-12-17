@@ -1,0 +1,8 @@
+{
+  "arch": "qwen3",
+  "note": "Qwen3 dense: Q / K norms.",
+  "match": { "gguf": ["qwen3"], "hf": ["Qwen3ForCausalLM", "Qwen3Model"] },
+  "exec": { "layer": "std", "act": "silu", "qk_norm": true },
+  "rope": "neox",
+  "tokenizer": { "hf_pre": "qwen2" }
+}

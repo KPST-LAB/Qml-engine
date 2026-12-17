@@ -1,0 +1,22 @@
+{
+  "arch": "openvla",
+  "base": "llama",
+  "note": "OpenVLA (Prismatic dinosiglip + Llama 2 7B): the language model only; the vision backbone and projector are read by engine/vla. config.json text_config holds only model_type and vocab_size, so the rest are transformers LlamaConfig defaults, as the reference model builds them.",
+  "match": { "hf": ["OpenVLAForActionPrediction"] },
+  "hparams": {
+    "hf": [
+      { "set": "n_embd", "key": "hidden_size", "default": 4096 },
+      { "set": "n_layer", "key": "num_hidden_layers", "default": 32 },
+      { "set": "n_head", "key": "num_attention_heads", "default": 32 },
+      { "set": "n_head_kv", "key": "num_key_value_heads", "default": "@n_head" },
+      { "set": "head_dim_k", "key": "head_dim", "default": 128 },
+      { "set": "head_dim_v", "copy": "head_dim_k" },
+      { "set": "n_ff", "key": "intermediate_size", "default": 11008 },
+      { "set": "norm_eps", "key": "rms_norm_eps", "default": 1e-6 },
+      { "set": "rope_freq_base", "key": "rope_theta", "default": 10000 },
+      { "set": "n_ctx_train", "key": "max_position_embeddings", "default": 2048 },
+      { "set": "n_ctx_orig_yarn", "copy": "n_ctx_train" }
+    ]
+  },
+  "tokenizer": { "hf_vocab": "spm", "hf_pre": "spm", "hf_pre_min_vocab": 0, "hf_vocab_text_config": true }
+}

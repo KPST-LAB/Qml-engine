@@ -1,0 +1,9 @@
+{
+  "arch": "llama",
+  "note": "Llama 2 / 3 / 3.x, Mistral dense. HF Q / K rows are permuted into the GGUF conversion's order (RoPE norm).",
+  "match": { "gguf": ["llama"], "hf": ["LlamaForCausalLM", "MistralForCausalLM"] },
+  "exec": { "layer": "std", "act": "silu" },
+  "rope": "norm",
+  "tensors": { "permute_qk": true, "hf_xforms": ["llama3_rope_freqs"] },
+  "tokenizer": { "hf_pre": "llama-bpe", "hf_pre_min_vocab": 128000 }
+}

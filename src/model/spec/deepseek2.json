@@ -1,0 +1,41 @@
+{
+  "arch": "deepseek2",
+  "note": "DeepSeek-V2 / V3, GLM-4.7-Flash: latent attention (MLA) and its MoE; the hook reads the latent widths, gating, groups and the YaRN attention scale. HF (DeepSeek-V2): the deepseek2 hook reads config.json as the convert writes a GGUF with attn_kv_b; Q / K rows as they are (no permutation: the convert keeps them), kv_b_proj split at load.",
+  "match": {
+    "gguf": [
+      "deepseek2"
+    ],
+    "hf": [
+      "DeepseekV2ForCausalLM"
+    ]
+  },
+  "exec": {
+    "layer": "mla",
+    "act": "silu",
+    "moe": "always",
+    "shared_expert": "plain"
+  },
+  "rope": "norm",
+  "hooks": {
+    "gguf": "deepseek2",
+    "hf": "deepseek2"
+  },
+  "tensors": {
+    "hf_names": {
+      "self_attn.kv_a_proj_with_mqa.weight": "attn_kv_a_mqa.weight",
+      "self_attn.kv_a_layernorm.weight": "attn_kv_a_norm.weight",
+      "self_attn.kv_b_proj.weight": "attn_kv_b.weight",
+      "self_attn.q_a_proj.weight": "attn_q_a.weight",
+      "self_attn.q_a_layernorm.weight": "attn_q_a_norm.weight",
+      "self_attn.q_b_proj.weight": "attn_q_b.weight",
+      "mlp.shared_experts.gate_proj.weight": "ffn_gate_shexp.weight",
+      "mlp.shared_experts.up_proj.weight": "ffn_up_shexp.weight",
+      "mlp.shared_experts.down_proj.weight": "ffn_down_shexp.weight"
+    },
+    "permute_qk": false
+  },
+  "tokenizer": {
+    "hf_vocab": "bpe",
+    "hf_pre": "deepseek-llm"
+  }
+}

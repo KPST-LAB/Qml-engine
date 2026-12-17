@@ -1,0 +1,35 @@
+{
+  "arch": "gemma3",
+  "note": "Gemma 3: every 6th layer full attention, local layers RoPE base 10000 unscaled, Q scaled before attention, norms 1 + w, post norms; HF: SentencePiece, tied embeddings by default.",
+  "match": { "gguf": ["gemma3"], "hf": ["Gemma3ForCausalLM", "Gemma3ForConditionalGeneration"] },
+  "exec": { "layer": "std", "act": "gelu", "embd_scale": true, "qk_norm": true, "post_norms": true, "swa": true },
+  "rope": "neox",
+  "hparams": {
+    "gguf": [
+      { "set": "swa_pattern", "key": "{arch}.attention.sliding_window_pattern", "default": 6, "zero_unless": "n_swa" },
+      { "set": "rope_freq_base_swa", "key": "{arch}.rope.freq_base_swa", "default": 10000 },
+      { "set": "attn_scale", "op": "gemma3_query_scale" },
+      { "set": "rope_freq_scale_swa", "value": 1 }
+    ],
+    "hf": [
+      { "set": "n_swa", "key": "sliding_window", "default": 0 },
+      { "set": "swa_pattern", "key": "sliding_window_pattern", "default": 6 },
+      { "set": "swa_pattern", "key": "layer_types", "op": "first_index_plus1:full_attention" },
+      { "set": "swa_pattern", "zero_unless": "n_swa" },
+      { "set": "rope_freq_base_swa", "key": "rope_local_base_freq", "default": 10000 },
+      { "set": "rope_freq_scale_swa", "value": 1 },
+      { "set": "attn_scale", "key": "query_pre_attn_scalar", "default": "@head_dim_k", "op": "inv_sqrt" },
+      { "set": "final_logit_softcap", "key": "final_logit_softcapping", "default": 0 },
+      { "set": "norm_eps", "key": "rms_norm_eps", "default": 1e-6 }
+    ]
+  },
+  "tensors": {
+    "hf_names": {
+      "post_attention_layernorm.weight": "post_attention_norm.weight",
+      "pre_feedforward_layernorm.weight": "ffn_norm.weight",
+      "post_feedforward_layernorm.weight": "post_ffw_norm.weight"
+    },
+    "norm_add_one": true
+  },
+  "tokenizer": { "hf_vocab": "spm", "hf_pre": "spm", "hf_tie_default": true }
+}

@@ -1,0 +1,14 @@
+{
+  "format": "harmony",
+  "note": "gpt-oss harmony: system and developer messages, channels; turns, tools and results are its own code.",
+  "priority": 40,
+  "match": { "vocab": ["<|start|>", "<|message|>", "<|channel|>"] },
+  "kind": "harmony",
+  "turns": { "style": "harmony", "eog": "<|end|>" },
+  "system_text": "harmony",
+  "date_turn": "harmony",
+  "tools": "harmony_ts",
+  "calls": "harmony_commentary",
+  "results": "harmony_functions",
+  "answer": "harmony_channels"
+}
