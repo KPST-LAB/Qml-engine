@@ -18,6 +18,7 @@ are in the README (section 3); building is in [install.md](install.md), models l
 | NVIDIA RTX 4090 | 1 | 128 | 24 GB | 1,008 GB/s | PCIe 3.0 x16, 15.8 GB/s | Intel Core i7-5820K (AVX2) | 62 GB |
 | NVIDIA RTX 4070 Laptop | 1 | 36 | 8 GB | 256 GB/s | PCIe 4.0 x8, 11.7 GB/s measured | Intel Core i9-13905H (AVX2) | 31 GB (WSL2) |
 | NVIDIA Jetson AGX Thor | integrated | 20 | 128 GB shared with the CPU (122 GB seen by the system) | 273 GB/s | none (shared memory) | 14-core Arm Neoverse-V3AE (aarch64) | the same 128 GB |
+| NVIDIA RTX 3080 (in progress) | 1 | 68 | 10 GB | 760 GB/s | PCIe 4.0 x16, 31.5 GB/s | Intel Core i7-13700K | 16 GB |
 | NVIDIA Jetson AGX Orin 32 GB | integrated | 16 | 32 GB shared with the CPU | 204.8 GB/s | none (shared memory) | 12-core Arm Cortex-A78AE (aarch64) | the same 32 GB |
 
 Values are the vendors' specifications unless marked as measured.
@@ -32,7 +33,7 @@ refuses a GPU of another generation.
 |---|---|---|---|
 | B200 | 100 | `sm100` (`libqml_device_sm100.so`) | tensor memory (tcgen05) and cluster kernels |
 | H200 | 90 | `sm90` (`libqml_device_sm90.so`) | |
-| RTX A6000 | 86 | `sm89` (`libqml_device_sm86.so`) | |
+| RTX A6000, RTX 3080 | 86 | `sm89` (`libqml_device_sm86.so`) | RTX 3080: build and ctest 44 / 44; models in progress |
 | RTX 4090, RTX 4070 Laptop | 89 | `sm89` (`libqml_device_sm89.so`) | |
 | Jetson AGX Thor | 110 | `sm100` (`libqml_device_sm110.so`) | `sm_110a`; aarch64 host; the cuDNN frontend of the Jetson packages has no graph API: give newer headers (1.15 used) by `-DQML_CUDNN_FE_DIR` |
 | Jetson AGX Orin | 87 | `sm89` (`libqml_device_sm87.so`) | aarch64 host: the CPU tier `armv8` (CRC-32C with CRC32 / PMULL); cuDNN frontend headers given by `-DQML_CUDNN_FE_DIR`; the sm89 GPU table (the next token chosen on the GPU) |

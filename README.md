@@ -73,8 +73,9 @@ One build per GPU generation (`QML_SM`). Hardware details and options per device
 | RTX 4070 Laptop | 89 | 8 GB | Qwen4-35B-A3B, Qwen3-30B-A3B |
 | Jetson AGX Orin 32 GB | 87 | 32 GB shared | Qwen4-35B-A3B |
 | Jetson AGX Thor | 110 | 128 GB shared | Qwen4-35B-A3B |
+| RTX 3080 (in progress) | 86 | 10 GB | build and the test suite pass (44 of 44); GGUF IQ3_S reading; Qwen4-35B-A3B runs not yet measured |
 
-In progress: A100, RTX 3080, V100, TITAN Xp. Inputs: text, images and video into the same session.
+In progress: RTX 3080 (above), A100, V100, TITAN Xp. Inputs: text, images and video into the same session.
 
 Speed (one user = time per generated token; concurrent = tokens per second of all requests; conditions in
 [`docs/manual/devices.md`](docs/manual/devices.md) section 5):
