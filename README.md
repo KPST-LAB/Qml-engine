@@ -83,6 +83,7 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | Device | Model | 1 user | Concurrent | vLLM, same device |
 |---|---|---|---|---|
 | 2 x B200 | Amazon Ergo 1.1T (experts mostly in host memory) | 23.7-23.9 ms (42 tok/s) | 4, different prompts: 42-45 tok/s | |
+| 2 x B200 | Amazon Ergo 1.1T, dense matrices as Q8_0 at load (`--image-dtype q8_0`; answers differ from BF16, off by default) | 19.6-20.0 ms (50 tok/s) | 4, different prompts: 47-50 tok/s | |
 | B200 | Qwen4-35B-A3B BF16 | 3.54 ms (282 tok/s) | 64: 5,727-5,737 tok/s | 5,984 tok/s |
 | 2 x B200 | DeepSeek-V4.1-Flash | 5.63 ms; 3.29-3.53 ms with speculative decoding | | 5.50 ms |
 | B200 | Llama 3.1 70B Q4_K_M | 19.43 ms (51.5 tok/s) | | |

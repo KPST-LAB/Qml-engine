@@ -7,6 +7,8 @@
   UD-Q4_K_XL one user: 65.5 ms/token English, 40.3 ms/token Korean (SATA SSD).
 - **Amazon Ergo 1.1T on two B200:** one user 24.67 -> 23.73 ms/token (42 tokens/s) with the same answers: Q, K and V
   in one launch, the norms and residual blends in one launch, ReLU^2 in the shared expert's up projection.
+  With `--image-dtype q8_0` the dense matrices become Q8_0 at load: 19.6-20.0 ms/token (50 tokens/s); the answers
+  differ from BF16, so it is off by default (B200 only).
 - **Fixes:** `--ctx 16384` with `--expert-host` no longer returns HTTP 500 late in long chats; TAWT cuts the history of
   a session restored by recomputation instead of failing with "context full"; stored KV restores for Qwen4 (n-gram
   embedding state) and for `--gpus N`.

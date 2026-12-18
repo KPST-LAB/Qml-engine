@@ -182,7 +182,7 @@ const opt_t k_opts[] = {
     {"--kek-wrapped-file", "F", "none", OPER, "with --kek-pkcs11-module: the KEKs wrapped by the HSM, one per line; the first is the current KEK, the others earlier ones (rotation)", "kek.wrapped"},
     {"--kek-new", "", "off", OPER, "with --kek-pkcs11-module / -token / -pin-file / -key: makes a new KEK in the HSM, prints its wrapped line (put it first in --kek-wrapped-file) and exits", ""},
     {"--image-dir", "D", "HF_DIR/.qml", OPER, "safetensors weight images", "img"},
-    {"--image-dtype", "keep|f16|bf16|q8_0", "keep", OPER, "matrix type of safetensors weight images", "keep"},
+    {"--image-dtype", "keep|f16|bf16|q8_0", "keep", OPER, "matrix type of safetensors weight images; q8_0 with a BF16 image: Amazon Ergo's dense matrices as Q8_0 at load (compute capability 10)", "keep"},
     {"--model-spec-dir", "D", "built-in only", OPER, "model spec files added to / replacing the built-in ones", "ms"},
     {"--chat-spec-dir", "D", "built-in only", OPER, "chat format spec files added to / replacing the built-in ones (src/model/chat)", "cs"},
     {"--batch-invariant", "on|off", "on", OPER, "on: a request's results do not depend on the other requests of its batch; off: faster kernels of prefill passes and of decode steps, whose sums run in any order", "on"},

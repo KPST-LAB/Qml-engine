@@ -87,6 +87,7 @@ by the time until the last one ends. Temperature 0 unless named; the engine runs
 | Device | Model | Engine options and environment | Requests | Checked |
 |---|---|---|---|---|
 | 2 x B200 | Amazon Ergo 1.1T | `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096 --slots 4 --ctx 4096 --batch-invariant off` | 1 user; 4 users with 4 different prompts; 256-token answers | 2026-12-18 |
+| 2 x B200 | Amazon Ergo 1.1T, dense Q8_0 | the options above with `--image-dtype q8_0` (dense matrices as Q8_0 at load; answers differ from BF16: on 6 prompts the top token matched at 167 of 173 positions before the first difference) | 1 user (median of 3 runs), 4 users with 4 different prompts; 256-token answers | 2026-12-18 |
 | 2 x H200 | Amazon Ergo 1.1T | `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096 --slots 4 --ctx 4096 --batch-invariant off`; host memory limit 480 GiB; built without the cuDNN frontend | streamed completions, temperature 0, 256-token answers to a 465-token prompt; 1 user: the median time between tokens; 4 users: the same prompt with only a request number different (not 4 different prompts) | 2026-12-17 |
 | B200 | Qwen4-35B-A3B BF16 | `QML_DEC_BF16_MMA=1`; `--slots 64 --ctx 4096 --batch 8192 --batch-invariant off` | 1, 32 and 64 users | 2026-12-16 |
 | 2 x B200 | DeepSeek-V4.1-Flash | `--expert-store … --engram … --gpus 2 --slots 8 --ctx 32768`; speculative decoding `--mtp-tokens 5` | 1 user, English and Korean prompts | 2026-12-16 |

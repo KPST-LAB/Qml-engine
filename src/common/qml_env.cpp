@@ -23,7 +23,7 @@ const qml_env_desc_t k_env[] = {   // in the order of qml_env_id_t (indexed by i
     { "QML_MODEL_SPEC_DIR", QML_ENV_OPERATION, "built-in specs only", "directory of model spec JSON files added to the built-in ones" },
     { "QML_CHAT_SPEC_DIR", QML_ENV_OPERATION, "built-in specs only", "directory of chat format spec JSON files added to the built-in ones" },
     { "QML_IMAGE_DIR", QML_ENV_OPERATION, "<model dir>/.qml", "where weight images of safetensors models are kept" },
-    { "QML_IMAGE_DTYPE", QML_ENV_OPERATION, "kept (FP8 -> BF16)", "matrix type of safetensors weight images: f16, bf16, q8_0" },
+    { "QML_IMAGE_DTYPE", QML_ENV_OPERATION, "kept (FP8 -> BF16)", "matrix type of safetensors weight images: f16, bf16, q8_0 (q8_0 with a BF16 image: Amazon Ergo's dense matrices as Q8_0 at load, compute capability 10)" },
     { "QML_SWA_RING", QML_ENV_OPERATION, "1", "0 = sliding-window layers keep their KV in the span instead of a ring" },
     { "QML_DS2_ABSORB", QML_ENV_OPERATION, "1", "0 = older DeepSeek-V2 GGUF keeps K / V per head (llama.cpp's path) instead of MLA" },
     { "QML_TEXT_DIR", QML_ENV_OPERATION, "built-in texts", "directory whose ko.json / en.json replace keys of the model-facing texts (src/model/text)" },

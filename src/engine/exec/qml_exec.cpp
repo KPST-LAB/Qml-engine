@@ -1691,16 +1691,97 @@ const char * expert_put_all(qml_exec * x, const qml_model_base_t * mb)
 }
 
 //------------------------------------------------------------
+//Func : dense_q8_plan
+//QML_IMAGE_DTYPE=q8_0 (qml_serve --image-dtype q8_0) on a weight image whose matrices are BF16 (a converted model directory,
+//or an image made without it): the dense matrices the Amazon Ergo runner reads by qml_tensor_matvec with fp32 rows (Q, K, V,
+//attention output, the MLPs' up and down, the output layer; K 4,096 or 8,192) as QML_TENSOR_T_Q8_0R with the values of
+//Q8_0 (qml_tensor_quant_weight, after the load from a BF16 copy on their GPU): half the bytes read a token and half the
+//device memory, which the expert cache takes. Only where every GPU has compute capability 10 (matvec_q8r_k). Not the
+//answers of the BF16 weights
+//  in: x; mb — model; q8 (out) — per model tensor, 1: converted
+// out: none
+//------------------------------------------------------------
+void dense_q8_plan(qml_exec * x, const qml_model_base_t * mb, std::vector<uint8_t> & q8)
+{
+    q8.assign(mb->n_tensors, 0);
+    const char * dt = qml_env_get(QML_ENV_IMAGE_DTYPE);
+    if (!dt || strcmp(dt, "q8_0") || !x->spec || x->spec->layer != QML_SPEC_LAYER_ERGO)
+        return;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    for (uint32_t g = 0; g < std::max<uint32_t>(x->n_gpus, 1); g++)
+    {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, QML_CAST(int, g) + (x->n_gpus > 1 ? 0 : dev)) != cudaSuccess || major != 10)
+        {
+            cudaGetLastError();
+            qml_log(QML_LOG_WARN, "exec", "--image-dtype q8_0: the dense matrices stay BF16 (the Q8_0 rows' kernel runs on compute capability 10 only)");
+            return;
+        }
+    }
+    uint32_t n = 0;
+    uint64_t from = 0, to = 0;
+    for (uint32_t i = 0; i < mb->n_tensors; i++)
+    {
+        const qml_tensor_desc_t & d = mb->tensors[i];
+        const int r = d.role;
+        const bool dense = r == QML_ROLE_ATTN_Q || r == QML_ROLE_ATTN_K || r == QML_ROLE_ATTN_V || r == QML_ROLE_ATTN_OUT || r == QML_ROLE_FFN_UP ||
+                           r == QML_ROLE_FFN_DOWN || r == QML_ROLE_FFN_UP_SHEXP || r == QML_ROLE_FFN_DOWN_SHEXP || r == QML_ROLE_OUTPUT;
+        if (!dense || d.dtype != QML_DTYPE_BF16 || d.n_dims != 2 || (d.ne[0] != 4096 && d.ne[0] != 8192) || d.ne[1] <= 0 ||
+            d.n_bytes != QML_CAST(uint64_t, d.ne[0]) * QML_CAST(uint64_t, d.ne[1]) * 2)
+            continue;
+        q8[i] = 1, n++, from += d.n_bytes, to += QML_CAST(uint64_t, d.ne[0]) / 32 * 34 * QML_CAST(uint64_t, d.ne[1]);
+    }
+    if (n)
+        qml_log(QML_LOG_INFO, "exec", "--image-dtype q8_0: %u dense matrices to Q8_0 rows at load (%.2f -> %.2f GB)", n, from / 1e9, to / 1e9);
+}
+
+//------------------------------------------------------------
+//Func : dense_q8_bytes
+//the device bytes of a model tensor as the arena holds it (dense_q8_plan's Q8_0 rows, else the file's)
+//  in: d — tensor; q8 — dense_q8_plan's mark of it
+// out: bytes
+//------------------------------------------------------------
+uint64_t dense_q8_bytes(const qml_tensor_desc_t & d, uint8_t q8)
+{
+    return q8 ? QML_CAST(uint64_t, d.ne[0]) / 32 * 34 * QML_CAST(uint64_t, d.ne[1]) : d.n_bytes;
+}
+
+//------------------------------------------------------------
+//Func : dense_q8_run
+//dense_q8_plan's matrices: the loaded BF16 rows (in their GPU's stage) to the arena's Q8_0 rows (x->wh)
+//  in: x — executor (weights loaded); q8 — dense_q8_plan's marks; src — per tensor its BF16 rows; tdev — per tensor its GPU
+// out: true when every matrix is made
+//------------------------------------------------------------
+bool dense_q8_run(qml_exec * x, const std::vector<uint8_t> & q8, const std::vector<void *> & src, const std::vector<uint8_t> & tdev)
+{
+    bool ok = true;
+    for (size_t i = 0; i < q8.size() && ok; i++)
+        if (q8[i])
+        {
+            const qml_runner_w_t & w = x->wh[i];
+            ok = (x->n_gpus <= 1 || cudaSetDevice(QML_CAST(int, tdev[i])) == cudaSuccess) &&
+                 qml_tensor_quant_weight(QML_TENSOR_T_BF16, src[i], QML_CAST(size_t, w.ne0) * 2, w.ne1, w.ne0, QML_TENSOR_T_Q8_0R, QML_CONST_CAST(void *, w.data),
+                                         w.nb1, nullptr) == QML_TENSOR_OK;
+        }
+    for (uint32_t g = 0; g < std::max<uint32_t>(x->n_gpus, 1); g++)
+        ok = (x->n_gpus <= 1 || cudaSetDevice(QML_CAST(int, g)) == cudaSuccess) && cudaDeviceSynchronize() == cudaSuccess && ok;
+    if (x->n_gpus > 1)
+        cudaSetDevice(0);
+    return ok;
+}
+
+//------------------------------------------------------------
 //Func : expert_resident
 //--expert-host when the experts do not all fit in host memory (host_limit less k_host_margin, at most a quarter of it): the experts of some layers stay
 //on their GPU (no host copy, no cache entries), the rest in the host arena as before. Each GPU's from its first expert layer,
 //until the host part fits; with --gpus the next one on the GPU with the most memory left for its cache per cached layer
 //(one GPU: in order). Experts that fit: nothing changes
 //  in: x; mb — model; resident (out) — per layer, 1: its experts on the GPU; host_other — with --expert-host hybrid, the
-//      n-gram tables' host bytes
+//      n-gram tables' host bytes; q8 — dense_q8_plan's marks
 // out: NULL, or why not
 //------------------------------------------------------------
-const char * expert_resident(qml_exec * x, const qml_model_base_t * mb, std::vector<uint8_t> & resident, uint64_t host_other)
+const char * expert_resident(qml_exec * x, const qml_model_base_t * mb, std::vector<uint8_t> & resident, uint64_t host_other, const std::vector<uint8_t> & q8)
 {
     constexpr uint64_t k_host_margin = 48ull << 30;         // the process, the loader's buffers, the page cache it reads through
     const uint32_t n_layer = QML_CAST(uint32_t, resident.size());
@@ -1750,7 +1831,7 @@ const char * expert_resident(qml_exec * x, const qml_model_base_t * mb, std::vec
             const uint32_t g = d.layer >= 0 && QML_CAST(uint32_t, d.layer) < n_layer && QML_CAST(uint32_t, d.layer) < x->layer_dev.size()
                                    ? x->layer_dev[QML_CAST(size_t, d.layer)]
                                    : (d.role == QML_ROLE_OUTPUT || d.role == QML_ROLE_OUTPUT_NORM ? ng - 1 : 0);
-            share[g] -= QML_CAST(double, (d.n_bytes + 255) / 256 * 256);
+            share[g] -= QML_CAST(double, (dense_q8_bytes(d, q8[i]) + 255) / 256 * 256);
         }
     }
     std::vector<size_t> next(ng, 0);
@@ -1874,11 +1955,16 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
     std::vector<char> on_host(mb->n_tensors, 0);
     std::vector<uint32_t> conv;                           // wconv_plan: 1 + the copy of a tensor read in another type or joined
     wconv_plan(x, mb, conv);
+    std::vector<uint8_t> q8;                              // dense_q8_plan: 1 for a BF16 matrix held as Q8_0 rows
+    dense_q8_plan(x, mb, q8);
     uint64_t total = 0, htotal = 0;                       // device arena, host arena (ple_host)
     // qml_serve --gpus: each tensor's GPU (its layer's; the token table and other model-level tensors GPU 0, the final norm,
     // the output layer and tensors past the stack the last) and the arena bytes of each GPU past 0 (GPU 0: total). One GPU: all 0
     std::vector<uint8_t> tdev(mb->n_tensors, 0);
     std::vector<uint64_t> gtotal(x->n_gpus, 0);
+    // dense_q8_plan: per tensor its place in its GPU's stage of BF16 rows, per GPU the stage's bytes and memory
+    std::vector<uint64_t> stage_off(mb->n_tensors, 0), stage_total(std::max<uint32_t>(x->n_gpus, 1), 0);
+    std::vector<void *> stage(stage_total.size(), nullptr);
     if (!why && x->n_gpus > 1)
     {
         if (!x->wconv.empty())
@@ -1954,7 +2040,7 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         if (!x->expert_file)
             expert_tiers(x, mb, conv, host_other);
         if (!x->expert_ram_slots && !x->expert_file)
-            why = expert_resident(x, mb, resident, x->host_budget ? host_other : 0);
+            why = expert_resident(x, mb, resident, x->host_budget ? host_other : 0, q8);
     }
     x->wh.assign(mb->n_tensors, qml_runner_w_t{});
     for (uint32_t i = 0; i < mb->n_tensors && !why; i++)
@@ -1975,6 +2061,12 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
             qml_runner_w_t & w = x->wh[i];
             w.type = gt, w.nb1 = d.n_bytes / rows, w.nb2 = w.nb1 * ne[1];
             w.ne0 = QML_CAST(uint32_t, ne[0]), w.ne1 = QML_CAST(uint32_t, ne[1]), w.ne2 = QML_CAST(uint32_t, ne[2]);
+            if (q8[i])
+            {
+                // the arena holds the Q8_0 rows; the file's BF16 rows go to the stage of the tensor's GPU (dense_q8_run)
+                w.type = QML_TENSOR_T_Q8_0R, w.nb1 = ne[0] / 32 * 34, w.nb2 = w.nb1 * ne[1];
+                stage_off[i] = stage_total[tdev[i]], stage_total[tdev[i]] += (d.n_bytes + 255) / 256 * 256;
+            }
             if ((x->ple_file && d.role == QML_ROLE_PLE_TABLE) || (x->expert_file && expert_role(d.role) && d.layer >= 0))
                 continue;                                 // in no arena: the file's mapping (below)
             if (x->expert_ram_slots && expert_role(d.role) && d.layer >= 0)
@@ -1986,7 +2078,7 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
                                                                                                           !(d.layer >= 0 && QML_CAST(uint32_t, d.layer) < h.n_layer && resident[QML_CAST(size_t, d.layer)])) || conv[i]) ? htotal
                             : tdev[i] ? gtotal[tdev[i]] : total;   // --gpus: the arena of the tensor's GPU
             off[i] = at;
-            at += (d.n_bytes + 255) / 256 * 256;
+            at += (dense_q8_bytes(d, q8[i]) + 255) / 256 * 256;
         }
     }
     for (int k = 0; k < 3 && x->expert_ram_slots; k++)    // GPU / RAM tiers: the RAM slots' pools of gate, up, down
@@ -2011,6 +2103,16 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
             }
         cudaSetDevice(0);
     }
+    // dense_q8_plan: each GPU's stage of the BF16 rows (freed after the conversion, before the runners make their expert caches)
+    for (uint32_t g = 0; g < stage_total.size() && !why; g++)
+        if (stage_total[g] && ((x->n_gpus > 1 && cudaSetDevice(QML_CAST(int, g)) != cudaSuccess) || cudaMalloc(&stage[g], stage_total[g]) != cudaSuccess))
+        {
+            cudaGetLastError();
+            stage[g] = nullptr;
+            why = "--image-dtype q8_0: the stage of the BF16 rows";
+        }
+    if (x->n_gpus > 1)
+        cudaSetDevice(0);
     // the host arena: mapped, so a kernel reads a table row where it is (the loader writes it with memcpy)
     void * hdev = nullptr;
     if (!why && htotal && (!(x->harena = host_alloc(htotal, x->expert_cpu != 0, x->harena_mmap, x->n_gpus > 1, gpu_numa_node(0))) || cudaHostGetDevicePointer(&hdev, x->harena, 0) != cudaSuccess))
@@ -2026,6 +2128,8 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
     {
         dst[i] = (on_host[i] ? QML_PTR_CAST(char *, x->harena) : tdev[i] ? QML_PTR_CAST(char *, x->warenas[tdev[i]]) : QML_PTR_CAST(char *, x->warena)) + off[i];
         x->wh[i].data = on_host[i] ? QML_PTR_CAST(char *, hdev) + off[i] : dst[i];
+        if (q8[i])
+            dst[i] = QML_PTR_CAST(char *, stage[tdev[i]]) + stage_off[i];   // the file's BF16 rows (dense_q8_run makes the arena's)
         if (x->expert_ram_slots && expert_role(mb->tensors[i].role) && mb->tensors[i].layer >= 0)
         {
             // GPU / RAM tiers: not loaded here (expert_put_all after the runner); the data are the RAM slots' pool of its kind
@@ -2686,6 +2790,8 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
             why = "weight load";
         else if (!wconv_run(x))
             why = "converted weights";
+        else if (!dense_q8_run(x, q8, dst, tdev))
+            why = "--image-dtype q8_0: the dense matrices to Q8_0 rows";
         else if (x->ba_regrouped && !regroup_ba(x, L))
             why = "beta / alpha rows";
         else if (!kvb_l.empty() && !split_kv_b(x, L, kvb_l))
@@ -2693,6 +2799,16 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         else if (!gu_l.empty() && !regroup_gate_up(x, gu_l))
             why = "experts' gate | up rows";
     }
+    for (uint32_t g = 0; g < stage.size(); g++)
+        if (stage[g])
+        {
+            if (x->n_gpus > 1)
+                cudaSetDevice(QML_CAST(int, g));
+            cudaFree(stage[g]);
+            stage[g] = nullptr;
+        }
+    if (x->n_gpus > 1)
+        cudaSetDevice(0);
     if (!why && x->n_gpus > 1)
     {
         // --gpus: a runner on each GPU with that GPU current, of its layers; its KV in the pool's mirror there, its identity

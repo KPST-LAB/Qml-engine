@@ -656,11 +656,12 @@ uint32_t rs_mid(const qml_runner_model_t & m, uint32_t r)
 //------------------------------------------------------------
 //Func : quantized
 //  in: w
-// out: true for a quantized type (int8 inputs: mixed precision), false for F32 / F16 / BF16
+// out: true for a quantized type (int8 inputs: mixed precision), false for F32 / F16 / BF16 and for the Q8_0 rows of dense
+//      matrices converted at load (QML_TENSOR_T_Q8_0R, read with fp32 rows: qml_tensor_matvec codes them itself)
 //------------------------------------------------------------
 bool quantized(const qml_runner_w_t & w)
 {
-    return w.type != QML_TENSOR_T_F32 && w.type != QML_TENSOR_T_F16 && w.type != QML_TENSOR_T_BF16;
+    return w.type != QML_TENSOR_T_F32 && w.type != QML_TENSOR_T_F16 && w.type != QML_TENSOR_T_BF16 && w.type != QML_TENSOR_T_Q8_0R;
 }
 
 //------------------------------------------------------------

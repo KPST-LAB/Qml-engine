@@ -676,7 +676,9 @@ enum
     QML_TENSOR_T_Q3_KR = 200,    // Q3_K: per 32 values 16 bytes of codes + 4 (byte b: value b low nibble, b + 16 high), d f16, two int8 scales
     QML_TENSOR_T_Q8_0R = 201     // Q8_0: a row of K values (K multiple of 256) as the K int8 values, then the K / 32
                                  // f16 scales (K / 32 x 34 bytes a row); value i = int8[i] x d[i / 32]. The gated hyper-connection weights
-                                 // on compute capability 8.x (qml_tensor_mhc_t.w_type), read as the bf16 values bf16_rn(q x d)
+                                 // on compute capability 8.x (qml_tensor_mhc_t.w_type), read as the bf16 values bf16_rn(q x d); dense
+                                 // weights converted at load (qml_tensor_quant_weight): fp32 rows by qml_tensor_matvec / matvec3 on
+                                 // compute capability 10 (K 4,096 / 8,192), bf16 by qml_tensor_dequant_bf16
 };
 
 //------------------------------------------------------------
@@ -743,6 +745,18 @@ QML_API int qml_tensor_dequant_experts_block(int type, uint32_t * bytes, uint32_
 // out: status
 //------------------------------------------------------------
 QML_API qml_tensor_status_t qml_tensor_dequant_bf16(int type, const void * src, size_t nb1, uint64_t n_rows, uint32_t k, void * dst, cudaStream_t st);
+
+//------------------------------------------------------------
+//Func : qml_tensor_quant_weight
+//n_rows rows of k F32 / F16 / BF16 values to QML_TENSOR_T_Q8_0R rows with the values of GGUF Q8_0 (the converter's: d =
+//max |x| / 127 as f16, codes round(x / d) of the fp32 d): the rows a weight image made with QML_IMAGE_DTYPE=q8_0 would hold,
+//in the decode copy's order
+//  in: type; src, nb1 — rows nb1 bytes apart; n_rows; k (multiple of 32); out_type — QML_TENSOR_T_Q8_0R; dst, dst_nb1 — rows
+//      dst_nb1 bytes apart (16-byte aligned, at least k / 32 x 34); st
+// out: QML_TENSOR_OK, QML_TENSOR_E_ARG (a type or shape it does not take, nothing launched), QML_TENSOR_E_CUDA
+//------------------------------------------------------------
+QML_API qml_tensor_status_t qml_tensor_quant_weight(int type, const void * src, size_t nb1, uint64_t n_rows, uint32_t k, int out_type, void * dst,
+                                            size_t dst_nb1, cudaStream_t st);
 
 //------------------------------------------------------------
 //Func : qml_tensor_dequant_bf16_experts
