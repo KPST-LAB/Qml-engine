@@ -2699,13 +2699,84 @@ std::vector<std::string> tool_names(const std::string & tools)
 }
 
 //------------------------------------------------------------
+//Func : sys_render_text
+//the text of a system turn as the template renders it (rows after BOS, pieces joined)
+//  in: e; s — slot (date state); text — system text; tools — OpenAI tools array or NULL; n_bos — rows before it
+// out: rendered text ("" when the template refuses)
+//------------------------------------------------------------
+std::string sys_render_text(qml_engine * e, slot_t & s, const std::string & text, const char * tools, uint32_t n_bos)
+{
+    std::vector<qml_token_rec_t> buf(std::min<size_t>(k_max_turn_rows, 4096 + (text.size() + (tools ? strlen(tools) : 0)) * 2));
+    qml_tokenizer_text_scope(0);
+    const int32_t n = qml_context_system_turn_tools(e->tok, QML_SRC_USER, text.c_str(), tools, e->date_enabled ? &s.date : nullptr, 0,
+                                                    QML_CAST(int32_t, n_bos), buf.data(), QML_CAST(int32_t, buf.size()), nullptr);
+    std::string out;
+    char piece[512];
+    for (int32_t i = 0; i < n; i++)
+    {
+        const int32_t k = qml_token_piece(e->tok, buf[QML_CAST(size_t, i)].token_id, 0, piece, sizeof piece);
+        if (k > 0)
+            out.append(piece, QML_CAST(size_t, k));
+    }
+    return out;
+}
+
+//------------------------------------------------------------
+//Func : sys_kept_text
+//the system text a running session started with, read back from its system part: a request that sends no system message
+//(a client sending only the new message with session_id) must not lose it when the system part is written again. The
+//template is rendered with a mark in place of the text, once with the request's tools and once without tools; the part
+//of the session's render between the text's start and the tool list's start (or the turn's end) is the text
+//  in: e; s — slot; old — the session's system part rendered (rows after BOS); tools — the request's tools; n_bos
+// out: true and *text, or false (the template puts the text after the tools or renders it otherwise: not found)
+//------------------------------------------------------------
+bool sys_kept_text(qml_engine * e, slot_t & s, const std::string & old, const std::string & tools, uint32_t n_bos, std::string * text)
+{
+    static const std::string mark = "QMLSYSTEXTMARK7Q";
+    static const char * const probe_tools = "[{\"type\":\"function\",\"function\":{\"name\":\"qmlprobetoolz\",\"description\":\"z\","
+                                            "\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]";
+    const std::string m = e->date_in_text ? date_text(e, s.date.fixed_day, mark) : mark;
+    const std::string with = sys_render_text(e, s, m, tools.c_str(), n_bos);
+    const std::string probe = sys_render_text(e, s, m, probe_tools, n_bos);
+    const std::string bare = sys_render_text(e, s, m, nullptr, n_bos);
+    const size_t iw = with.find(mark), ip = probe.find(mark), ib = bare.find(mark);
+    if (iw == std::string::npos || ip == std::string::npos || ib == std::string::npos)
+        return false;
+    // the tool list's opening: what the renders with two different tool lists share after the text
+    const std::string bw = with.substr(iw + mark.size()), bp = probe.substr(ip + mark.size());
+    size_t c = 0;
+    while (c < bw.size() && c < bp.size() && bw[c] == bp[c])
+        c++;
+    const std::string head = bw.substr(0, c), tail = bare.substr(ib + mark.size());
+    // a session started with tools: text between the opening and the tool list
+    if (iw == ip && old.compare(0, iw, with, 0, iw) == 0 && !head.empty())
+    {
+        const size_t at = old.find(head, iw);
+        if (at != std::string::npos)
+        {
+            *text = old.substr(iw, at - iw);
+            return true;
+        }
+    }
+    // a session started without tools
+    if (old.compare(0, ib, bare, 0, ib) == 0 && old.size() >= ib + tail.size() && old.compare(old.size() - tail.size(), tail.size(), tail) == 0)
+    {
+        *text = old.substr(ib, old.size() - tail.size() - ib);
+        return true;
+    }
+    return false;
+}
+
+//------------------------------------------------------------
 //Func : tools_align
 //a running session whose system part lacks a tool the request offers (the server adds qml__read_attachment when a
 //message carries a file, a client adds a tool later): the system part is written again with the request's tools,
 //as llama.cpp / vLLM render the whole list on every request, and the session's KV is computed again from the start.
 //Otherwise the model sees a tool named in the chat but not in its tool list and answers that it cannot use it
 //(4090 web UI: a PDF in a running chat, "the attachment cannot be read"). Templates that put the list into the first
-//user message (Llama 3) and sessions with RIG records kept in the system text are left as they are.
+//user message (Llama 3) and sessions with RIG records kept in the system text are left as they are. A request without
+//a system message keeps the session's own system text (sys_kept_text); when it cannot be read back the session is left
+//as it is (before, the operator's system text replaced it: a session_id client's 8,609-row system part became 344 rows)
 //  in: e; s — slot (resident, KV complete); q — request
 // out: QML_OK, a store status
 //------------------------------------------------------------
@@ -2741,11 +2812,36 @@ qml_status_t tools_align(qml_engine * e, slot_t & s, req_t * q)
         return QML_OK;                                          // records in the system text would be lost
     // the system part as a new session would write it now, then the session's turns after it
     const uint32_t n_bos = s.rows[0].token_id == e->model->vocab.bos_id && (s.rows[0].flags & QML_TOK_SYSTEM_PFX) ? 1 : 0;
-    const std::string sys_dated = sys_text_of(e, s, q);
+    std::string sys_dated;
+    qml_tok_source_t src = q->has_system ? QML_SRC_USER : QML_SRC_OPERATOR;
+    if (q->has_system)
+        sys_dated = sys_text_of(e, s, q);
+    else
+    {
+        // no system message in the request: the session's own text
+        std::string old;
+        for (uint32_t i = n_bos; i < P; i++)
+        {
+            const int32_t k = qml_token_piece(e->tok, s.rows[i].token_id, 0, piece, sizeof piece);
+            if (k > 0)
+                old.append(piece, QML_CAST(size_t, k));
+        }
+        std::string kept;
+        if (!sys_kept_text(e, s, old, q->tools, n_bos, &kept))
+        {
+            qml_log(QML_LOG_WARN, "engine", "session %s: tools added since its start, its system text not read back: system part kept",
+                    s.id.session_id);
+            s.tools_seen = h;
+            return QML_OK;
+        }
+        if (kept != e->p.system_prompt)
+            src = QML_SRC_USER;
+        sys_dated = e->date_in_text ? date_text(e, s.date.fixed_day, kept) : kept;
+    }
     const char * sys = sys_dated.c_str();
     std::vector<qml_token_rec_t> buf(std::min<size_t>(k_max_turn_rows, 4096 + (strlen(sys) + q->tools.size()) * 2));
     qml_tokenizer_text_scope(0);                                // after BOS, or the start
-    const int32_t n = qml_context_system_turn_tools(e->tok, q->has_system ? QML_SRC_USER : QML_SRC_OPERATOR, sys, q->tools.c_str(),
+    const int32_t n = qml_context_system_turn_tools(e->tok, src, sys, q->tools.c_str(),
                                                     e->date_enabled ? &s.date : nullptr, 0, QML_CAST(int32_t, n_bos), buf.data(),
                                                     QML_CAST(int32_t, buf.size()), nullptr);
     if (n <= 0)

@@ -4,7 +4,7 @@
 
 - **RTX 3080 10 GB with 16 GB of host memory:** Qwen4-35B-A3B Q8_0 and UD-Q4_K_XL start with `--expert-host hybrid`;
   the experts that fit neither the GPU cache nor the host budget stay in the model file and are copied in as needed.
-  UD-Q4_K_XL one user: 65.5 ms/token English, 40.3 ms/token Korean (SATA SSD).
+  UD-Q4_K_XL one user: 65.5 ms/token English, 40.3 ms/token Korean (SATA SSD). Qwen3-30B-A3B Q4_K_M: 48.4 / 25.7 ms/token.
 - **Amazon Ergo 1.1T on two B200:** one user 24.67 -> 23.73 ms/token (42 tokens/s) with the same answers: Q, K and V
   in one launch, the norms and residual blends in one launch, ReLU^2 in the shared expert's up projection.
   With `--image-dtype q8_0` the dense matrices become Q8_0 at load: 19.6-20.0 ms/token (50 tokens/s); the answers

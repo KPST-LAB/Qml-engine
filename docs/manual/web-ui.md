@@ -81,6 +81,7 @@ At start the log shows the listen address and the engines, for example
 | `signup` | `approve`: an account works after an administrator approves it. `open`: it works at once. `off`: only administrators make accounts | `approve` |
 | `db` | Account store: a file path (SQLite) or a PostgreSQL DSN without a password | `var/accounts.db` |
 | `admin_password_file` | File whose first line is the first administrator's password (section 4) | a random temporary password |
+| `user_skills` | `true`: every account may register its own skills (section 14). `false`: only administrators register skills | `true` |
 | `month_token_limit` | Monthly token limit shown on the usage screen; `0` = not shown | not shown |
 | `var` | Folder for the web UI's own data | `var` |
 | `detached_limit_s` | A request still running this many seconds after its browser left is stopped | `1800` |
@@ -205,6 +206,7 @@ The request format of `/v1` is described in [api.md](api.md).
 | **New chat** and the chat list | Everyone | Chat with the engine; attach files; turn tools on or off for a chat |
 | **My files** | Everyone | Attachments and files made by tools |
 | **Scheduled tasks** | Everyone | Questions run at set times; results arrive as notices |
+| **Skills** | Everyone | Skills in the SKILL.md folder format: register, turn on or off, export, delete (section 14) |
 | **Usage** | Everyone | Tokens and processing time per day; administrators see all accounts |
 | **Account · API key** | Everyone | Personal API keys, password change |
 | **Engines** | Everyone | State and model of each engine; the default engine per feature (chat, scheduled tasks) |
@@ -271,7 +273,9 @@ The choice is kept in the browser (`localStorage` key `qc.lang`: `en` or `ko`). 
 |---|---|
 | Accounts: id, role, state, times, password hash; API keys as SHA-256 hashes | `db` (SQLite file with mode 600, or PostgreSQL) |
 | Chats, messages, attachments, made files, knowledge collections, conversation memory | The engine, per account (encrypted per chat when the user picks it and the engine has `--kek-file`) |
-| Schedules, run records, notices, default engine, ids of made files | `var/users/<user>.json` |
+| Schedules, run records, notices, default engine, ids of made files; skills an account turned off (`prefs.skills_off`); the skills a chat started with | `var/users/<user>.json` |
+| Skills: one row per skill (`ui_skill`) and per version (`ui_skill_version`) | `db` |
+| Skill files, per version | `var/skills/<skill id>/<version>/` |
 | Token and processing-time counts of relayed answers | `var/usage.json` |
 | Login tokens | Memory only |
 
@@ -297,3 +301,68 @@ HTTPS, and let the web UI listen on `127.0.0.1`:
 
 - Scheduled tasks run inside the web UI server, so they run only while it is up.
 - Usage counts cover only requests that went through the web UI; GPU time is not reported by the engine.
+
+## 14. Skills
+
+A skill is a folder with a `SKILL.md` file in the Agent Skills format
+([agentskills.io/specification](https://agentskills.io/specification)): a YAML frontmatter with `name` and
+`description`, then Markdown instructions. A skill may also hold `scripts/`, `references/` and `assets/` folders.
+Skills belong to the web UI, not to the engine: the engine receives them as an ordinary system message.
+
+| Kind | Registered by | Seen by |
+|---|---|---|
+| Tenant skill | An administrator | Every account; on by default, each account may turn it off for itself |
+| My skill | Any account (only administrators when `user_skills` is `false`) | Only that account |
+
+**Register.** Open **Skills** and choose **Register a skill**. Give a `.zip` of the skill folder (5 MB at most) or
+paste the text of a `SKILL.md`. The web UI checks:
+
+- `name`: 1 to 64 lowercase letters, digits and `-`, without a leading or trailing `-` and without `--`. It must be
+  the same as the folder name in the `.zip`.
+- `description`: 1 to 1,024 characters. `compatibility`, when given: 500 characters at most. `metadata`: a list of
+  `key: value` strings.
+- The `.zip`: at most 100 files and 20 MB unpacked; `SKILL.md` at the top of the skill folder, 256 KB at most.
+  Paths with `..`, absolute paths and symbolic links are refused. `__MACOSX/` entries are skipped.
+
+Registering the same `name` again in the same place (the tenant, or the same account) makes a new version of that
+skill. Earlier versions are kept and listed on the skill's page with their time, account and SHA-256.
+
+**Scripts are not run.** Files under `scripts/` are stored and exported but never run: the web UI has no isolated
+place to run them. The skill list marks such skills with **Scripts not run**, and the system message says so.
+
+**What a chat receives.** When a new chat sends its first request, the web UI puts one system message in front:
+
+```
+You can use the following skills (Agent Skills). Each line is a skill's name and when to use it.
+- report-style: Use when writing reports.
+- pdf-notes: Use for notes from PDF files.
+Files in the scripts/ folder of a skill cannot be run here.
+
+# Skill: pdf-notes
+(the SKILL.md text without its frontmatter)
+```
+
+- The list holds every skill that is on for the account: tenant skills first, then the account's own, each in
+  name order.
+- The **Skills N** button of a new chat opens the list. A skill ticked there goes in with its whole `SKILL.md` text.
+- The engine keeps this system message for the whole session. Skills turned on or off later apply from the next new
+  chat. The chat keeps the skill ids and versions it started with, and its **Skills N** button shows how many.
+- Scheduled tasks receive the same list, without the `SKILL.md` texts.
+- With no skill on, the request is exactly as without this feature.
+- Requests of OpenAI clients with a `qck_` key are relayed unchanged: skills are not added to them.
+
+**Other actions.** On a skill's page: **Export .zip** (the current version, under a folder named as the skill).
+The owner or an administrator may **Suspend** a skill (off for every account until **Use again**) or **Delete** it
+with every version. Removing an account removes its own skills; tenant skills stay.
+
+API of these screens (login token):
+
+| Call | What it does |
+|---|---|
+| `GET /api/skills` | `{skills, admin, upload}`: the skills the caller sees, each with `id`, `scope` (`tenant` or `user`), `name`, `description`, `version`, `state` (`active` or `disabled`), `enabled` (on for the caller), `files`, `scripts`, `size`, `sha256`, `can_edit` |
+| `POST /api/skills` | `{scope, zip}` (a base64 `.zip`) or `{scope, text}` (the `SKILL.md` text); `scope` `tenant` (administrators) or `user` |
+| `GET /api/skills/{id}` | The fields above, `file_list`, `skill_md`, `body` (without the frontmatter) and `versions` |
+| `PATCH /api/skills/{id}` | `{enabled}`: on or off for the caller. `{state}`: owner or administrator |
+| `DELETE /api/skills/{id}` | Owner or administrator |
+| `GET /api/skills/{id}/export` | The `.zip` |
+

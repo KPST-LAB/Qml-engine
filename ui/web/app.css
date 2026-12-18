@@ -272,3 +272,16 @@ button.filechip:hover{border-color:var(--b2);background:var(--soft2)}
 .mcard .mname{font-size:15px;font-weight:700;word-break:break-all;letter-spacing:0}
 .mkv{margin-top:10px;display:flex;flex-direction:column;gap:5px;font-size:13px}.mkv div{display:flex;justify-content:space-between;gap:10px}.mkv span{color:var(--t3)}.mkv b{color:var(--t1);font-weight:600;text-align:right}
 .spark{width:100%;height:44px;display:block;margin-top:8px}
+
+/* skills */
+.dlg.wide{max-width:760px}
+.lrow .sk-name{display:flex;flex-direction:column;gap:2px;flex:1 1 auto;min-width:0;padding:0;border:0;background:none;text-align:left;cursor:pointer}
+.lrow .sk-name:hover .tt{color:var(--blue2)}
+.sk-desc{margin:0;color:var(--t2);font-size:13.5px;line-height:1.6;overflow-wrap:anywhere}
+.sk-box{border:1px solid var(--b1);border-radius:var(--r);background:#fff;max-height:160px;overflow:auto}
+.sk-box>div{display:flex;align-items:center;gap:10px;min-height:34px;padding:6px 12px;font-size:12.5px;border-top:1px solid var(--b3);color:var(--t2)}
+.sk-box>div:first-child{border-top:0}
+.sk-box svg{color:var(--t4);flex-shrink:0}
+.sk-md{margin:0;padding:12px 14px;background:var(--soft2);border:1px solid var(--b1);border-radius:var(--r);font-family:var(--mono);font-size:12.5px;line-height:1.6;letter-spacing:0;color:var(--t1);white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal;max-height:340px;overflow:auto}
+.sk-file{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px dashed var(--b2);border-radius:var(--r);background:var(--soft2);color:var(--t3);min-width:0}
+textarea.in.mono{font-size:12.5px;line-height:1.6}

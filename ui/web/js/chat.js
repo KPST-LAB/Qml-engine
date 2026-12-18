@@ -6,6 +6,7 @@ import { t, lang } from './lang.js';
 import { h, set, icon, toast, dialog, confirmDo, md, fmtBytes, fileIcon, toggle } from './ui.js';
 import { S, api, raw, defaultEngine, engineOf, engineLabel, fetchFile, upload, toolProviders } from './api.js';
 import { refreshSessions, sessionInfo, setTitle, chatHref } from './app.js';
+import { loadSkills, skillText } from './skills.js';
 
 let handoff = null;   // {text, files: [Attachment], engine} passed from the library screen
 // in: {text, files, engine}. out: none; opens a new chat that starts with them
@@ -47,7 +48,10 @@ export async function chatView(engineId, sessionId, agent = '') {
   if (sessionId && !info) { await refreshSessions(); info = sessionInfo(engineId, sessionId, agent); }
   const c = { engine: engineId || defaultEngine('chat'), session: sessionId, agent, chatId: (info && info.chat_id) || 'c-' + rid() + rid(),
     title: (info && info.title) || '', msgs: [], priv: !!(info && info.encrypted), tools: new Set(), toolsOn: true, pdfImage: false, think: false,
-    colls: [], rig: true, files: [], busy: false, ctrl: null, reqId: '', allow: new Set(), older: null, providers: [], samp: loadSampling() };
+    colls: [], rig: true, files: [], busy: false, ctrl: null, reqId: '', allow: new Set(), older: null, providers: [], samp: loadSampling(),
+    // skills: on = the skills on for this account (a new chat), chosen = ids whose SKILL.md body goes in too, used = the
+    // [[id, version]] the chat started with (kept with the chat; the engine keeps the system text of the first request)
+    skillsOn: [], skillsChosen: new Set(), skillsUsed: (info && info.skills) || [] };
   if (!sessionId && handoff) {
     if (handoff.engine) c.engine = handoff.engine;
     c.files = (handoff.files || []).map(a => ({ att: a, name: a.name }));
@@ -114,6 +118,35 @@ export async function chatView(engineId, sessionId, agent = '') {
   }
 
   // ---- composer parts
+  // in: none. out: none; the skills on for this account, for the chip of a new chat
+  async function loadSkillsOn() {
+    if (c.session) return;
+    try { c.skillsOn = ((await loadSkills()).skills || []).filter(s => s.enabled); } catch (e) { c.skillsOn = []; }
+    c.skillsChosen = new Set([...c.skillsChosen].filter(id => c.skillsOn.some(s => s.id === id)));
+    drawChips();
+  }
+  // in: none. out: none; a dialog: the skills on, and which of them go in with their whole SKILL.md
+  function pickSkills() {
+    const chosen = new Set(c.skillsChosen);
+    const d = dialog(t('스킬'), h('div', { class: 'col' },
+      h('div', { class: 'muted small' }, t('켜진 스킬의 이름과 설명이 이 대화의 첫 요청에 들어갑니다. 고른 스킬은 SKILL.md 본문도 들어갑니다. 대화를 시작한 뒤에는 바뀌지 않습니다.')),
+      c.skillsOn.map(s => h('label', { class: 'lrow', style: 'cursor:pointer' },
+        h('input', { type: 'checkbox', checked: chosen.has(s.id), style: 'width:20px;height:20px',
+          onchange: e => (e.target.checked ? chosen.add(s.id) : chosen.delete(s.id)) }),
+        h('span', { class: 'grow', style: 'min-width:0' }, h('span', { class: 'tt' }, s.name), h('div', { class: 'muted small', style: 'overflow-wrap:anywhere' }, s.description)))),
+      h('a', { href: '#/skills', class: 'btn s', style: 'align-self:flex-start;text-decoration:none', onclick: () => d.close() }, icon('box', 15), t('스킬 관리'))),
+    [{ label: t('취소') }, { label: t('적용'), primary: true, run: () => { c.skillsChosen = chosen; drawChips(); } }]);
+  }
+  // in: none. out: the system message for the first request of a new chat, or null when no skill is on
+  async function skillsSystem() {
+    if (c.session || !c.skillsOn.length) return null;
+    const bodies = {};
+    for (const id of c.skillsChosen) {
+      try { bodies[id] = (await api(`/api/skills/${encodeURIComponent(id)}`)).body || ''; } catch (e) { bodies[id] = ''; }
+    }
+    c.skillsUsed = c.skillsOn.map(s => [s.id, s.version]);
+    return { role: 'system', content: skillText(c.skillsOn, c.skillsChosen, bodies) };
+  }
   async function loadTools() {
     c.providers = await toolProviders(c.engine);
     c.tools = new Set([...c.tools].filter(p => c.providers.some(x => x.provider === p)));
@@ -130,6 +163,10 @@ export async function chatView(engineId, sessionId, agent = '') {
     c.colls.length ? h('button', { class: 'chip', 'aria-pressed': 'true', onclick: pickKnowledge }, icon('db', 16), t('지식 DB {0}개', c.colls.length)) : null,
     c.shared ? h('button', { class: 'chip', 'aria-pressed': 'true', title: t('공유 세션 기록을 질문에 넣습니다 (/shared off: 해제)'),
       onclick: () => { c.shared = null; drawChips(); } }, t('공유: {0}', c.shared.name || c.shared.id)) : null,
+    !c.session && c.skillsOn.length ? h('button', { class: 'chip', 'aria-pressed': 'true', onclick: pickSkills,
+      title: t('켜진 스킬이 이 대화의 첫 요청에 들어갑니다') }, icon('box', 16), t('스킬 {0}', c.skillsOn.length) + (c.skillsChosen.size ? ' · ' + t('본문 {0}', c.skillsChosen.size) : '')) : null,
+    c.session && c.skillsUsed.length ? h('a', { class: 'chip', href: '#/skills', style: 'text-decoration:none', title: t('이 대화가 시작할 때 켜져 있던 스킬') },
+      icon('box', 16), t('스킬 {0}', c.skillsUsed.length)) : null,
     c.effort ? h('button', { class: 'chip', 'aria-pressed': 'true', title: t('추론 강도 (/effort off: 해제)'),
       onclick: () => { c.effort = ''; drawChips(); } }, t('추론 {0}', c.effort)) : null,
     h('span', { class: 'grow' }),
@@ -378,9 +415,11 @@ export async function chatView(engineId, sessionId, agent = '') {
   function setSession(id) {
     if (!id || String(c.session) === String(id)) return;
     c.session = String(id);
-    api(`/api/chats/${encodeURIComponent(c.engine + ':' + c.session)}`, { method: 'PUT', json: { chat_id: c.chatId } }).catch(() => {});
+    const rec = { chat_id: c.chatId };
+    if (c.skillsUsed.length) rec.skills = c.skillsUsed;
+    api(`/api/chats/${encodeURIComponent(c.engine + ':' + c.session)}`, { method: 'PUT', json: rec }).catch(() => {});
     history.replaceState(null, '', chatHref(c.engine, c.session, c.agent));
-    drawHead();
+    drawHead(); drawChips();
   }
   function onChunk(o, m) {
     if (o.error) m.error = o.error.message || String(o.error);
@@ -423,6 +462,8 @@ export async function chatView(engineId, sessionId, agent = '') {
     c.ctrl = new AbortController();
     c.reqId = 'ui-' + rid();
     const first = !c.session;
+    // a new chat: the skills on go in as a system message in front (the engine keeps it for the whole session)
+    if (first) { const sm = await skillsSystem(); if (sm) body = { ...body, messages: [sm, ...body.messages] }; }
     m.t0 = m.t0 || Date.now();
     const tick = setInterval(draw, 1000);                     // the elapsed time of the progress line
     let ended = false;
@@ -1042,6 +1083,7 @@ export async function chatView(engineId, sessionId, agent = '') {
   drawPend(); drawChips(); layout();
   // the suggestions depend on the engine's tools (image making): drawn again once they are known
   loadTools().then(() => { if (!c.msgs.length && !c.session) layout(); });
+  loadSkillsOn();
   if (c.session) { loadSettings(); loadPage(null).then(follow); }
   return { el, title: c.title || t('새 대화'), leave: () => {
     c.left = true; if (c.ctrl) c.ctrl.abort();

@@ -50,7 +50,7 @@ refuses a GPU of another generation.
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | `--expert-host lend --ple-host file --batch 256 --prefill-batch 1024` |
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0, all weights in the shared memory | no `--expert-host` needed |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | see section 4 |
-| RTX 3080 10 GB (16 GB host) | Qwen4-35B-A3B Q8_0 or UD-Q4_K_XL | `--slots 1 --ctx 4096 --batch 256 --prefill-batch 1024 --expert-host hybrid`: the experts that fit neither the GPU cache nor the host budget stay in the model file and are copied in as needed; one user only (several users fill the SSD reads: 12 users on 4 slots timed out on a SATA SSD) |
+| RTX 3080 10 GB (16 GB host) | Qwen4-35B-A3B Q8_0 or UD-Q4_K_XL, Qwen3-30B-A3B Q4_K_M | `--slots 1 --ctx 4096 --batch 256 --prefill-batch 1024 --expert-host hybrid`: the experts that fit neither the GPU cache nor the host budget stay in the model file and are copied in as needed; one user only (several users fill the SSD reads: 12 users on 4 slots timed out on a SATA SSD) |
 
 The conversation memory (TAWT and RIG) is on with the option sets above: give the embedding model with
 `--embed-model bge-m3-f16.gguf` or put it next to the model ([install.md](install.md) section 5). The Jetson AGX Orin
@@ -101,6 +101,7 @@ by the time until the last one ends. Temperature 0 unless named; the engine runs
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | section 4 | 1 user, 256-token answers | 2026-12-16 |
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | RIG off (`--embed-model none`); 8 users: `--slots 8 --ctx 4096`; all weights in the shared memory | 1 user, 400-token answers (the range of runs at different times); 8 users, 256-token answers | 2026-12-17 |
 | RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q4_K_XL | `--slots 1 --ctx 4096 --batch 256 --prefill-batch 1024 --expert-host hybrid --embed-model none --date-line off`, no environment variables | 1 user, 256-token answers in English and Korean, temperature 0, the second of two runs | 2026-12-18 |
+| RTX 3080 (16 GB host, SATA SSD) | Qwen3-30B-A3B Q4_K_M | `--slots 1 --ctx 8192 --batch 256 --prefill-batch 1024 --expert-host hybrid --embed-model none --date-line off`, no environment variables (`--ctx 8192`: the long prompt is 5,425 tokens with this tokenizer) | 1 user, 256-token answers in English and Korean, temperature 0, the second of two runs | 2026-12-18 |
 
 With the model's own sampling (temperature 1.0 and its top_p / top_k) one user decodes 0.2-0.3 ms a token slower on
 the GPUs above (the token is chosen on the GPU). Models whose defaults give no top_k (Amazon Ergo: top_p 0.99, top_k 0)

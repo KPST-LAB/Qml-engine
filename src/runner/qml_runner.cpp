@@ -3852,8 +3852,10 @@ qml_tensor_status_t record(qml_runner * d, uint32_t S, uint32_t rows, const std:
         if ((r = qml_runner_ffn_ops(y.ffn_kind)->step(ac, l)) != QML_TENSOR_OK)
             return r;
         // gated multi-stream residual with the BF16 expert block: the experts' sum and the shared expert's output are added by the
-        // mix (the same adds in the same order, two launches less)
-        const bool madd = m.mhc_rank && !has(y.ffn_pre_norm_2) && has(y.gate_exps) && d->sm_sum && !pend && !has(y.steer);
+        // mix (the same adds in the same order, two launches less); with the quantized expert kernel (shq: the experts already in
+        // h) the shared expert's output alone (sm_sum NULL: add_b, the add ew_add did, one launch less)
+        const bool madd = m.mhc_rank && !has(y.ffn_pre_norm_2) && has(y.gate_exps) && !pend && !has(y.steer) &&
+                          (d->sm_sum || (shq && !has(y.ple_inp_gate) && !has(y.out_scale)));
         if ((shq && cudaStreamWaitEvent(d->st, d->ev_join, 0) != cudaSuccess && (r = QML_TENSOR_E_CUDA) != QML_TENSOR_OK) ||
             (shx && !madd && (r = ew_add(d->h, E, d->sh_o, E, S, E, d->st)) != QML_TENSOR_OK) || (r = steer_add(d, l, d->h, E, S, steer_sel)) != QML_TENSOR_OK)
             return d->rec_line = __LINE__, r;

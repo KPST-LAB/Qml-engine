@@ -7,6 +7,7 @@ import { S, api, loadEngines, defaultEngine, engineLabel } from './api.js';
 import { chatView } from './chat.js';
 import { libraryView } from './library.js';
 import { tasksView } from './tasks.js';
+import { skillsView } from './skills.js';
 import { usageView } from './usage.js';
 import { monitorView } from './monitor.js';
 import { enginesView } from './engines.js';
@@ -97,6 +98,7 @@ function buildShell() {
     search,
     nav('lib', 'folder', t('내 자료'), '#/lib'),
     nav('tasks', 'clock', t('예약 작업'), '#/tasks'),
+    nav('skills', 'box', t('스킬'), '#/skills'),
     nav('usage', 'chart', t('사용량'), '#/usage'),
     nav('monitor', 'radio', t('모니터'), '#/monitor'),
     nav('account', 'lock', t('계정 · API key'), '#/account'),
@@ -135,6 +137,7 @@ const ROUTES = [
   [/^#\/c\/([^/]+)\/([^/]+)(?:\/([^/]+))?$/, 'chat', m => chatView(decodeURIComponent(m[1]), decodeURIComponent(m[2]), m[3] ? decodeURIComponent(m[3]) : '')],
   [/^#\/lib$/, 'lib', () => libraryView()],
   [/^#\/tasks$/, 'tasks', () => tasksView()],
+  [/^#\/skills$/, 'skills', () => skillsView()],
   [/^#\/usage$/, 'usage', () => usageView()],
   [/^#\/monitor$/, 'monitor', () => monitorView()],
   [/^#\/engines$/, 'engines', () => enginesView()],

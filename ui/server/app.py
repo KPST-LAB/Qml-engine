@@ -31,6 +31,7 @@ WEB = os.path.join(ROOT, "web")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import accounts  # noqa: E402
 import monitor
+import skills  # noqa: E402
 
 ADMIN = accounts.ADMIN   # the first administrator; administrators reach the engine as its tenant administrator (role "tenant")
 EXTERNAL_TENANT = "external"   # the engines' tenant of the external API integration (GET /api/admin/usage reads its counters)
@@ -286,7 +287,12 @@ def ask_engine(user, e, kind, prompt, tools, agent="", knowledge=None, files=Non
     if files:
         content = [{"type": "text", "text": prompt}] + [
             {"type": "file", "file": {"file_id": f}} for f in files]
-    body = {"messages": [{"role": "user", "content": content}], "stream": False,
+    msgs = [{"role": "user", "content": content}]
+    # the skills on for the user (names and descriptions) as a system message; none on: the request as before
+    sys_text, _ = skills.system_text(user, load_user(user)["prefs"].get("skills_off", []))
+    if sys_text:
+        msgs.insert(0, {"role": "system", "content": sys_text})
+    body = {"messages": msgs, "stream": False,
             "priority": "background", "server_tools": tools or [],
             "chat_id": chat_id or (kind + "-" + secrets.token_hex(6)),
             "chat_template_kwargs": {"enable_thinking": False}}
@@ -366,6 +372,30 @@ ERROR_REPORT = {"pos": None}   # read position in the error_check.py result file
 # English of the error messages, for requests of the web UI in English (header X-QML-UI-Lang: en); other requests
 # keep the Korean text
 TEXT_EN = {
+    "SKILL.md는 --- 줄로 시작하는 frontmatter가 있어야 합니다": "SKILL.md must start with a frontmatter that begins with a --- line",
+    "SKILL.md frontmatter의 끝 --- 줄이 없습니다": "The frontmatter of SKILL.md has no closing --- line",
+    "name은 1~64자의 영문 소문자, 숫자, -이고 -로 시작하거나 끝나지 않으며 --가 없어야 합니다":
+        "name is 1 to 64 lowercase letters, digits and -, without a leading or trailing - and without --",
+    "폴더 이름과 name이 같아야 합니다": "The folder name and name must be the same",
+    "description은 1~1024자여야 합니다": "description must be 1 to 1024 characters",
+    "compatibility는 500자 이내여야 합니다": "compatibility must be 500 characters or fewer",
+    "metadata는 문자열 key: value 목록이어야 합니다": "metadata must be a list of key: value strings",
+    ".zip 내용을 읽지 못했습니다": "The .zip could not be read",
+    ".zip은 5 MB 이내여야 합니다": "The .zip must be 5 MB or smaller",
+    ".zip 형식이 아닙니다": "The file is not a .zip",
+    "파일은 100개 이내여야 합니다": "A skill has 100 files at most",
+    "풀었을 때 20 MB 이내여야 합니다": "A skill is 20 MB at most when unpacked",
+    "SKILL.md가 스킬 폴더 맨 위에 있어야 합니다": "SKILL.md must be at the top of the skill folder",
+    "scope는 tenant 또는 user입니다": "scope is tenant or user",
+    "tenant 스킬은 관리자만 등록합니다": "Only administrators register tenant skills",
+    "이 서버에서는 관리자만 스킬을 등록합니다": "On this server only administrators register skills",
+    "SKILL.md는 256 KB 이내여야 합니다": "SKILL.md must be 256 KB or smaller",
+    "SKILL.md는 UTF-8이어야 합니다": "SKILL.md must be UTF-8",
+    "이 스킬을 바꿀 권한이 없습니다": "You may not change this skill",
+    "state는 active 또는 disabled입니다": "state is active or disabled",
+    ".zip 파일이나 SKILL.md 본문이 필요합니다": "A .zip file or the text of a SKILL.md is needed",
+    "없는 스킬입니다": "No such skill",
+    "지원하지 않는 방식입니다": "Method not supported",
     "비밀번호는 8자 이상이어야 합니다": "The password needs 8 characters or more",
     "가입을 받지 않는 서버입니다. 관리자에게 계정을 요청하십시오": "This server takes no sign-ups. Ask an administrator for an account",
     "아이디는 영문 소문자, 숫자, _ . - 로 3~32자이고 소문자나 숫자로 시작합니다 (admin 제외)":
@@ -828,6 +858,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.err(400, "user", why) if why else self.send_json({})
             if len(seg) == 3 and method == "DELETE":
                 why = accounts.delete_user(user, seg[2])
+                if not why:
+                    skills.delete_owner(seg[2])
                 return self.err(400, "user", why) if why else self.send_json({})
         if seg == ["prefs"] and method == "PUT":
             b = self.body_json()
@@ -875,6 +907,8 @@ class Handler(BaseHTTPRequestHandler):
             d = load_user(user)
             runs = [r for r in d["runs"] if not q.get("of") or r.get("of") == q["of"]]
             return self.send_json({"runs": runs[:int(q.get("limit", 20))]})
+        if seg[:1] == ["skills"]:
+            return self.skills_api(user, method, seg[1:])
         if seg[:1] == ["notices"]:
             with LOCK:
                 d = load_user(user)
@@ -885,6 +919,81 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"notices": d["notices"][:50],
                                    "unread": sum(1 for n in d["notices"] if not n["read"])})
         self.err(404, "not_found", "없는 경로입니다")
+
+    def skills_api(self, user, method, rest):
+        """/api/skills: GET the skills the caller sees, POST one (a base64 .zip in zip, or SKILL.md text in text; scope
+        tenant (administrators) or user). /api/skills/{id}: GET details, PATCH {enabled} (the caller's own on / off, in
+        prefs skills_off) or {state} (owner or administrator), DELETE. /api/skills/{id}/export: the .zip."""
+        admin = accounts.is_admin(user)
+        off = load_user(user)["prefs"].get("skills_off", [])
+        if not rest:
+            if method == "GET":
+                return self.send_json({"skills": skills.listing(user, admin, off), "admin": admin,
+                                       "upload": bool(admin or CFG.get("user_skills", True))})
+            if method != "POST":
+                return self.err(405, "method", "지원하지 않는 방식입니다")
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > skills.BODY_MAX:
+                # read the body away (up to 64 MB) so the client gets the answer instead of a broken connection
+                while n > 0 and n <= 64 << 20:
+                    k = len(self.rfile.read(min(n, 1 << 20)) or b"")
+                    if not k:
+                        break
+                    n -= k
+                self.close_connection = True
+                return self.err(413, "skill", ".zip은 5 MB 이내여야 합니다")
+            b = self.body_json()
+            if isinstance(b.get("zip"), str) and b["zip"]:
+                files, folder, why = skills.unpack(b["zip"])
+            elif isinstance(b.get("text"), str) and b["text"].strip():
+                files, folder, why = {"SKILL.md": b["text"].encode()}, "", ""
+            else:
+                files, folder, why = {}, "", ".zip 파일이나 SKILL.md 본문이 필요합니다"
+            if not why:
+                d, why = skills.register(user, admin, b.get("scope", "user"), files, folder, CFG.get("user_skills", True))
+            return self.err(400, "skill", why) if why else self.send_json(d)
+        row = skills.get(rest[0], user)
+        if row and not skills.visible(row, user) and not admin:
+            row = None
+        if not row:
+            return self.err(404, "not_found", "없는 스킬입니다")
+        if rest[1:] == ["export"] and method == "GET":
+            data = skills.export(row)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", 'attachment; filename="%s.zip"' % row["name"])
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if rest[1:]:
+            return self.err(404, "not_found", "없는 경로입니다")
+        if method == "GET":
+            return self.send_json(skills.detail(row, user, admin, off))
+        if method == "PATCH":
+            b = self.body_json()
+            if "state" in b:
+                if not skills.can_edit(row, user, admin):
+                    return self.err(403, "skill", "이 스킬을 바꿀 권한이 없습니다")
+                why = skills.set_state(row, b["state"])
+                if why:
+                    return self.err(400, "skill", why)
+            if "enabled" in b:
+                with LOCK:
+                    d = load_user(user)
+                    off = [x for x in d["prefs"].get("skills_off", []) if x != row["skill_id"]]
+                    if not b["enabled"]:
+                        off.append(row["skill_id"])
+                    d["prefs"]["skills_off"] = off
+                    save_user(user, d)
+            return self.send_json(skills.public(skills.get(row["skill_id"], user) or row, user, admin, off))
+        if method == "DELETE":
+            if not skills.can_edit(row, user, admin):
+                return self.err(403, "skill", "이 스킬을 바꿀 권한이 없습니다")
+            skills.delete(row)
+            return self.send_json({})
+        return self.err(405, "method", "지원하지 않는 방식입니다")
 
     def sessions(self, user):
         """Chat list of every engine that answers, newest first, with this server's chat id map."""
@@ -901,7 +1010,9 @@ class Handler(BaseHTTPRequestHandler):
                 s["engine"] = e["id"]
                 # records written earlier have the percent-encoded key
                 key = e["id"] + ":" + str(s.get("id"))
-                s["chat_id"] = (d["chats"].get(key) or d["chats"].get(urllib.parse.quote(key, safe="")) or {}).get("chat_id", "")
+                rec = d["chats"].get(key) or d["chats"].get(urllib.parse.quote(key, safe="")) or {}
+                s["chat_id"] = rec.get("chat_id", "")
+                s["skills"] = rec.get("skills", [])   # [[skill id, version]] the chat started with
                 out.append(s)
         out.sort(key=lambda s: -(s.get("updated") or 0))
         self.send_json({"sessions": out})
@@ -1101,6 +1212,7 @@ def main():
         return
     os.makedirs(os.path.join(CFG["var"], "users"), exist_ok=True)
     accounts.open_db(db)
+    skills.open_store(CFG["var"])
     if not pg:
         os.chmod(db, 0o600)
     pw_file = a.admin_password_file or CFG.get("admin_password_file") or ""

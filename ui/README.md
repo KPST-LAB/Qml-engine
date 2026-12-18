@@ -47,6 +47,7 @@ run beside the server, and USER's earlier logins end at their next request. See 
 | `tenant` | tenant name sent to the engine for every account (default `default`) |
 | `signup` | `approve` (default: an account works after an administrator approves it), `open` (at once), `off` (administrators make accounts) |
 | `db` | accounts store: a file path (default `var/accounts.db`, SQLite) or a PostgreSQL DSN without a password, `postgresql://user@host:5432/qml_ui`; the password is read by libpq from `~/.pgpass` (mode 600) or the file `PGPASSFILE` names, never from this file or the command line |
+| `user_skills` | `true` (default): every account may register its own skills; `false`: only administrators |
 | `month_token_limit` | monthly token limit shown on the usage screen (0 = not shown) |
 | `var` | folder for this server's own data (default `var`) |
 | `engines[]` | `id`, `title`, `url`, `auth` (`none`: development engines with `--trust-identity-headers`; `key`; `gateway`), `secret_file` (key or gateway secret; keep it out of version control) |
@@ -57,7 +58,8 @@ run beside the server, and USER's earlier logins end at their next request. See 
 |---|---|
 | accounts: id, role, state, times, PBKDF2-SHA256 password hash; API keys as SHA-256 hashes | `db` (SQLite file mode 600, or PostgreSQL) |
 | chats, messages, attachments, made files, knowledge DBs, conversation memory | the engine (per account; encrypted per chat when the user picks it and the engine has `--kek-file`) |
-| schedules, run records, notices, default engine, ids of made files | `var/users/<user>.json` |
+| schedules, run records, notices, default engine, ids of made files, skills turned off (`prefs.skills_off`), the skills a chat started with | `var/users/<user>.json` |
+| skills (SKILL.md folders): `ui_skill`, `ui_skill_version`; their files | `db`; `var/skills/<skill id>/<version>/` |
 | token and processing-time counts of relayed answers | `var/usage.json` |
 | sampling of the chat requests (`temperature` 0 by default, `top_p`, `top_k`, `max_tokens`; an empty value is left out, so the engine uses the model file's value): the chat's "temp" button or `/temp`, `/max` | the browser (`localStorage` `qml.sampling`) |
 
@@ -78,6 +80,7 @@ minutes.
 | `GET /api/keys`, `POST /api/keys` `{name}`, `DELETE /api/keys/{id}` | a login | the key text only in the POST reply |
 | `GET /api/monitor` | a login | the screen "Monitor": `engines` (state, model, busy / queued), `series` (150 samples, one every 2 s, of this server machine: `gpu` %, `vram` GB, `temp`, `power` W, `cpu` %, `ram` GB, `disk_r` / `disk_w` MB/s, `decode` / `prefill` t/s of the last answer), `host`, `has_gpu`, `speed`, `requests` (the last 80 relayed answers with the engine's own times: an administrator every account's, else the caller's), `total`, `engine_mon` (administrators: each engine's own `GET /v1/qml/monitor` answer, asked every 5 s, for engine builds that have that path; the screen then draws the engine machine's GPU / CPU / memory / disk, the engine process's memory and its warnings in place of this machine's) |
 | `GET /api/admin/users`, `PATCH /api/admin/users/{id}` `{state, role, password}`, `DELETE /api/admin/users/{id}` | an administrator | |
+| `GET /api/skills`, `POST /api/skills` `{scope, zip \| text}`, `GET` / `PATCH` `{enabled \| state}` / `DELETE /api/skills/{id}`, `GET /api/skills/{id}/export` | a login (tenant skills: an administrator registers, stops, deletes) | the skills screen; see docs/manual/web-ui.md section 14 |
 | `/v1/qml/mcp-connections` (relayed) | an administrator | the screen "MCP connections": remote MCP servers of an engine in OpenAI's MCP tool form, who may use them, check (docs/manual/tools.md; a key needs the engine's `--kek-file`) |
 | `/v1/*` | a login or a `qck_` key | relayed to the engine with the account's identity |
 
@@ -89,8 +92,9 @@ choice is kept in the browser (`localStorage` `qc.lang`: `en` / `ko`). The scree
 
 - `server/app.py` — static files, the API above, relay of `/v1/*` to the chosen engine with the account's identity, the loop that runs schedules and puts the default tool policy.
 - `server/accounts.py` — accounts, login tokens, API keys, SQLite / PostgreSQL.
+- `server/skills.py` — skills (Agent Skills SKILL.md folders): checks, versions, files, export, the system message of a new chat's first request and of scheduled tasks.
 - `server/monitor.py` — samples of this machine, each engine's own samples (`GET /v1/qml/monitor`, every 5 s) and the last relayed answers for the monitor screen.
-- `web/` — `index.html`, `app.css`, `js/` (`app` shell and router, `account` login / account / administrator screens, `chat`, `library`, `tasks`, `usage`, `engines`, `api`, `ui`, `lang` screen language: `t()` and the English text of every Korean screen text).
+- `web/` — `index.html`, `app.css`, `js/` (`app` shell and router, `account` login / account / administrator screens, `chat`, `library`, `tasks`, `skills`, `usage`, `engines`, `api`, `ui`, `lang` screen language: `t()` and the English text of every Korean screen text).
 
 ## Not connected yet
 

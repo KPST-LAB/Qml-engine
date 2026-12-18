@@ -2006,21 +2006,32 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         // experts, experts as the file has them (no conversion), a model that maps its tensors
         uint64_t other = 0;
         bool conv_exp = false;
+        std::vector<uint64_t> layer_exp(h.n_layer, 0);   // each layer's expert bytes: the cache holds at least one layer's
         for (uint32_t i = 0; i < mb->n_tensors; i++)
         {
             const qml_tensor_desc_t & d = mb->tensors[i];
             if (expert_role(d.role) && d.layer >= 0)
+            {
                 conv_exp = conv_exp || conv[i] || d.xform;
+                if (QML_CAST(uint32_t, d.layer) < h.n_layer)
+                    layer_exp[QML_CAST(size_t, d.layer)] += (d.n_bytes + 255) / 256 * 256;
+            }
             else if (d.role != QML_ROLE_PLE_TABLE)
                 other += (d.n_bytes + 255) / 256 * 256;
         }
+        const uint64_t cache_floor = layer_exp.empty() ? 0 : *std::max_element(layer_exp.begin(), layer_exp.end());
         size_t fr = 0, tot = 0;
         int integrated = 0;
         cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, x->be->device_index);
         if (cudaMemGetInfo(&fr, &tot) != cudaSuccess)
             cudaGetLastError(), fr = 0;
         const uint64_t host_room = x->host_budget > (x->ple_file ? 1ull << 30 : tab) ? x->host_budget - (x->ple_file ? 1ull << 30 : tab) : 0;
-        const uint64_t dev_room = fr > other ? fr - other : 0;
+        // the GPU's room for experts: its free memory less the other weights, what the engine keeps free beside the expert
+        // cache (expert_keep_bytes) and the cache's own floor (one layer's experts: the cache serves the layers left in host
+        // memory); without them the layers expert_resident put on the GPU left no room for the runner's buffers (RTX 3080,
+        // Qwen3-30B-A3B Q4_K_M, --slots 1 --ctx 4096: 19 layers, 6.97 GB, then "buffers")
+        const uint64_t taken = other + x->expert_keep_bytes + cache_floor;
+        const uint64_t dev_room = fr > taken ? fr - taken : 0;
         if (exp > host_room + dev_room && x->n_gpus <= 1 && !x->expert_cpu && !x->expert_peer && !integrated && !conv_exp && mb->ops->map_tensor)
         {
             x->expert_file = true;
