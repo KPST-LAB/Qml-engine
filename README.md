@@ -9,6 +9,38 @@ multi-tenant workloads** — LLM, VLM, VLA and generation models behind an OpenA
 - Tenant and user isolation, encrypted sessions, governance and auditable access.
 - https://qml.kpst.co.kr
 
+## Measured highlights: conversations that outgrow the context window
+
+A stock serving engine keeps a conversation only while it fits in the context window; the client resends the whole
+history every turn, and the oldest turns are cut or the request is refused. QML Engine keeps each conversation on the
+server: **TAWT** (turn-aligned window trim) moves the oldest whole turns to a per-session archive when the window is
+full, and **RIG** (recall of archived turns) puts back, in front of the question, only the archived turns that question
+needs, as they were spoken. Both are on by default and need no client change.
+
+| Claim | Measurement |
+|---|---|
+| Remembers far beyond the window | One conversation of **20,000 turns**, 500 questions about facts from anywhere in it: **500 / 500** on Qwen3-30B-A3B (B200 and H200, median 84 ms), Qwen3-32B, Gemma 4 31B, Qwen3-Coder 30B, DeepSeek-V4.1-Flash, Amazon Ergo 1.1T, and Qwen4-35B-A3B on an 8 GB laptop GPU |
+| Where stock engines answer nothing | 500-turn conversation past a 32K window, 78 questions on facts already outside the window: llama.cpp, vLLM and SGLang **0 / 78** each; with archive and recall in front of the same engines **78 / 80**, **78 / 78** and **72 / 78** (Llama-3.2-3B, RTX 4090) |
+| Same model, same questions | 20,000-turn conversation, 27 questions (Llama-3.3-70B FP8 on vLLM): stock **0 / 27** (130K tokens resent a turn, median 1,870 ms), window only **2 / 27**, with archive recall **27 / 27** (257 tokens recalled, median 182 ms) |
+| Facts that change | 60 facts whose value changes over the conversation: the current value **60 / 60** |
+| Less to send | The client sends only the new message: **259 tokens a request** against about **1,450** for vLLM and SGLang (Qwen3-VL-30B-A3B, H200, 128 users) |
+| Continue, not recompute | Stored KV is restored on the next turn instead of computing the history again: Amazon Ergo 1.1T on 2 x B200, 12 users x 6 turns, later-turn median **73.7 s → 34.2 s** |
+| Never another user's memory | 12 users sharing 4 slots, 6 turns each, each user's own code asked back: **24 / 24** own codes, **0** codes of another user, on every tested device |
+
+Conditions:
+
+| Row | Condition |
+|---|---|
+| 20,000 turns | The conversation is imported into one session (the last 100 turns stay in the window), questions and answers stay in the conversation, temperature 0. Engine options are the defaults (`--window` = context length, `--rig-k 3`, `--rig-budget 1024`, embedding model bge-m3) |
+| 0 / 78 vs 72-78 | Same window rule for both: past 28,000 tokens the newest 16,000 are kept; stock loses the rest, the archive keeps it and recalls it. Facts planted at 25 points, asked only once they left the window, exact match. The archive and recall ran as a layer in front of each engine with the same TAWT and RIG logic (2026-09) |
+| 0 / 27 vs 27 / 27 | Unmodified vLLM. Stock: the newest 4,369 messages (about 130K tokens) resent every turn; window only: the newest turns that fit, no recall; archive recall ran in front of vLLM with the same logic (2026-08) |
+| 259 vs 1,450 tokens | Same model and the same conversations; the stock engines need the history in every request |
+| Restore | `--slots 4 --ctx 16384`; the restore count and the times are from the engine's request trace |
+
+What it does not solve yet: in a long robot operation log where every turn looks like the others (16 shifts of executor
+reports), recall on every turn brings back look-alike reports and task completion drops to 77%. Recall that fires only
+when a question needs it is the next step.
+
 ## Status
 
 - Manuals: [`docs/manual/`](docs/manual/README.md)
@@ -28,11 +60,6 @@ multi-tenant workloads** — LLM, VLM, VLA and generation models behind an OpenA
 | Isolation | One session's KV is never used by another; the server decides which stored KV a request may reuse |
 | Security | Encrypted sessions (AES-256-GCM), keys in a file or a PKCS#11 HSM, chained audit record |
 | Governance | Per-tenant tool and model policies, tool-call approval, expiring API keys |
-
-- One conversation of 20,000 turns, 500 questions about earlier facts: 500 of 500 correct (Qwen3-30B-A3B, median 84 ms;
-  Qwen4-35B-A3B and Amazon Ergo 1.1T also 500 of 500).
-- With the session on the server a client sends only the new message: 259 tokens a request against about 1,450 for vLLM
-  and SGLang (Qwen3-VL-30B-A3B, H200, 128 users).
 
 **Model formats.** Models run in the format their publishers released (BF16, FP8, the MXFP4 experts of gpt-oss,
 DeepSeek-V4.1-Flash and Amazon Ergo); the engine never re-quantizes weights on its own. For small devices quantized
