@@ -415,8 +415,129 @@ template <int T, int OP, uint32_t KS> __global__ void __launch_bounds__(k_thread
                 o = __fmul_rn(o, sc);
             if (p.bias)
                 o = __fadd_rn(o, p.bias[row]);
+            if constexpr (OP == QML_TENSOR_MV_RELU2)
+                o = __fmul_rn(o, fmaxf(o, 0.0f));                      // the element-wise MUL of the value and its ReLU
             float * d = p.out + row;
             *d = OP == QML_TENSOR_MV_ADD ? __fadd_rn(*d, o) : o;
+        }
+#pragma unroll
+        for (uint32_t k = 0; k < KS; k++)
+            wc[k] = wn[k];
+    }
+}
+
+//------------------------------------------------------------
+//Type : xr_parts_t — up to three one-row calls on the same input row (qml_tensor_matvec3): the parts' rows one after another
+//------------------------------------------------------------
+struct xr_parts_t
+{
+    qml_tensor_mv_t p[3];
+    uint32_t        end[3];   // the end of part j's rows in the launch's row order
+    uint32_t        n;
+};
+
+//------------------------------------------------------------
+//Func : matvec_xr3_k
+//matvec_xr_k over the rows of up to three weights with the same input row, K and norm (Q, K and V of an attention layer):
+//row r of the launch is row r - end[j - 1] of part j. Per row the same loads, products, sums, butterfly, warp order, norm
+//scale and bias as matvec_xr_k of that part alone (the same bits); one launch, so the small parts (K, V: 1,024 rows, B200
+//6.5-6.8 us a call alone) run with the large one
+//  in: c — parts (S 1, op STORE); KS — K / 1024
+// out: none
+//------------------------------------------------------------
+template <int T, uint32_t KS> __global__ void __launch_bounds__(k_threads) matvec_xr3_k(xr_parts_t c)
+{
+    const int tid = threadIdx.x, lane = tid & 31, wi = tid >> 5;
+    const uint32_t n_out = c.end[c.n - 1], e0 = c.end[0], e1 = c.end[1];
+    // the parts' weights as one row order: part j's row r - end[j - 1] at w_j + (r - end[j - 1]) nb1 (one row stride, xr3_launch),
+    // its base taken once here (a part picked from the parameters for every row: B200 8192 x 8192 23.9 -> 29.7 us)
+    const uint64_t nb1 = c.p[0].nb1;
+    const uint8_t * w0 = QML_PTR_CAST(const uint8_t *, c.p[0].w), * w1 = QML_PTR_CAST(const uint8_t *, c.p[1].w) - QML_CAST(uint64_t, e0) * nb1,
+                  * w2 = QML_PTR_CAST(const uint8_t *, c.p[2].w) - QML_CAST(uint64_t, e1) * nb1;
+    // outputs and biases the same way (indexed by the launch's row)
+    float * o0 = c.p[0].out, * o1 = c.p[1].out - e0, * o2 = c.p[2].out - e1;
+    const float * b0 = c.p[0].bias, * b1 = c.p[1].bias ? c.p[1].bias - e0 : nullptr, * b2 = c.p[2].bias ? c.p[2].bias - e1 : nullptr;
+    uint4 wc[KS], wn[KS];
+    uint32_t row = blockIdx.x;
+    const auto part_of = [&](uint32_t r) { return r < e0 ? 0u : r < e1 ? 1u : 2u; };
+    const auto load = [&](uint32_t r, uint4 * dst) {
+        const uint8_t * base = r < e0 ? w0 : r < e1 ? w1 : w2;
+        const uint4 * wr = QML_PTR_CAST(const uint4 *, base + QML_CAST(uint64_t, r) * nb1);
+#pragma unroll
+        for (uint32_t k = 0; k < KS; k++)
+            dst[k] = __ldg(wr + tid + k * k_threads);
+    };
+    if (row < n_out)
+        load(row, wc);
+    qml_tensor_griddep_wait();
+    __shared__ float part[2][k_warps], part_ss[k_warps];
+    const qml_tensor_mv_t & p0 = c.p[0];
+    const bool norm = p0.norm_w != nullptr;
+    float xv[KS][8], ss = 0.0f;
+#pragma unroll
+    for (uint32_t k = 0; k < KS; k++)
+    {
+        const uint32_t k0 = (tid + k * k_threads) * 8;
+        const float4 a = __ldg(QML_PTR_CAST(const float4 *, p0.x + k0)), b = __ldg(QML_PTR_CAST(const float4 *, p0.x + k0) + 1);
+        xv[k][0] = a.x, xv[k][1] = a.y, xv[k][2] = a.z, xv[k][3] = a.w, xv[k][4] = b.x, xv[k][5] = b.y, xv[k][6] = b.z, xv[k][7] = b.w;
+        if (norm)
+        {
+            const float4 ga = __ldg(QML_PTR_CAST(const float4 *, p0.norm_w + k0)), gb = __ldg(QML_PTR_CAST(const float4 *, p0.norm_w + k0) + 1);
+            const float g[8] = { ga.x, ga.y, ga.z, ga.w, gb.x, gb.y, gb.z, gb.w };
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+            {
+                ss = __fmaf_rn(xv[k][i], xv[k][i], ss);
+                xv[k][i] = __fmul_rn(xv[k][i], g[i]);
+            }
+        }
+    }
+    float sc = 1.0f;
+    if (norm)
+    {
+        const float v = warp_sum(ss);
+        if (lane == 0)
+            part_ss[wi] = v;
+        __syncthreads();
+        float t = part_ss[0];
+#pragma unroll
+        for (int q = 1; q < k_warps; q++)
+            t = __fadd_rn(t, part_ss[q]);
+        sc = rsqrtf(__fadd_rn(__fdiv_rn(t, QML_CAST(float, p0.K)), p0.norm_eps));
+    }
+    for (uint32_t buf = 0; row < n_out; row += gridDim.x, buf ^= 1u)
+    {
+        if (row + gridDim.x < n_out)
+            load(row + gridDim.x, wn);
+        float acc = 0.0f;
+#pragma unroll
+        for (uint32_t k = 0; k < KS; k++)
+        {
+            float q[8];
+            h8_f<T>(wc[k], q);
+            float t = __fmul_rn(q[0], xv[k][0]);
+#pragma unroll
+            for (int i = 1; i < 8; i++)
+                t = __fmaf_rn(q[i], xv[k][i], t);
+            acc = __fmaf_rn(1.0f, t, acc);
+        }
+        const float v = warp_sum(acc);
+        if (lane == 0)
+            part[buf][wi] = v;
+        __syncthreads();                                               // part[buf] of this row (the row two back read already)
+        if (tid == 0)
+        {
+            const uint32_t j = part_of(row);
+            float o = part[buf][0];
+#pragma unroll
+            for (int q = 1; q < k_warps; q++)
+                o = __fadd_rn(o, part[buf][q]);
+            if (norm)
+                o = __fmul_rn(o, sc);
+            const float * bias = j == 0 ? b0 : j == 1 ? b1 : b2;
+            if (bias)
+                o = __fadd_rn(o, bias[row]);
+            (j == 0 ? o0 : j == 1 ? o1 : o2)[row] = o;
         }
 #pragma unroll
         for (uint32_t k = 0; k < KS; k++)
@@ -476,6 +597,63 @@ template <int T, int OP> bool xr_launch(const qml_tensor_mv_t & p, uint32_t s0, 
             qml_tensor_launch(matvec_xr_k<T, OP, 4>, g, dim3(k_threads), 0, st, p);
         return true;
     }
+}
+
+//------------------------------------------------------------
+//Func : xr3_blocks
+//matvec_xr3_k's grid for a device, as xr_blocks: the blocks that fit on all its SMs at once; only on compute capability 10
+//  in: T, KS
+// out: blocks (0: the kernel does not run here)
+//------------------------------------------------------------
+template <int T, uint32_t KS> uint32_t xr3_blocks()
+{
+    return qml_tensor_per_device<uint32_t>([] {
+        int dev = 0, sms = 0, per = 0, major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, matvec_xr3_k<T, KS>, k_threads, 0) != cudaSuccess)
+        {
+            cudaGetLastError();
+            return 0u;
+        }
+        return major == 10 ? QML_CAST(uint32_t, sms * per) : 0u;
+    });
+}
+
+//------------------------------------------------------------
+//Func : xr3_launch
+//up to three one-row calls by one matvec_xr3_k launch when matvec_xr_k would take each of them alone (xr_launch's conditions)
+//and they share the input row, its norm, K and the weight type (op STORE)
+//  in: parts; n; st
+// out: true when launched
+//------------------------------------------------------------
+template <int T> bool xr3_launch(const qml_tensor_mv_t * parts, uint32_t n, cudaStream_t st)
+{
+    const auto a16 = [](uint64_t v) { return v % 16 == 0; };
+    xr_parts_t c{};
+    c.n = n;
+    c.p[1].w = c.p[2].w = parts[0].w, c.p[1].out = c.p[2].out = parts[0].out;   // parts past n: never read (end[] past the rows)
+    c.end[1] = c.end[2] = ~0u;
+    for (uint32_t j = 0; j < n; j++)
+    {
+        const qml_tensor_mv_t & p = parts[j];
+        if (!p.w || !p.x || !p.out || !p.n_out || p.xq || p.w2 || p.w_type != T || p.op != QML_TENSOR_MV_STORE || p.S != 1 || p.out_type != QML_TENSOR_T_F32 ||
+            (p.mma_min_s && p.S >= p.mma_min_s) || (p.K != 4096 && p.K != 8192) || p.K != parts[0].K || p.x != parts[0].x || p.norm_w != parts[0].norm_w ||
+            (p.norm_w && p.norm_eps != parts[0].norm_eps) || !a16(QML_PTR_CAST(uintptr_t, p.w)) || !a16(p.nb1) || !a16(QML_PTR_CAST(uintptr_t, p.x)) ||
+            (p.norm_w && !a16(QML_PTR_CAST(uintptr_t, p.norm_w))) || p.nb1 != parts[0].nb1)
+            return false;
+        c.p[j] = p;
+        c.end[j] = (j ? c.end[j - 1] : 0u) + p.n_out;
+    }
+    const uint32_t b = parts[0].K == 8192 ? xr3_blocks<T, 8>() : xr3_blocks<T, 4>();
+    if (!b)
+        return false;
+    const dim3 g(std::min(b, c.end[n - 1]));
+    if (parts[0].K == 8192)
+        qml_tensor_launch(matvec_xr3_k<T, 8>, g, dim3(k_threads), 0, st, c);
+    else
+        qml_tensor_launch(matvec_xr3_k<T, 4>, g, dim3(k_threads), 0, st, c);
+    return true;
 }
 
 //------------------------------------------------------------
@@ -2264,11 +2442,20 @@ __global__ void __launch_bounds__(256) head_mv_k(const qml_tensor_head_mv_t p)
 qml_tensor_status_t qml_tensor_matvec(const qml_tensor_mv_t * p, cudaStream_t st)
 {
     if (!p || !p->w || (!p->x && !p->xq) || !p->out || !p->n_out || !p->S || p->S > QML_TENSOR_MV_MAX_S || !type_ok(p->w_type, p->K) ||
-        p->op > QML_TENSOR_MV_SITUGLU || (p->op == QML_TENSOR_MV_SITUGLU && (!(p->act_beta > 0.0f) || !(p->act_value_beta > 0.0f))) || (is_gated(p->op) && (!p->w2 || p->bias)) || (!p->xq && p->x_rs < p->K) || p->out_rs < p->n_out ||
+        p->op > QML_TENSOR_MV_RELU2 || (p->op == QML_TENSOR_MV_SITUGLU && (!(p->act_beta > 0.0f) || !(p->act_value_beta > 0.0f))) || (is_gated(p->op) && (!p->w2 || p->bias)) || (!p->xq && p->x_rs < p->K) || p->out_rs < p->n_out ||
         (!p->xq && (p->x_rs % 4 || (QML_PTR_CAST(uintptr_t, p->x)) % 16)) || p->K % 8 || (p->xq && p->norm_w) || p->mma_order > 1 ||
         (p->out_type != QML_TENSOR_T_F32 && (p->out_type != QML_TENSOR_T_BF16 || p->op == QML_TENSOR_MV_ADD || p->xq || p->w_type != QML_TENSOR_T_BF16 ||
                                           !p->mma_min_s || p->S < p->mma_min_s)))
         return QML_TENSOR_E_ARG;
+    if (p->op == QML_TENSOR_MV_RELU2)
+    {
+        // ReLU^2 on the one-row kernel only (matvec_xr_k's store); refused before any launch elsewhere
+        if (p->xq || p->w2 || p->out_type != QML_TENSOR_T_F32 || (p->mma_min_s && p->S >= p->mma_min_s) ||
+            !(p->w_type == QML_TENSOR_T_BF16 ? xr_launch<QML_TENSOR_T_BF16, QML_TENSOR_MV_RELU2>(*p, 0, 1, st)
+                                             : p->w_type == QML_TENSOR_T_F16 && xr_launch<QML_TENSOR_T_F16, QML_TENSOR_MV_RELU2>(*p, 0, 1, st)))
+            return QML_TENSOR_E_ARG;
+        return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
+    }
     if (p->xq)
     {
         // int8 inputs: the quantized types (the 16-byte loads of Q4_K / Q5_K need 16-byte aligned rows)
@@ -2348,6 +2535,11 @@ qml_tensor_status_t qml_tensor_matvec3(const qml_tensor_mv_t * parts, uint32_t n
     for (uint32_t j = 0; j < n; j++)
         if (parts[j].out_type != QML_TENSOR_T_F32)    // fp32 rows only
             return QML_TENSOR_E_ARG;
+    // one fp32 input row of F16 / BF16 weights (matvec_xr_k's calls): one matvec_xr3_k launch over the parts' rows
+    if (!parts[0].xq && parts[0].S == 1 &&
+        (parts[0].w_type == QML_TENSOR_T_BF16 ? xr3_launch<QML_TENSOR_T_BF16>(parts, n, st)
+                                              : parts[0].w_type == QML_TENSOR_T_F16 && xr3_launch<QML_TENSOR_T_F16>(parts, n, st)))
+        return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
     if (!parts[0].xq && parts[0].w_type == QML_TENSOR_T_BF16 && parts[0].mma_min_s && parts[0].S >= parts[0].mma_min_s)
     {
         // BF16 weights on tensor cores: fp32 rows, the norm and op of part 0 for all

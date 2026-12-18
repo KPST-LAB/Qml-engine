@@ -373,6 +373,21 @@ QML_API qml_tensor_status_t qml_tensor_l2norm(const float * x, uint64_t x_ts, ui
                               cudaStream_t st);
 
 //------------------------------------------------------------
+//Func : qml_tensor_norm_blend
+//per row (Amazon Ergo after the attention output and the FFN: the residual blend): x = rmsnorm(x) * xw, then h = h * c + x
+//per value, each product and sum rounded (the same bits as qml_tensor_rmsnorm of x in place, then qml_tensor_eltwise multiply
+//h by c and add x); with out2 also out2 = rmsnorm(h) * w2 of the new h (as qml_tensor_rmsnorm of h into out2); with a, first
+//a = rmsnorm(a) * aw in place and x = x + a (as qml_tensor_rmsnorm of a and qml_tensor_eltwise add); one launch instead of up
+//to six
+//  in: x (in/out), x_rs; xw — [d] or NULL; h (in/out), h_rs; c — [d]; rows; d (<= 8,192); eps; w2 — [d] or NULL; out2 (out, or
+//      NULL), out2_rs; a (in/out, or NULL), a_rs, aw — [d] or NULL; st — stream
+// out: status (QML_TENSOR_E_ARG before any launch)
+//------------------------------------------------------------
+QML_API qml_tensor_status_t qml_tensor_norm_blend(float * x, uint64_t x_rs, const float * xw, float * h, uint64_t h_rs, const float * c,
+                                                  uint32_t rows, uint32_t d, float eps, const float * w2, float * out2, uint64_t out2_rs,
+                                                  float * a, uint64_t a_rs, const float * aw, cudaStream_t st);
+
+//------------------------------------------------------------
 //Func : qml_tensor_post_add_rmsnorm
 //per row (Gemma 3 / 4 after the attention output or the FFN): h = (h + rmsnorm(x) * xw) * scale, then out = rmsnorm(h) * w;
 //rows of a multiple of 4 values on 16-byte boundaries as float4 with the sums in another order; otherwise each step the
@@ -1200,7 +1215,10 @@ typedef enum
     QML_TENSOR_MV_ADD = 1,       // out += W x (+ bias): the residual
     QML_TENSOR_MV_SWIGLU = 2,    // out = silu(W x) * (W2 x): gate and up weights of one FFN
     QML_TENSOR_MV_GEGLU = 3,     // out = gelu(W x) * (W2 x), GELU as QML_TENSOR_EW_F_GELU (tanh form): gate and up of one FFN
-    QML_TENSOR_MV_SITUGLU = 4    // out = situ(W x) * soft_cap(W2 x) (Raon-1 mini SiTU-GLU, act_beta / act_value_beta): gate and up of one FFN
+    QML_TENSOR_MV_SITUGLU = 4,   // out = situ(W x) * soft_cap(W2 x) (Raon-1 mini SiTU-GLU, act_beta / act_value_beta): gate and up of one FFN
+    QML_TENSOR_MV_RELU2 = 5      // out = (W x) * max(W x, 0) (+ bias first; Amazon Ergo's ReLU^2, the same bits as a store and the
+                                 // element-wise MUL with QML_TENSOR_EW_F_RELU): one fp32 input row of F16 / BF16 weights where the
+                                 // one-row kernel runs (compute capability 10, K 4,096 / 8,192), else refused (QML_TENSOR_E_ARG)
 } qml_tensor_mv_op_t;
 
 //------------------------------------------------------------
@@ -1268,8 +1286,9 @@ QML_API qml_tensor_status_t qml_tensor_matvec(const qml_tensor_mv_t * p, cudaStr
 //------------------------------------------------------------
 //Func : qml_tensor_matvec3
 //up to three int8-input calls on the same input rows in one launch (an attention layer's Q, K and V, each its own weight
-//type), or three BF16 calls on bf16 tensor cores (mma_min_s; the same fp32 rows and norm): every part's rows the same bits as
-//qml_tensor_matvec of that part alone
+//type), or three BF16 calls on bf16 tensor cores (mma_min_s; the same fp32 rows and norm), or one fp32 input row of F16 / BF16
+//weights where qml_tensor_matvec takes each part by its one-row kernel (compute capability 10, K 4,096 / 8,192: one launch over
+//the parts' rows): every part's rows the same bits as qml_tensor_matvec of that part alone
 //  in: parts — n calls with the same S, K, xq / xd / xs (or x, x_rs, norm_w), op QML_TENSOR_MV_STORE, quantized (or BF16)
 //      weights; n — 1 .. 3; st — stream
 // out: QML_TENSOR_OK, QML_TENSOR_E_ARG (refused before any launch), QML_TENSOR_E_CUDA
@@ -1508,6 +1527,17 @@ typedef struct
     const float *   exp_gscale;
     // the device's SMs when it takes a token-major down by down_pipe_k (qml_device_ops_t.moe_down_pipe: GPUs of few SMs), 0: not
     uint32_t        down_pipe_sms;
+    // experts kept in the model file (the runner's expert_file; cache_fetch NULL = none): with the cache (cache_slot), not
+    // with cache_ram, cpu_job or peer_board. gate / up / down are then host addresses the device does not read. After the
+    // cache step the copy list goes to cache_fetch_list (pinned host memory: [0] the count, then expert / slot pairs, room
+    // for 1 + 2 n_expert words), cache_fetch(cache_fetch_ctx) runs on the host in stream order and writes each listed
+    // expert's gate, up and down rows to cache_fetch_stage (pinned host memory, entry k at k (gate + up + down bytes of one
+    // expert); its device address here), and the copy reads them there. Every expert the call uses must get a cache slot
+    // (n_cache above n_expert)
+    void            (*cache_fetch)(void *);
+    void *          cache_fetch_ctx;
+    int32_t *       cache_fetch_list;
+    const uint8_t * cache_fetch_stage;
 } qml_tensor_moe_dec_t;
 
 #define QML_TENSOR_MOE_PEER_WORDS 16   // qml_tensor_moe_dec_t.peer_board: its words

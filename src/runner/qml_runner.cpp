@@ -30,7 +30,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <atomic>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
+#include <thread>
 #include <map>
 #include <numeric>
 #include <tuple>
@@ -89,6 +93,23 @@ struct qml_runner
     // of decode steps (made with the runner: the step graphs keep them) and of longer passes (grown)
     qml_tensor_ple_host_t        ple_hd{}, ple_hp{};
     void *                       xc_mem = nullptr;
+    // m.expert_file: per layer what the host fetch reads (xfetch_t: the experts' file addresses and row bytes), the copy list's
+    // host copy and the stage (pinned; the stage's device address), and the stage's bytes; host threads that copy a call's
+    // experts at once (xpool_t: several page faults in flight, so several reads of the disk)
+    struct xpool_t;
+    struct xfetch_t
+    {
+        xpool_t *       pool = nullptr;
+        const uint8_t * gate = nullptr, * up = nullptr, * down = nullptr;
+        uint64_t        gate_nb2 = 0, up_nb2 = 0, down_nb2 = 0, g = 0, u = 0, dn = 0;
+        const int32_t * list = nullptr;
+        uint8_t *       stage = nullptr;
+        uint64_t        stage_bytes = 0;
+    };
+    std::vector<xfetch_t>        xf;
+    xpool_t *                    xf_pool = nullptr;
+    int32_t *                    xf_list = nullptr;
+    uint8_t *                    xf_stage = nullptr, * xf_stage_dev = nullptr;
     // --expert-peer (m.expert_peer): the board in this GPU's memory (qml_tensor_moe_dec_t.peer_board), the other GPU, its stream
     // for qml_tensor_moe_peer_copy, the event before a MoE call (this GPU) and after the other GPU's copies (that GPU)
     uint32_t *                   peer_board = nullptr;
@@ -150,6 +171,7 @@ struct qml_runner
     uint8_t *                    tk_host2 = nullptr, * in_host2 = nullptr;
     cudaEvent_t                  tk_ev[2] = { nullptr, nullptr };   // after a queued step's ids reached its host table
     bool                         ahead = false;           // a step for the expected next call is queued (ahead_*)
+    bool                         ergo_xn = false;         // Amazon Ergo: the attention's blend wrote the FFN input norm into g4_x (ergo_ffn)
     bool                         queued = false;          // the stream holds steps not waited for
     bool                         hold = false;            // the next qml_runner_step_tokens call queues no step ahead
     int                          ahead_ib = 0;            // its tables
@@ -300,6 +322,106 @@ struct qml_runner
                                                           // (the sites' down / inj point into it; the sm100 kind's site read)
     float *                      pf_g4 = nullptr;
 };
+
+//------------------------------------------------------------
+//Func : xfetch_one
+//entry k of a fetch: the expert's gate, up and down rows from the model file into the stage
+//  in: f; k
+// out: none
+//------------------------------------------------------------
+static void xfetch_one(const qml_runner::xfetch_t & f, uint32_t k)
+{
+    const uint64_t e = QML_CAST(uint64_t, f.list[1 + 2 * k]);
+    uint8_t * o = f.stage + k * (f.g + f.u + f.dn);
+    if (f.g)
+        memcpy(o, f.gate + e * f.gate_nb2, f.g);
+    memcpy(o + f.g, f.up + e * f.up_nb2, f.u);
+    memcpy(o + f.g + f.u, f.down + e * f.down_nb2, f.dn);
+}
+
+//------------------------------------------------------------
+//Type : qml_runner::xpool_t — host threads that copy one fetch's entries with the calling thread: a fetch hands out its
+//       entries one at a time (next), each thread copies the ones it takes; the caller waits until all are done
+//------------------------------------------------------------
+struct qml_runner::xpool_t
+{
+    std::vector<std::thread>       th;
+    std::mutex                     mu;
+    std::condition_variable        cv, cv_done;
+    const qml_runner::xfetch_t *   job = nullptr;
+    uint32_t                       n = 0, busy = 0;
+    uint64_t                       gen = 0;
+    std::atomic<uint32_t>          next{ 0 };
+    bool                           stop = false;
+
+    //Func : work — the entries left of the current fetch
+    void work()
+    {
+        for (uint32_t k; (k = next.fetch_add(1)) < n;)
+            xfetch_one(*job, k);
+    }
+
+    //Func : loop — a thread: waits for a fetch, takes entries, says when done
+    void loop()
+    {
+        uint64_t seen = 0;
+        for (;;)
+        {
+            {
+                std::unique_lock<std::mutex> g(mu);
+                cv.wait(g, [&] { return stop || gen != seen; });
+                if (stop)
+                    return;
+                seen = gen, busy++;
+            }
+            work();
+            std::lock_guard<std::mutex> g(mu);
+            if (!--busy)
+                cv_done.notify_all();
+        }
+    }
+
+    //Func : run — one fetch of n entries with the threads and the caller
+    void run(const qml_runner::xfetch_t & f, uint32_t cnt)
+    {
+        {
+            std::lock_guard<std::mutex> g(mu);
+            job = &f, n = cnt, next.store(0), gen++;
+        }
+        cv.notify_all();
+        work();
+        std::unique_lock<std::mutex> g(mu);
+        cv_done.wait(g, [&] { return busy == 0 && next.load() >= n; });
+    }
+};
+
+//------------------------------------------------------------
+//Func : xpool_open / xpool_close
+//  in: n — threads (0: none); p — the pool
+// out: the pool (NULL: none); none
+//------------------------------------------------------------
+static qml_runner::xpool_t * xpool_open(uint32_t n)
+{
+    if (!n)
+        return nullptr;
+    qml_runner::xpool_t * p = new qml_runner::xpool_t;
+    for (uint32_t i = 0; i < n; i++)
+        p->th.emplace_back([p] { p->loop(); });
+    return p;
+}
+static void xpool_close(qml_runner::xpool_t * p)
+{
+    if (!p)
+        return;
+    {
+        std::lock_guard<std::mutex> g(p->mu);
+        p->stop = true;
+    }
+    p->cv.notify_all();
+    for (std::thread & t : p->th)
+        t.join();
+    delete p;
+}
 
 namespace
 {
@@ -1005,6 +1127,31 @@ qml_tensor_status_t mvq(qml_runner * d, const qml_runner_w_t & w, const float * 
     p.xq = d->xq, p.xd = d->xd, p.xs = d->xs, p.mma_min_s = d->m.mv_mma_min_s, p.mma_order = d->m.mv_mma_order, p.out_type = out_type;
     p.act_beta = d->m.act_beta, p.act_value_beta = d->m.act_value_beta;
     return qml_tensor_matvec(&p, d->st);
+}
+
+//------------------------------------------------------------
+//Func : qkv_xr1
+//Q, K and V of one input row (fp32 rows d->h, the attention norm fused) as mv would call them, in one qml_tensor_matvec3
+//launch where it takes them (one-row kernel of F16 / BF16 weights); nothing launched otherwise
+//  in: d; y — layer; E; QD, KVD, C — the rows' places in d->c; n — 2 (K = V) or 3
+// out: QML_TENSOR_OK, QML_TENSOR_E_ARG (not taken, nothing launched: the caller's mv calls), QML_TENSOR_E_CUDA
+//------------------------------------------------------------
+qml_tensor_status_t qkv_xr1(qml_runner * d, const qml_runner_layer_t & y, uint32_t E, uint32_t QD, uint32_t KVD, uint32_t C, uint32_t n)
+{
+    const qml_runner_w_t * ws[3] = { &y.wq, &y.wk, &y.wv }, * bs[3] = { &y.bq, &y.bk, &y.bv };
+    const uint64_t at[3] = { 0, QD, QML_CAST(uint64_t, QD) + KVD };
+    qml_tensor_mv_t p[3];
+    for (uint32_t j = 0; j < n; j++)
+    {
+        const qml_runner_w_t & w = *ws[j];
+        p[j] = {};
+        p[j].w_type = w.type, p[j].w = w.data, p[j].nb1 = w.nb1, p[j].n_out = w.ne1, p[j].K = w.ne0, p[j].S = 1;
+        p[j].x = d->h, p[j].x_rs = E, p[j].bias = has(*bs[j]) ? QML_PTR_CAST(const float *, bs[j]->data) : nullptr, p[j].out = d->c + at[j];
+        p[j].out_rs = C, p[j].op = QML_TENSOR_MV_STORE, p[j].norm_w = QML_PTR_CAST(const float *, y.attn_norm.data), p[j].norm_eps = d->m.eps;   // as mv
+        p[j].mma_min_s = d->m.dec_bf16_mma && w.type == QML_TENSOR_T_BF16 ? 1 : 0;
+        p[j].out_type = QML_TENSOR_T_F32, p[j].any_order = d->m.batch_invariant ? 0u : 1u;
+    }
+    return qml_tensor_matvec3(p, n, d->st);
 }
 
 //------------------------------------------------------------
@@ -1914,7 +2061,7 @@ bool xcache_open(qml_runner * d)
     const auto cached = [&](const qml_runner_layer_t & y) {
         const uint8_t * a = QML_PTR_CAST(const uint8_t *, y.up_exps.data);
         return has(y.gate_exps) && has(y.up_exps) && has(y.down_exps) &&
-               (!m.host_arena_dev || (a >= m.host_arena_dev && a < m.host_arena_dev + m.host_arena_bytes));
+               (m.expert_file || !m.host_arena_dev || (a >= m.host_arena_dev && a < m.host_arena_dev + m.host_arena_bytes));
     };
     for (const qml_runner_layer_t & y : d->layers)
         if (cached(y))
@@ -1948,6 +2095,13 @@ bool xcache_open(qml_runner * d)
     while (slots && al(slots * g0) + al(slots * u0) + al(slots * d0) + tab + 2 * al((slots + 1) * 4) > budget)
         slots--;
     slots = std::min<uint64_t>(slots, QML_CAST(uint64_t, n_layers) * m.n_expert);
+    if (m.expert_file && slots <= m.n_expert)
+    {
+        // experts in the model file: every expert a call uses needs a slot (the device cannot read the file's mapping)
+        qml_log(QML_LOG_ERROR, "runner", "--expert-host: experts in the model file need more device cache slots than a layer's %u experts "
+                "(%llu slots in %.2f GiB)", m.n_expert, QML_CAST(unsigned long long, slots), QML_CAST(double, budget) / 1073741824.0);
+        return false;
+    }
     if (slots < QML_CAST(uint64_t, d->max_seqs) * m.top_k + (m.expert_ram_slots ? 4 : 0))
     {
         if (m.expert_ram_slots)
@@ -2028,9 +2182,85 @@ bool xcache_open(qml_runner * d)
     if (d->xc_lend.on)
         qml_log(QML_LOG_INFO, "runner", "--expert-host: the cache's last %u slots (%.2f GiB) can be lent", d->xc_slots - d->xc_lend.keep,
                 QML_CAST(double, d->xc_lend.tail[0] + d->xc_lend.tail[1] + d->xc_lend.tail[2]) / 1073741824.0);
+    if (m.expert_file)
+    {
+        // experts in the model file: the copy list's host copy ([0] the count, expert / slot pairs) and a stage for one call's
+        // experts (a layer's n_expert at most), pinned and mapped; per cached layer its experts' file addresses and row bytes
+        const uint64_t stage = QML_CAST(uint64_t, m.n_expert) * (g0 + u0 + d0);
+        void * lh = nullptr, * sh = nullptr, * sd = nullptr;
+        if (cudaHostAlloc(&lh, (1 + 2 * QML_CAST(size_t, m.n_expert)) * 4, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&sh, stage, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer(&sd, sh, 0) != cudaSuccess)
+        {
+            cudaGetLastError();
+            cudaFreeHost(lh);
+            cudaFreeHost(sh);
+            qml_log(QML_LOG_ERROR, "runner", "--expert-host: no pinned host memory for the experts' stage (%.2f GB)", QML_CAST(double, stage) / 1e9);
+            return false;
+        }
+        d->xf_list = QML_PTR_CAST(int32_t *, lh), d->xf_stage = QML_PTR_CAST(uint8_t *, sh), d->xf_stage_dev = QML_PTR_CAST(uint8_t *, sd);
+        // the copying threads: half the CPUs, at most k_xf_threads (with the caller), none on a single CPU
+        constexpr uint32_t k_xf_threads = 8;
+        const uint32_t hc = std::max<uint32_t>(1, std::thread::hardware_concurrency());
+        d->xf_pool = xpool_open(std::min<uint32_t>(k_xf_threads, std::max<uint32_t>(hc / 2, 1)) - 1);
+        d->xf.assign(L, {});
+        for (size_t l = 0; l < L; l++)
+        {
+            const qml_runner_layer_t & y = d->layers[l];
+            if (!cached(y))
+                continue;
+            qml_runner::xfetch_t & f = d->xf[l];
+            f.gate = m.moe_act == 4 ? nullptr : QML_PTR_CAST(const uint8_t *, y.gate_exps.data);
+            f.up = QML_PTR_CAST(const uint8_t *, y.up_exps.data), f.down = QML_PTR_CAST(const uint8_t *, y.down_exps.data);
+            f.gate_nb2 = y.gate_exps.nb2, f.up_nb2 = y.up_exps.nb2, f.down_nb2 = y.down_exps.nb2;
+            f.g = m.moe_act == 4 ? 0 : QML_CAST(uint64_t, y.gate_exps.ne1) * y.gate_exps.nb1;
+            f.u = QML_CAST(uint64_t, y.up_exps.ne1) * y.up_exps.nb1, f.dn = QML_CAST(uint64_t, y.down_exps.ne1) * y.down_exps.nb1;
+            f.list = d->xf_list, f.stage = d->xf_stage, f.stage_bytes = stage, f.pool = d->xf_pool;
+        }
+        qml_log(QML_LOG_INFO, "runner", "--expert-host: experts in the model file: a stage of %.2f GB pinned for one call's experts; the "
+                "device cache gets every expert a call uses from the file through it", QML_CAST(double, stage) / 1e9);
+    }
     qml_log(QML_LOG_INFO, "runner", "--expert-host: device cache of %u experts shared by %u layers (%.1f of %u a layer, %.2f GiB, LRU); the rest read "
-            "from host memory", d->xc_slots, n_layers, QML_CAST(double, slots) / n_layers, m.n_expert, QML_CAST(double, bytes) / 1073741824.0);
+            "from %s", d->xc_slots, n_layers, QML_CAST(double, slots) / n_layers, m.n_expert, QML_CAST(double, bytes) / 1073741824.0,
+            m.expert_file ? "the model file" : "host memory");
     return true;
+}
+
+//------------------------------------------------------------
+//Func : xfetch_run
+//m.expert_file: the experts of one cache step's copy list from the model file into the stage, entry k at k (g + u + dn) (gate,
+//up, down rows in a row, as copy_k reads them). Runs on the host in stream order (cudaLaunchHostFunc): no CUDA calls. The
+//pages are asked for first (MADV_WILLNEED: the kernel reads them ahead), then the entries are copied by the pool's threads
+//and this one (several page faults, so several disk reads, at once)
+//  in: v — the layer's qml_runner::xfetch_t
+// out: none
+//------------------------------------------------------------
+void xfetch_run(void * v)
+{
+    const qml_runner::xfetch_t & f = *QML_PTR_CAST(const qml_runner::xfetch_t *, v);
+    const uint64_t per = f.g + f.u + f.dn;
+    const uint32_t n = QML_CAST(uint32_t, std::max<int32_t>(f.list[0], 0));
+    if (!per || QML_CAST(uint64_t, n) * per > f.stage_bytes)
+    {
+        qml_log(QML_LOG_ERROR, "runner", "--expert-host: %u experts of %llu bytes do not fit the stage", n, QML_CAST(unsigned long long, per));
+        return;
+    }
+    const uintptr_t pg = QML_CAST(uintptr_t, sysconf(_SC_PAGESIZE));
+    const auto ahead = [&](const uint8_t * a, uint64_t b) {
+        if (!a || !b)
+            return;
+        const uintptr_t a0 = QML_PTR_CAST(uintptr_t, a) & ~(pg - 1), a1 = QML_PTR_CAST(uintptr_t, a) + b;
+        madvise(QML_PTR_CAST(void *, a0), a1 - a0, MADV_WILLNEED);
+    };
+    for (uint32_t k = 0; k < n; k++)
+    {
+        const uint64_t e = QML_CAST(uint64_t, f.list[1 + 2 * k]);
+        ahead(f.gate ? f.gate + e * f.gate_nb2 : nullptr, f.g), ahead(f.up + e * f.up_nb2, f.u), ahead(f.down + e * f.down_nb2, f.dn);
+    }
+    if (f.pool && n > 1)
+        f.pool->run(f, n);
+    else
+        for (uint32_t k = 0; k < n; k++)
+            xfetch_one(f, k);
 }
 
 //------------------------------------------------------------
@@ -2146,6 +2376,9 @@ void xcache_set(const qml_runner * d, size_t l, qml_tensor_moe_dec_t & e)
         e.cpu_job = d->cpu_job_d, e.cpu_swap = 2, e.cpu_rows_max = d->cpu_rows, e.cpu_pairs_max = d->cpu_pairs, e.cpu_e_max = d->cpu_emax;
     if (d->xc_spare)
         e.cache_ram = 1, e.cache_spare = d->xc_spare;
+    if (d->xf_stage && l < d->xf.size())
+        e.cache_fetch = xfetch_run, e.cache_fetch_ctx = QML_CONST_CAST(qml_runner::xfetch_t *, &d->xf[l]), e.cache_fetch_list = d->xf_list,
+        e.cache_fetch_stage = d->xf_stage_dev;
 }
 
 //------------------------------------------------------------
@@ -2400,8 +2633,12 @@ qml_tensor_status_t ergo_mlp(qml_runner * d, const qml_runner_w_t & up, const qm
 {
     const uint32_t E = d->m.n_embd, F = up.ne1;
     qml_tensor_status_t r;
-    if ((r = mv(d, up, x, E, S, d->act, d->ff, QML_TENSOR_MV_STORE, nullptr)) != QML_TENSOR_OK ||
-        (r = ergo_relu2(d->act, d->ff, S, F, d->st)) != QML_TENSOR_OK)
+    // ReLU^2 in the up matvec's store where it takes it (one row: QML_TENSOR_MV_RELU2, the same bits), else the element-wise pass
+    if ((r = mv(d, up, x, E, S, d->act, d->ff, QML_TENSOR_MV_RELU2, nullptr)) == QML_TENSOR_E_ARG &&
+        ((r = mv(d, up, x, E, S, d->act, d->ff, QML_TENSOR_MV_STORE, nullptr)) != QML_TENSOR_OK ||
+         (r = ergo_relu2(d->act, d->ff, S, F, d->st)) != QML_TENSOR_OK))
+        return r;
+    if (r != QML_TENSOR_OK)
         return r;
     return mv(d, down, d->act, d->ff, S, out, E, QML_TENSOR_MV_STORE, nullptr);
 }
@@ -2537,16 +2774,27 @@ qml_tensor_status_t ergo_ffn(qml_runner * d, const qml_runner_layer_t & y, uint3
     const uint32_t E = m.n_embd;
     float * xn = d->g4_x, * ys = d->g4_y;
     qml_tensor_status_t r;
-    if ((r = qml_tensor_rmsnorm(d->h, E, S, E, QML_PTR_CAST(const float *, y.ffn_norm.data), m.eps, xn, E, QML_TENSOR_T_F32, d->st)) != QML_TENSOR_OK)
+    const bool xn_done = d->ergo_xn;                                   // the attention's blend wrote it (qml_tensor_norm_blend)
+    d->ergo_xn = false;
+    if (!xn_done && (r = qml_tensor_rmsnorm(d->h, E, S, E, QML_PTR_CAST(const float *, y.ffn_norm.data), m.eps, xn, E, QML_TENSOR_T_F32, d->st)) != QML_TENSOR_OK)
         return r;
-    if (!has(y.up_exps))
+    const bool sh = has(y.up_exps);                                    // the shared expert's output in x (normed by ffn_post_norm_1)
+    if (!sh)
         r = ergo_mlp(d, y.w_up, y.w_down, xn, S, ys);
-    else if ((r = ergo_mlp(d, y.sh_up, y.sh_down, xn, S, d->x)) == QML_TENSOR_OK &&
-             (r = qml_tensor_rmsnorm(d->x, E, S, E, QML_PTR_CAST(const float *, y.ffn_post_norm_1.data), m.eps, d->x, E, QML_TENSOR_T_F32, d->st)) == QML_TENSOR_OK &&
-             (r = ergo_moe(d, y, l, xn, S, ys, d->moe_ws, d->moe_ws_bytes, m.moe_em_min_s)) == QML_TENSOR_OK)
-        r = ew_add(ys, E, d->x, E, S, E, d->st);
-    if (r != QML_TENSOR_OK ||
-        (r = qml_tensor_rmsnorm(ys, E, S, E, QML_PTR_CAST(const float *, y.ffn_post_norm.data), m.eps, ys, E, QML_TENSOR_T_F32, d->st)) != QML_TENSOR_OK ||
+    else if ((r = ergo_mlp(d, y.sh_up, y.sh_down, xn, S, d->x)) == QML_TENSOR_OK)
+        r = ergo_moe(d, y, l, xn, S, ys, d->moe_ws, d->moe_ws_bytes, m.moe_em_min_s);
+    if (r != QML_TENSOR_OK)
+        return r;
+    // the shared expert's norm and sum, the norm and the blend in one launch (qml_tensor_norm_blend: the same bits as the calls
+    // below; ergo_moe does not read x, so its norm may follow it)
+    r = qml_tensor_norm_blend(ys, E, QML_PTR_CAST(const float *, y.ffn_post_norm.data), d->h, E, QML_PTR_CAST(const float *, y.res_ffn.data), S, E, m.eps,
+                              nullptr, nullptr, 0, sh ? d->x : nullptr, E, QML_PTR_CAST(const float *, y.ffn_post_norm_1.data), d->st);
+    if (r != QML_TENSOR_E_ARG)
+        return r;
+    if (sh && ((r = qml_tensor_rmsnorm(d->x, E, S, E, QML_PTR_CAST(const float *, y.ffn_post_norm_1.data), m.eps, d->x, E, QML_TENSOR_T_F32, d->st)) != QML_TENSOR_OK ||
+               (r = ew_add(ys, E, d->x, E, S, E, d->st)) != QML_TENSOR_OK))
+        return r;
+    if ((r = qml_tensor_rmsnorm(ys, E, S, E, QML_PTR_CAST(const float *, y.ffn_post_norm.data), m.eps, ys, E, QML_TENSOR_T_F32, d->st)) != QML_TENSOR_OK ||
         (r = ergo_scale(d->h, y.res_ffn, S, E, d->st)) != QML_TENSOR_OK)
         return r;
     return ew_add(d->h, E, ys, E, S, E, d->st);
@@ -2975,6 +3223,13 @@ qml_tensor_status_t attn_std_step(step_t & c, uint32_t l)
             if ((r = qml_tensor_matvec3(p, nqkv, d->st)) != QML_TENSOR_OK)
                 return d->rec_line = __LINE__, r;
         }
+        else if (S == 1 && kv && !quantized(y.wq) && !quantized(y.wk) && (!has(y.wv) || !quantized(y.wv)) &&
+                 (r = qkv_xr1(d, y, E, QD, KVD, C, nqkv)) != QML_TENSOR_E_ARG)
+        {
+            // one input row of F16 / BF16 weights: Q, K and V in one launch (qml_tensor_matvec3, the same bits as three calls)
+            if (r != QML_TENSOR_OK)
+                return d->rec_line = __LINE__, r;
+        }
         else if ((r = mvq(d, y.wq, d->h, E, S, d->c, C, QML_TENSOR_MV_STORE, &y.attn_norm, &y.bq)) != QML_TENSOR_OK ||
                  (kv && (r = mvq(d, y.wk, d->h, E, S, d->c + QD, C, QML_TENSOR_MV_STORE, &y.attn_norm, &y.bk)) != QML_TENSOR_OK) ||
                  (has(y.wv) && (r = mvq(d, y.wv, d->h, E, S, d->c + QD + KVD, C, QML_TENSOR_MV_STORE, &y.attn_norm, &y.bv)) != QML_TENSOR_OK))
@@ -3062,9 +3317,17 @@ qml_tensor_status_t attn_std_step(step_t & c, uint32_t l)
         else if (!has(y.attn_post_norm))
             r = mvq(d, y.wo, d->o, HQD, S, d->h, E, QML_TENSOR_MV_ADD, nullptr, &y.bo);
         else if ((r = mvq(d, y.wo, d->o, HQD, S, d->x, E, QML_TENSOR_MV_STORE, nullptr, &y.bo)) == QML_TENSOR_OK &&   // Gemma 3: h += norm(out)
-                 (r = qml_tensor_rmsnorm(d->x, E, S, E, QML_PTR_CAST(const float *, y.attn_post_norm.data), m.eps, d->x, E, QML_TENSOR_T_F32, d->st)) == QML_TENSOR_OK &&
-                 (!has(y.res_attn) || (r = ergo_scale(d->h, y.res_attn, S, E, d->st)) == QML_TENSOR_OK))   // Ergo: the blend
-            r = ew_add(d->h, E, d->x, E, S, E, d->st);
+                 (!has(y.res_attn) ||                                  // Ergo: the norm, the blend and the FFN's input norm in one
+                  (r = qml_tensor_norm_blend(d->x, E, QML_PTR_CAST(const float *, y.attn_post_norm.data), d->h, E, QML_PTR_CAST(const float *, y.res_attn.data),
+                                             S, E, m.eps, QML_PTR_CAST(const float *, y.ffn_norm.data), d->g4_x, E, nullptr, 0, nullptr, d->st)) == QML_TENSOR_E_ARG))
+        {
+            d->ergo_xn = false;                                       // launch, else the calls before it (ergo_ffn norms h itself)
+            if ((r = qml_tensor_rmsnorm(d->x, E, S, E, QML_PTR_CAST(const float *, y.attn_post_norm.data), m.eps, d->x, E, QML_TENSOR_T_F32, d->st)) == QML_TENSOR_OK &&
+                (!has(y.res_attn) || (r = ergo_scale(d->h, y.res_attn, S, E, d->st)) == QML_TENSOR_OK))   // Ergo: the blend
+                r = ew_add(d->h, E, d->x, E, S, E, d->st);
+        }
+        else if (r == QML_TENSOR_OK && has(y.res_attn))
+            d->ergo_xn = d->g4_x != nullptr;                          // qml_tensor_norm_blend wrote g4_x
         if (r != QML_TENSOR_OK)
             return d->rec_line = __LINE__, r;
     return QML_TENSOR_OK;
@@ -3789,7 +4052,8 @@ int qml_runner_supported(const qml_runner_model_t * m, char * why, size_t why_le
                 if (!f32_ok(t->norm, NE) || !hc_ok(t->down, NE, RK) || !hc_ok(t->up, RK, NE) || !hc_ok(t->inj, NE, m->mhc_n))
                     return why_set(why, why_len, "gated multi-stream residual weight type or shape");
             const uint32_t PW = QML_CAST(uint32_t, ple_width(*m));
-            if (has(y.ple_table) && ((y.ple_table.type != QML_TENSOR_T_BF16 && y.ple_table.type != QML_TENSOR_T_F16 && y.ple_table.type != QML_TENSOR_T_F32 && y.ple_table.type != QML_TENSOR_T_Q8_0) || !bf_ok(y.ple_key, PW, NE) ||
+            if (has(y.ple_table) && ((y.ple_table.type != QML_TENSOR_T_BF16 && y.ple_table.type != QML_TENSOR_T_F16 && y.ple_table.type != QML_TENSOR_T_F32 && y.ple_table.type != QML_TENSOR_T_Q8_0 &&
+                                      y.ple_table.type != QML_TENSOR_T_IQ4_NL) || !bf_ok(y.ple_key, PW, NE) ||
                                      !bf_ok(y.ple_value, PW, E) || !f32_ok(y.ple_key_norm, NE) || !f32_ok(y.ple_query_norm, NE) ||
                                      !f32_ok(y.ple_conv_norm, NE) || y.ple_conv.type != QML_TENSOR_T_F32 || y.ple_conv.ne1 * y.ple_conv.ne2 != NE ||
                                      y.ple_conv.ne0 < 2 || y.ple_conv.ne0 > 8 || !y.ple_hist || !y.ple_conv_state || !y.ple_mult))
@@ -5507,7 +5771,7 @@ bool pf_dec_moe(const qml_runner * d)
     const qml_runner_model_t & m = d->m;
     if (!m.n_expert || d->small)
         return false;
-    if (m.moe_act || m.gating != QML_TENSOR_MOE_SOFTMAX)
+    if (m.moe_act || m.gating != QML_TENSOR_MOE_SOFTMAX || m.expert_file)   // experts in the model file: only this kernel fetches them
         return true;
     for (const qml_runner_layer_t & y : d->layers)
         if (has(y.gate_exps) &&                                 // expert layers (deepseek2's leading layers are dense)
@@ -6040,7 +6304,7 @@ bool pf_long(qml_runner * d, uint32_t T)
     // the one-call expert block: long passes; with gpt-oss style experts every pass past the decode kernel's piece. Amazon
     // Ergo: passes past one decode piece without batch invariance (pf_ergo_ffn), k_pf_ergo_rows tokens and k_pf_ergo_chunk
     // experts a call (all experts at once took 38 GiB a GPU from the expert cache)
-    if (!m.n_expert || (m.ergo && (m.batch_invariant || T <= QML_TENSOR_MV_MAX_S)) ||
+    if (!m.n_expert || m.expert_file || (m.ergo && (m.batch_invariant || T <= QML_TENSOR_MV_MAX_S)) ||
         T < (m.ergo || pf_dec_moe(d) ? k_pf_dmoe_block_min : is_block_exps(d) ? 1 : k_pf_block_rows) || T <= d->pf_bmoe_cap)
         return true;
     qml_tensor_moe_destroy(d->pf_bmoe);
@@ -6911,7 +7175,7 @@ qml_tensor_status_t ffn_moe_pass(pass_t & c, uint32_t l)
         pend = true;
         return QML_TENSOR_OK;
     }
-    if (dmoe && d->pf_bmoe && T >= pf_dmoe_block_rows(d, y) && y.gate_inp.type == QML_TENSOR_T_F32 &&
+    if (dmoe && d->pf_bmoe && !m.expert_file && T >= pf_dmoe_block_rows(d, y) && y.gate_inp.type == QML_TENSOR_T_F32 &&
         ((!has(y.exp_probs_b) && m.gating != QML_TENSOR_MOE_SIGMOID) || m.moe_act == 3) &&
         xexp_ok(d, y.gate_exps.type) && xexp_ok(d, y.up_exps.type) && xexp_ok(d, y.down_exps.type))
     {
@@ -8382,6 +8646,9 @@ void qml_runner_destroy(qml_runner_t * d)
     xlend_close(d);
     cudaFree(d->xc_mem);
     cudaFree(d->xc_spare);
+    xpool_close(d->xf_pool);
+    cudaFreeHost(d->xf_list);
+    cudaFreeHost(d->xf_stage);
     cudaFree(d->mtp_logits);
     cudaFree(d->mtp_ids);
     cudaFreeHost(d->mtp_host);

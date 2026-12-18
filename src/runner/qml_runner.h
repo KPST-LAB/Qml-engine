@@ -364,6 +364,12 @@ typedef struct
     // (qml_tensor_moe_dec_t.cache_ram). The experts go in by qml_runner_expert_put after qml_runner_create. One GPU, not with
     // expert_cpu, expert_peer or lendable slots
     uint32_t                expert_ram_slots;
+    // --expert-host hybrid, experts larger than the host budget and the GPU together: 1 = the MoE layers' gate_exps / up_exps /
+    // down_exps data are host addresses in the model file's mapping (pageable; the device never reads them). The device cache
+    // (more slots than n_expert) gets every expert a call uses: after the cache step the host reads the listed experts from
+    // the file into a pinned stage and the copy takes them from there (qml_tensor_moe_dec_t.cache_fetch). Prefill passes run
+    // their experts on the decode kernel's pieces. One GPU, not with expert_cpu, expert_peer or the GPU / RAM tiers
+    uint32_t                expert_file;
 } qml_runner_model_t;
 
 //------------------------------------------------------------

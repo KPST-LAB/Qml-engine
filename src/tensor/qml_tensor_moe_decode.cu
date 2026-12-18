@@ -784,12 +784,12 @@ constexpr uint32_t k_spare_stamp = 0xffffffffu;   // exclusive tiers: a spare po
 template <bool CPU, bool X> __global__ void __launch_bounds__(1024) cache_k(qml_tensor_moe_dec_t p, ws_t w)
 {
     qml_tensor_griddep_wait();
-    __shared__ uint32_t need[k_max_expert / 32], taken[k_max_expert / 32];
+    __shared__ uint32_t need[k_max_expert / 32], taken[k_max_expert / 32], lack[k_max_expert / 32];
     __shared__ uint32_t clock, n_miss, miss[k_max_expert];
     __shared__ uint64_t red[32];
     const uint32_t tid = threadIdx.x, np = p.S * p.top_k, lane = tid & 31, wi = tid >> 5, nw = blockDim.x >> 5;
     for (uint32_t i = tid; i < k_max_expert / 32; i += blockDim.x)
-        need[i] = 0, taken[i] = 0;
+        need[i] = 0, taken[i] = 0, lack[i] = 0;
     if (tid == 0)
         clock = p.cache_stamp[p.n_cache] + 1, n_miss = 0;
     __syncthreads();
@@ -799,13 +799,18 @@ template <bool CPU, bool X> __global__ void __launch_bounds__(1024) cache_k(qml_
         atomicOr(&need[e >> 5], 1u << (e & 31));
     }
     __syncthreads();
+    // hits stamped; the experts the cache lacks as bits (every thread its experts at once: warp 0 read cache_slot 32 experts a
+    // step before, a chain of dependent reads, B200 Amazon Ergo about 8 us a call)
     for (uint32_t e = tid; e < p.n_expert; e += blockDim.x)
         if ((need[e >> 5] >> (e & 31)) & 1u)
         {
             const int32_t c = p.cache_slot[e];
             if (c >= 0)
                 p.cache_stamp[c] = clock;
+            else
+                atomicOr(&lack[e >> 5], 1u << (e & 31));
         }
+    __syncthreads();
     // the misses in expert order (warp 0, 32 experts a ballot)
     if (wi == 0)
     {
@@ -813,7 +818,7 @@ template <bool CPU, bool X> __global__ void __launch_bounds__(1024) cache_k(qml_
         for (uint32_t e0 = 0; e0 < p.n_expert; e0 += 32)
         {
             const uint32_t me = e0 + lane;
-            const bool m = me < p.n_expert && ((need[me >> 5] >> (me & 31)) & 1u) && p.cache_slot[me] < 0;
+            const bool m = me < p.n_expert && ((lack[me >> 5] >> (me & 31)) & 1u);
             const uint32_t b = __ballot_sync(0xffffffffu, m);
             if (m)
                 miss[n + __popc(b & ((1u << lane) - 1))] = me;
@@ -917,11 +922,12 @@ template <bool CPU, bool X> __global__ void __launch_bounds__(1024) cache_k(qml_
 //NG: no gate rows (act 4, Amazon Ergo) as a template argument: a run-time test of p.act made the kernel of every other model
 //slower (RTX 4070 Laptop, Qwen4-35B-A3B Q4_K_XL, --expert-host lend: 90 -> 80 registers and a 16-byte stack, decode 31.0 ->
 //32.9 ms/token)
+//FS: the rows from cache_fetch_stage, where the host put the listed experts in list order (qml_tensor_moe_dec_t.cache_fetch)
 //  in: p; w — the copy list
 // out: none (the pools)
 //------------------------------------------------------------
 constexpr uint32_t k_copy_u = 8;
-template <bool NG> __global__ void __launch_bounds__(256) copy_k(qml_tensor_moe_dec_t p, ws_t w)
+template <bool NG, bool FS> __global__ void __launch_bounds__(256) copy_k(qml_tensor_moe_dec_t p, ws_t w)
 {
     qml_tensor_griddep_wait();
     const uint32_t n = __ldcg(w.cl_n);
@@ -948,6 +954,8 @@ template <bool NG> __global__ void __launch_bounds__(256) copy_k(qml_tensor_moe_
                 src = QML_PTR_CAST(const uint8_t *, p.up) + e * p.up_nb2 + o, dst[q] = QML_PTR_CAST(uint8_t *, p.cache_up) + v * pool_up(p) + o;
             else
                 o -= u, src = QML_PTR_CAST(const uint8_t *, p.down) + e * p.down_nb2 + o, dst[q] = QML_PTR_CAST(uint8_t *, p.cache_down) + v * pool_down(p) + o;
+            if constexpr (FS)
+                src = p.cache_fetch_stage + b;                           // the entry the host wrote: gate, up, down in a row
             v4[q] = *QML_PTR_CAST(const int4 *, src);
         }
 #pragma unroll
@@ -1385,7 +1393,8 @@ template <int T, int R, bool W16, uint32_t KW, bool CPU> __global__ void __launc
 //Func : down_pipe_k
 //token-major down for GPUs of few SMs (down_pipe_ok), F 512 and top_k 8: no more blocks than the SMs hold at once. Warp k takes
 //the selected expert k and walks the block's rows two a step (lanes 0 - 15 the first row, 16 - 31 the second, lane l the
-//group l % 16), the rows staged by cp.async k_pipe steps ahead; the pair's int8 activations stay in registers. Then
+//group l % 16), the rows staged by cp.async k_pipe steps ahead (each row at its own offset within 16 bytes: rows of any
+//length, Q6_K's 420 bytes too); the pair's int8 activations stay in registers. Then
 //h += w_0 y_0 + w_1 y_1 + ... as down_k. The same bits as down_k: a group's sum a lane, the same butterfly. down_k on 20 SMs
 //ran its 512 blocks in three waves, each staging all activations and waiting for its rows before any product
 //  in: p; w
@@ -1409,14 +1418,17 @@ template <int T> __global__ void __launch_bounds__(256) down_pipe_k(qml_tensor_m
     // this one start) and the weights; the activations and the routing weights after it
     const uint32_t pair = s * p.top_k + k, e = QML_CAST(uint32_t, __ldcg(w.ids + pair));
     const uint8_t * base = exp_down(p, e);
-    const uint32_t a = QML_CAST(uint32_t, QML_PTR_CAST(uintptr_t, base) & 15u), m = (a + rowb + 15u) / 16u;
+    auto ra = [&](uint32_t r) {                                       // row r's offset within 16 bytes
+        return QML_CAST(uint32_t, (QML_PTR_CAST(uintptr_t, base) + QML_CAST(uint64_t, r) * p.down_nb1) & 15u);
+    };
     auto fetch = [&](uint32_t n) {
-        const uint8_t * src = base + QML_CAST(uint64_t, n) * 2 * p.down_nb1 - a;
+        const uint32_t a0 = ra(2 * n), a1 = ra(2 * n + 1), m0 = (a0 + rowb + 15u) / 16u, m1 = (a1 + rowb + 15u) / 16u;
+        const uint8_t * src0 = base + QML_CAST(uint64_t, 2 * n) * p.down_nb1 - a0, * src1 = src0 + a0 + p.down_nb1 - a1;
         uint8_t * dst = ring + ((n - n0) % k_pipe) * 2 * sb;
-        for (uint32_t i = lane; i < 2 * m; i += 32)
+        for (uint32_t i = lane; i < m0 + m1; i += 32)
         {
-            const uint32_t h = i >= m, c = i - h * m;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(QML_CAST(uint32_t, __cvta_generic_to_shared(dst + h * sb + 16u * c))), "l"(src + h * p.down_nb1 + 16u * c) : "memory");
+            const uint32_t h = i >= m0, c = i - h * m0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(QML_CAST(uint32_t, __cvta_generic_to_shared(dst + h * sb + 16u * c))), "l"((h ? src1 : src0) + 16u * c) : "memory");
         }
     };
     for (uint32_t n = n0; n < n0 + k_pipe - 1; n++)
@@ -1439,7 +1451,7 @@ template <int T> __global__ void __launch_bounds__(256) down_pipe_k(qml_tensor_m
         stage_commit();
         stage_wait<k_pipe - 1>();
         __syncwarp();
-        const uint8_t * row = ring + (((n - n0) % k_pipe) * 2 + half) * sb + a;
+        const uint8_t * row = ring + (((n - n0) % k_pipe) * 2 + half) * sb + ra(2 * n + half);
         float v = __fadd_rn(0.0f, gdotc<T>(gdec<T, false>(row + g * 32 / bv * bb, g * 32 % bv), xv, dx, sx));
 #pragma unroll
         for (int o = 8; o > 0; o >>= 1)                                // warp_sum of 16 groups
@@ -2086,8 +2098,8 @@ size_t ws_parts(const qml_tensor_moe_dec_t * p, void * base, ws_t * w)
 //------------------------------------------------------------
 //Func : router1_ok / router1_blocks
 //whether router1_k takes the router of a call: one token, E 8,192 (KS 8), the rows and the router 16-byte aligned, compute
-//capability 10 (B200, where it was measured: Amazon Ergo router 19.1 -> 11.4 us, the same bits); and its grid: one
-//block an SM
+//capability 10 (B200, where it was measured: Amazon Ergo router 19.1 -> 11.4 us, the same bits); and its grid: two
+//blocks an SM
 //  in: p
 // out: true when it does; blocks
 //------------------------------------------------------------
@@ -2101,7 +2113,8 @@ uint32_t router1_blocks()
             cudaGetLastError();
             return 0u;
         }
-        return QML_CAST(uint32_t, sms);
+        // two blocks an SM (206 registers a thread, 128 threads): Amazon Ergo's 256 experts one each, no block taking a second
+        return QML_CAST(uint32_t, 2 * sms);
     });
 }
 bool router1_ok(const qml_tensor_moe_dec_t & p)
@@ -2165,7 +2178,7 @@ template <int T, int R, uint32_t KW, bool CPU> void launch_down_k(const qml_tens
 //------------------------------------------------------------
 uint32_t down_pipe_ok(const qml_tensor_moe_dec_t & p, bool cpu)
 {
-    return !cpu && p.F == 512 && p.top_k == 8 && p.E % 64 == 0 && !p.down_b && !p.exp_out_norm && p.down_nb1 % 16 == 0 ? p.down_pipe_sms : 0u;
+    return !cpu && p.F == 512 && p.top_k == 8 && p.E % 64 == 0 && !p.down_b && !p.exp_out_norm ? p.down_pipe_sms : 0u;
 }
 
 //------------------------------------------------------------
@@ -2374,6 +2387,9 @@ qml_tensor_status_t decode_run(const qml_tensor_moe_dec_t * p, cudaStream_t st, 
         return QML_TENSOR_E_ARG;
     if (p->cache_ram && (!p->cache_slot || !p->cache_spare || p->cpu_job || p->peer_board))
         return QML_TENSOR_E_ARG;
+    if (p->cache_fetch && (!p->cache_slot || p->cache_ram || p->cpu_job || p->peer_board || !p->cache_fetch_list || !p->cache_fetch_stage ||
+                           p->n_cache <= p->n_expert))
+        return QML_TENSOR_E_ARG;
     if (p->cache_slot)
     {
         // the cache's copies go 16 bytes at a time (copy_k)
@@ -2454,15 +2470,26 @@ qml_tensor_status_t decode_run(const qml_tensor_moe_dec_t * p, cudaStream_t st, 
                         : qml_tensor_launch(copy_x_k<false>, dim3(128), dim3(256), 0, st, *p, w);
         else if (p->peer_board)
             qml_tensor_launch(copyp_k, dim3(k_peer_blocks), dim3(256), 0, cs, *p, w);
+        else if (p->cache_fetch)
+        {
+            // experts in the model file: the list to the host, the host reads the listed experts into the stage, the copy from it
+            const size_t nl = std::min<size_t>(QML_CAST(size_t, p->S) * p->top_k, p->n_expert);
+            if (cudaMemcpyAsync(p->cache_fetch_list, w.cl_n, 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+                cudaMemcpyAsync(p->cache_fetch_list + 1, w.cl, nl * 8, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+                cudaLaunchHostFunc(cs, p->cache_fetch, p->cache_fetch_ctx) != cudaSuccess)
+                return QML_TENSOR_E_CUDA;
+            p->act == 4 ? qml_tensor_launch(copy_k<true, true>, dim3(128), dim3(256), 0, cs, *p, w)
+                        : qml_tensor_launch(copy_k<false, true>, dim3(128), dim3(256), 0, cs, *p, w);
+        }
         else
-            p->act == 4 ? qml_tensor_launch(copy_k<true>, dim3(128), dim3(256), 0, cs, *p, w)
-                        : qml_tensor_launch(copy_k<false>, dim3(128), dim3(256), 0, cs, *p, w);
+            p->act == 4 ? qml_tensor_launch(copy_k<true, false>, dim3(128), dim3(256), 0, cs, *p, w)
+                        : qml_tensor_launch(copy_k<false, false>, dim3(128), dim3(256), 0, cs, *p, w);
     }
     if (parts)
     {
         // the copied experts' pairs on cst after the copies (a grid of a few blocks an SM looping; a call that copies nothing
         // passes them beside the rest), the cached experts' pairs on st meanwhile, then the end on st
-        const uint32_t cap = router1_blocks() * 8;
+        const uint32_t cap = router1_blocks() / 2 * 8;                 // 8 blocks an SM (router1_blocks: two an SM)
 #define QML_GU1(T) launch_gu_part<T>(*p, w, 1, cap, st)
 #define QML_DN1(T) launch_dn_part<T>(*p, w, 1, cap, st)
 #define QML_GU2(T) launch_gu_part<T>(*p, w, 2, cap, cst)

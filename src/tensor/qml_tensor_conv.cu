@@ -391,6 +391,127 @@ __global__ void rmsnorm_k(const float * x, uint64_t x_rs, uint32_t d, const floa
 }
 
 //------------------------------------------------------------
+//Func : norm_blend_k
+//waits first for the previous kernel (qml_tensor_griddep_wait; launched by qml_tensor_launch, PDL)
+//one block of 256 threads per row (d <= 256 k_norm_vals): x = rmsnorm(x) * xw as rmsnorm_k computes it (the same sum and
+//products), then h = h * c + x per value as the element-wise multiply and add (each rounded: the same bits as rmsnorm_k
+//and two qml_tensor_eltwise calls); with out2, out2 = rmsnorm(h) * w2 of the new h as rmsnorm_k; with a, first a = rmsnorm(a) *
+//aw and x = x + a (rmsnorm_k of a in place, the element-wise add)
+//  in: x (in/out), x_rs, xw; h (in/out), h_rs; c — [d]; d; eps; w2, out2 (out, or NULL), out2_rs; a (in/out, or NULL), a_rs, aw
+// out: none
+//------------------------------------------------------------
+__global__ void norm_blend_k(float * x, uint64_t x_rs, const float * xw, float * h, uint64_t h_rs, const float * c, uint32_t d, float eps,
+                             const float * w2, float * out2, uint64_t out2_rs, float * a, uint64_t a_rs, const float * aw)
+{
+    qml_tensor_griddep_wait();
+    __shared__ float part[8];
+    float * r = x + QML_CAST(uint64_t, blockIdx.x) * x_rs;
+    float * hr = h + QML_CAST(uint64_t, blockIdx.x) * h_rs;
+    // h and c read with x, before any store: read after the stores to x (another pointer: the compiler keeps the order) each
+    // load waited for the one before (B200 Amazon Ergo 25 us a call against 2.8 for rmsnorm_k)
+    float v[k_norm_vals], wv[k_norm_vals], hv[k_norm_vals], cv[k_norm_vals];
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < k_norm_vals; k++)
+    {
+        const uint32_t l = threadIdx.x + 256 * k;
+        v[k] = l < d ? r[l] : 0.f;
+        wv[k] = l < d && xw ? xw[l] : 1.f;
+        hv[k] = l < d ? hr[l] : 0.f;
+        cv[k] = l < d ? c[l] : 0.f;
+    }
+    if (a)
+    {
+        // a normed (its own sum, as rmsnorm_k), then added to x (x first: the element-wise add of x and a)
+        float * ar = a + QML_CAST(uint64_t, blockIdx.x) * a_rs;
+        float av[k_norm_vals], awv[k_norm_vals];
+#pragma unroll
+        for (int k = 0; k < k_norm_vals; k++)
+        {
+            const uint32_t l = threadIdx.x + 256 * k;
+            av[k] = l < d ? ar[l] : 0.f;
+            awv[k] = l < d && aw ? __ldg(aw + l) : 1.f;
+        }
+        float sa = 0.f;
+#pragma unroll
+        for (int k = 0; k < k_norm_vals; k++)
+            if (threadIdx.x + 256 * k < d)
+                sa += av[k] * av[k];
+        sa = warp_sum(sa);
+        if (threadIdx.x % 32 == 0)
+            part[threadIdx.x / 32] = sa;
+        __syncthreads();
+        float ta = 0.f;
+        for (int i = 0; i < 8; i++)
+            ta += part[i];
+        const float sca = rsqrtf(ta / QML_CAST(float, d) + eps);
+        __syncthreads();                                // every thread past its reads of part
+#pragma unroll
+        for (int k = 0; k < k_norm_vals; k++)
+        {
+            const uint32_t l = threadIdx.x + 256 * k;
+            if (l < d)
+            {
+                const float an = av[k] * sca * awv[k];
+                ar[l] = an;
+                v[k] = __fadd_rn(v[k], an);
+                r[l] = v[k];
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < k_norm_vals; k++)
+        if (threadIdx.x + 256 * k < d)
+            s += v[k] * v[k];
+    s = warp_sum(s);
+    if (threadIdx.x % 32 == 0)
+        part[threadIdx.x / 32] = s;
+    __syncthreads();
+    float tot = 0.f;
+    for (int i = 0; i < 8; i++)
+        tot += part[i];
+    const float sc = rsqrtf(tot / QML_CAST(float, d) + eps);
+#pragma unroll
+    for (int k = 0; k < k_norm_vals; k++)
+    {
+        const uint32_t l = threadIdx.x + 256 * k;
+        if (l < d)
+        {
+            const float xn = v[k] * sc * wv[k];
+            r[l] = xn;
+            hr[l] = v[k] = __fadd_rn(__fmul_rn(hv[k], cv[k]), xn);
+        }
+    }
+    if (!out2)
+        return;
+#pragma unroll
+    for (int k = 0; k < k_norm_vals; k++)
+    {
+        const uint32_t l = threadIdx.x + 256 * k;
+        wv[k] = l < d && w2 ? __ldg(w2 + l) : 1.f;
+    }
+    s = 0.f;
+#pragma unroll
+    for (int k = 0; k < k_norm_vals; k++)
+        if (threadIdx.x + 256 * k < d)
+            s += v[k] * v[k];
+    s = warp_sum(s);
+    __syncthreads();                                    // every thread past the first sum's reads of part
+    if (threadIdx.x % 32 == 0)
+        part[threadIdx.x / 32] = s;
+    __syncthreads();
+    tot = 0.f;
+    for (int i = 0; i < 8; i++)
+        tot += part[i];
+    const float sc2 = rsqrtf(tot / QML_CAST(float, d) + eps);
+    float * o = out2 + QML_CAST(uint64_t, blockIdx.x) * out2_rs;
+#pragma unroll
+    for (int k = 0; k < k_norm_vals; k++)
+        if (threadIdx.x + 256 * k < d)
+            o[threadIdx.x + 256 * k] = v[k] * sc2 * wv[k];
+}
+
+//------------------------------------------------------------
 //Func : post_add_rmsnorm_k
 //waits first for the previous kernel (qml_tensor_griddep_wait; launched by qml_tensor_launch, PDL)
 //one block of 256 threads per row (d <= 256 x k_norm_vals): x normed as rmsnorm_k does, added to h, times the scale, h
@@ -790,6 +911,22 @@ qml_tensor_status_t qml_tensor_rmsnorm(const float * x, uint64_t x_rs, uint32_t 
         (!bf && out_type != QML_TENSOR_T_F32))
         return QML_TENSOR_E_ARG;
     qml_tensor_launch(rmsnorm_k, dim3(rows), dim3(256), 0, st, x, x_rs, d, w, eps, out, out_rs, bf ? 1 : 0);
+    return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
+}
+
+//------------------------------------------------------------
+//Func : qml_tensor_norm_blend
+//  in: x, x_rs, xw, h, h_rs, c, rows, d, eps, w2, out2, out2_rs, a, a_rs, aw, st
+// out: status
+//------------------------------------------------------------
+qml_tensor_status_t qml_tensor_norm_blend(float * x, uint64_t x_rs, const float * xw, float * h, uint64_t h_rs, const float * c, uint32_t rows,
+                                          uint32_t d, float eps, const float * w2, float * out2, uint64_t out2_rs, float * a, uint64_t a_rs,
+                                          const float * aw, cudaStream_t st)
+{
+    if (!x || !h || !c || rows == 0 || d == 0 || d > 256 * k_norm_vals || x_rs < d || h_rs < d || x == h ||
+        (out2 && (out2_rs < d || out2 == x || out2 == h)) || (a && (a_rs < d || a == x || a == h || a == out2)))
+        return QML_TENSOR_E_ARG;
+    qml_tensor_launch(norm_blend_k, dim3(rows), dim3(256), 0, st, x, x_rs, xw, h, h_rs, c, d, eps, w2, out2, out2_rs, a, a_rs, aw);
     return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
 }
 

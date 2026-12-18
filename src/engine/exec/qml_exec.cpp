@@ -229,6 +229,10 @@ struct qml_exec
     // qml_exec_create's expert_host 3 (--expert-host hybrid): the host memory budget (host_budget) the experts and the n-gram
     // tables are placed in; 0 = not hybrid
     uint64_t                   host_budget = 0;
+    // --expert-host hybrid when the experts fit neither the host budget nor it and the GPU's free memory together: they stay in
+    // the model file's mapping (no arena; their data are host addresses) and the device cache gets each one from the file as a
+    // call needs it (qml_runner_model_t.expert_file)
+    bool                       expert_file = false;
     uint32_t                   n_ban_first = 0;         // qml_exec_create's n_ban_first
     uint32_t                   n_ban_simplified = 0;    // qml_exec_create's n_ban_simplified
     uint32_t                   n_ban_other = 0;         // qml_exec_create's n_ban_other (block_char_other: the last ids of ban_ids)
@@ -1098,6 +1102,7 @@ bool dec_model_fill(qml_exec * x, std::vector<qml_runner_layer_t> & L, const qml
     m.host_arena = QML_PTR_CAST(const uint8_t *, x->harena), m.host_arena_dev = QML_PTR_CAST(const uint8_t *, x->harena_dev);
     m.host_arena_bytes = x->harena_bytes;
     m.expert_ram_slots = x->expert_ram_slots;   // --expert-host GPU / RAM tiers
+    m.expert_file = x->expert_file ? 1u : 0u;   // --expert-host hybrid: the experts in the model file
     m.kv_dtype = x->kv_dtype;
     m.window = h.n_swa, m.ring = x->ring_r, m.mscale = r.attn_factor;
     if (x->mla)
@@ -1909,6 +1914,34 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         if (tab)
             qml_log(QML_LOG_INFO, "exec", "--expert-host hybrid: n-gram tables %.2f GB, experts %.2f GB, budget %.2f GB: the tables %s",
                     QML_CAST(double, tab) / 1e9, QML_CAST(double, exp) / 1e9, QML_CAST(double, x->host_budget) / 1e9, x->ple_file ? "read from the model file" : "in pinned host memory");
+        // the experts in the model file when they fit neither the budget (less the tables' row cache) nor it and the GPU's free
+        // memory past the other weights (RTX 3080 10 GB with 16 GB of host memory: Qwen4-35B-A3B Q8_0's 35.1 GB and UD-Q4_K_XL's
+        // 21.9 GB were refused by the GPU / RAM tiers and by the layers kept on the GPU). One GPU of its own memory, no CPU
+        // experts, experts as the file has them (no conversion), a model that maps its tensors
+        uint64_t other = 0;
+        bool conv_exp = false;
+        for (uint32_t i = 0; i < mb->n_tensors; i++)
+        {
+            const qml_tensor_desc_t & d = mb->tensors[i];
+            if (expert_role(d.role) && d.layer >= 0)
+                conv_exp = conv_exp || conv[i] || d.xform;
+            else if (d.role != QML_ROLE_PLE_TABLE)
+                other += (d.n_bytes + 255) / 256 * 256;
+        }
+        size_t fr = 0, tot = 0;
+        int integrated = 0;
+        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, x->be->device_index);
+        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess)
+            cudaGetLastError(), fr = 0;
+        const uint64_t host_room = x->host_budget > (x->ple_file ? 1ull << 30 : tab) ? x->host_budget - (x->ple_file ? 1ull << 30 : tab) : 0;
+        const uint64_t dev_room = fr > other ? fr - other : 0;
+        if (exp > host_room + dev_room && x->n_gpus <= 1 && !x->expert_cpu && !x->expert_peer && !integrated && !conv_exp && mb->ops->map_tensor)
+        {
+            x->expert_file = true;
+            qml_log(QML_LOG_INFO, "exec", "--expert-host hybrid: experts %.2f GB, host budget %.2f GB, GPU free past the other weights %.2f GB: "
+                    "the experts stay in the model file, the device cache gets them from it", QML_CAST(double, exp) / 1e9,
+                    QML_CAST(double, host_room) / 1e9, QML_CAST(double, dev_room) / 1e9);
+        }
     }
     if (!why && x->expert_host)
     {
@@ -1918,8 +1951,9 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
                 host_other += (mb->tensors[i].n_bytes + 255) / 256 * 256;
         if (x->host_budget && x->ple_file)
             host_other += 1ull << 30;                      // hybrid: the row cache of the tables read from the file
-        expert_tiers(x, mb, conv, host_other);
-        if (!x->expert_ram_slots)
+        if (!x->expert_file)
+            expert_tiers(x, mb, conv, host_other);
+        if (!x->expert_ram_slots && !x->expert_file)
             why = expert_resident(x, mb, resident, x->host_budget ? host_other : 0);
     }
     x->wh.assign(mb->n_tensors, qml_runner_w_t{});
@@ -1941,7 +1975,7 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
             qml_runner_w_t & w = x->wh[i];
             w.type = gt, w.nb1 = d.n_bytes / rows, w.nb2 = w.nb1 * ne[1];
             w.ne0 = QML_CAST(uint32_t, ne[0]), w.ne1 = QML_CAST(uint32_t, ne[1]), w.ne2 = QML_CAST(uint32_t, ne[2]);
-            if (x->ple_file && d.role == QML_ROLE_PLE_TABLE)
+            if ((x->ple_file && d.role == QML_ROLE_PLE_TABLE) || (x->expert_file && expert_role(d.role) && d.layer >= 0))
                 continue;                                 // in no arena: the file's mapping (below)
             if (x->expert_ram_slots && expert_role(d.role) && d.layer >= 0)
             {
@@ -1998,6 +2032,14 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
             const int r = mb->tensors[i].role;
             dst[i] = nullptr;
             x->wh[i].data = QML_PTR_CAST(char *, hdev) + x->xt_off[r == QML_ROLE_FFN_GATE_EXPS ? 0 : r == QML_ROLE_FFN_UP_EXPS ? 1 : 2];
+        }
+        if (x->expert_file && expert_role(mb->tensors[i].role) && mb->tensors[i].layer >= 0)
+        {
+            // the experts where the model file is mapped (pageable host memory: the runner's fetch reads them, the device never)
+            dst[i] = nullptr;
+            x->wh[i].data = mb->ops->map_tensor(QML_CONST_CAST(qml_model_base_t *, mb), i, nullptr);
+            if (!x->wh[i].data)
+                why = "experts: file mapping";
         }
         if (x->ple_file && mb->tensors[i].role == QML_ROLE_PLE_TABLE)
         {
