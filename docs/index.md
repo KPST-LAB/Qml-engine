@@ -1,0 +1,114 @@
+---
+title: QML Engine
+description: A stateful multimodal AI serving engine for long-running, multi-user and multi-tenant workloads, in C++17 and CUDA
+---
+
+<!--
+SPDX-License-Identifier: AGPL-3.0-only
+Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
+-->
+
+# QML Engine
+
+**QML Engine is a stateful multimodal AI serving engine for long-running, multi-user and multi-tenant workloads.**
+It serves LLM, VLM, VLA and generation models behind an OpenAI-compatible HTTP API. It is written in C++17 and CUDA with
+its own GPU kernels.
+
+[Source on GitHub](https://github.com/KPST-LAB/Qml-engine) ·
+[Install](manual/install.md) ·
+[Manuals](manual/README.md) ·
+[API reference (OpenAPI)](qml-openapi.yaml) ·
+[Changelog](https://github.com/KPST-LAB/Qml-engine/blob/main/CHANGELOG.md)
+
+## What it does
+
+| Property | What the engine does |
+|---|---|
+| Identity | Every use of a session is checked against the authenticated tenant and user |
+| Persistence | A conversation is stored as its token log and KV cache, one file per session, and continues after a restart |
+| Continuity | TAWT moves the oldest turns to an archive when the context is full; RIG puts the archived turns a question needs back in front of it. On by default, no client change |
+| Memory tiers | MoE experts in host RAM with a GPU cache, or in an SSD store; embedding tables read from SSD; session KV on disk |
+| Isolation | One session's KV cache is never used by another; the server decides which stored KV a request may reuse |
+| Security | Encrypted sessions (AES-256-GCM), keys in a file or a PKCS#11 HSM, chained audit record |
+| Governance | Per-tenant tool and model policies, tool-call approval, expiring API keys |
+
+- One conversation of 20,000 turns, 500 questions about earlier facts: 500 of 500 correct (Qwen3-30B-A3B, median
+  84 ms; Qwen4-35B-A3B and Amazon Ergo 1.1T also 500 of 500).
+- With the session kept on the server a client sends only the new message: 259 tokens a request against about 1,450
+  for vLLM and SGLang (Qwen3-VL-30B-A3B, H200, 128 users).
+
+Models run in the format their publishers released (BF16, FP8, MXFP4 experts); the engine does not re-quantize weights
+unless an option asks for it. Quantized files for small devices run too: GGUF Q8_0, Q6_K, Q5_K, Q4_K, Q4_0, Q3_K,
+IQ4_XS, IQ4_NL, IQ3_XXS, IQ3_S, and NVFP4 experts.
+
+## Design
+
+![Architecture](images/architecture.png)
+
+The engine is a set of shared libraries in layers, with one device library per GPU generation. Details:
+[ARCHITECTURE.md](ARCHITECTURE.md).
+
+| Flow | Picture |
+|---|---|
+| A request through the engine | [request-flow.png](images/request-flow.png) |
+| Conversation memory (TAWT and RIG) | [memory-flow.png](images/memory-flow.png) |
+| Stored state verification | [state-verification.png](images/state-verification.png) |
+
+## Devices and speed
+
+One build per GPU generation (`QML_SM`): 86, 87, 89, 90, 100 or 110. One user = time per generated token; the
+conditions of every row are in [devices.md](manual/devices.md) section 5.
+
+| Device | Model | 1 user | Concurrent |
+|---|---|---|---|
+| 2 x B200 | Amazon Ergo 1.1T (experts mostly in host memory) | 23.7-23.9 ms (42 tok/s) | 4, different prompts: 42-45 tok/s |
+| 2 x B200 | Amazon Ergo 1.1T, dense matrices as Q8_0 (option; answers differ from BF16) | 19.6-20.0 ms (50 tok/s) | 4, different prompts: 47-50 tok/s |
+| B200 | Qwen4-35B-A3B BF16 | 3.54 ms (282 tok/s) | 64: 5,727-5,737 tok/s |
+| 2 x B200 | DeepSeek-V4.1-Flash | 5.63 ms; 3.29-3.53 ms with speculative decoding | |
+| H200 | Qwen4-35B-A3B BF16, multi-token prediction | 2.64 ms (379 tok/s) | 32: 3,630 tok/s |
+| H200 | DeepSeek-V4.1-Flash (GPU, host memory, SSD) | 12.74 ms; 11.1 ms with CPU expert threads | |
+| RTX A6000 | Qwen4-35B-A3B Q8_0 | 8.41 ms (119 tok/s) | 8: 313-316 tok/s |
+| RTX 4090 | Qwen4-35B-A3B Q8_0 (38 GB on 24 GB) | 9.00 ms (111 tok/s) | 8: 140.6 tok/s |
+| RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | 31 tok/s English, 38 tok/s Korean | |
+| RTX 3080 (16 GB host) | Qwen3-30B-A3B Q4_K_M (experts read from the model file) | 48.4 ms English, 25.7 ms Korean | |
+| Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | 27.0 ms (37 tok/s) | |
+| Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s |
+
+The full table, with more models and the vLLM numbers on the same devices, is in the
+[README](https://github.com/KPST-LAB/Qml-engine#3-devices-models-and-speed).
+
+## Quick start
+
+```
+cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQML_SM=90   # 86, 87, 89, 90, 100 or 110
+cmake --build build
+mkdir -p store
+build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --window 0 --embed-model none
+```
+
+Then call it from any OpenAI client at `http://localhost:8080/v1`. Requirements, models, keys, tools, the web UI and
+every option: [install.md](manual/install.md).
+
+## Manuals
+
+| Document | What it covers |
+|---|---|
+| [install.md](manual/install.md) | **Start here.** From a new machine to a working server; every option of `qml_serve` |
+| [convert.md](manual/convert.md) | Model files: GGUF, Hugging Face folders, weight images, the DeepSeek-V4.1 expert store |
+| [multi-gpu.md](manual/multi-gpu.md) | Models larger than GPU memory and several GPUs |
+| [api.md](manual/api.md) | Using the server from OpenAI clients: chat, streaming, tools, images, generation |
+| [accounts.md](manual/accounts.md) | API keys, tenants, gateway authentication, roles |
+| [web-ui.md](manual/web-ui.md) | The engine's web UI: sign-up and approval, API keys, skills, administrator screens |
+| [tools.md](manual/tools.md) | Tool servers (MCP), tool policy, approvals |
+| [memory.md](manual/memory.md) | Sessions, stored state, conversations longer than the context window (TAWT, RIG) |
+| [generation.md](manual/generation.md) | Image, video and music generation |
+| [qmlv-studio.md](manual/qmlv-studio.md) | QMLV-STUDIO, the video production tool on the engine |
+| [storage.md](manual/storage.md) | What the server stores and where, backups, deleting data |
+| [security.md](manual/security.md) | Access control, encryption, integrity, rollback detection |
+| [devices.md](manual/devices.md) | Hardware, the build for each GPU generation, options that fit, how speeds were measured |
+
+## License
+
+AGPL-3.0-only, or a commercial license:
+[LICENSE](https://github.com/KPST-LAB/Qml-engine/blob/main/LICENSE),
+[LICENSE-COMMERCIAL.md](https://github.com/KPST-LAB/Qml-engine/blob/main/LICENSE-COMMERCIAL.md).
