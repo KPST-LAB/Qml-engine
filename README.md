@@ -7,8 +7,6 @@ multi-tenant workloads** — LLM, VLM, VLA and generation models behind an OpenA
 - Long-term conversation memory beyond the context window: TAWT archives the oldest turns, RIG brings them back.
 - MoE expert offloading across GPU memory, host RAM and NVMe SSD; multi-GPU execution.
 - Tenant and user isolation, encrypted sessions, governance and auditable access.
-
-## Main WEB Site
 - https://qml.kpst.co.kr
 
 ## Status
@@ -187,3 +185,4 @@ Clients use `base_url=http://127.0.0.1:8080/v1`; a response's `qml` object shows
 ## Contact
 
 KPST (Korea Platform Service Technology Co., Inc.)
+https://qml.kpst.co.kr
