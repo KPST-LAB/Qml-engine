@@ -18,7 +18,7 @@ are in the README (section 3); building is in [install.md](install.md), models l
 | NVIDIA RTX 4090 | 1 | 128 | 24 GB | 1,008 GB/s | PCIe 3.0 x16, 15.8 GB/s | Intel Core i7-5820K (AVX2) | 62 GB |
 | NVIDIA RTX 4070 Laptop | 1 | 36 | 8 GB | 256 GB/s | PCIe 4.0 x8, 11.7 GB/s measured | Intel Core i9-13905H (AVX2) | 31 GB (WSL2) |
 | NVIDIA Jetson AGX Thor | integrated | 20 | 128 GB shared with the CPU (122 GB seen by the system) | 273 GB/s | none (shared memory) | 14-core Arm Neoverse-V3AE (aarch64) | the same 128 GB |
-| NVIDIA RTX 3080 (in progress) | 1 | 68 | 10 GB | 760 GB/s | PCIe 4.0 x16, 31.5 GB/s | Intel Core i7-13700K | 16 GB |
+| NVIDIA RTX 3080 | 1 | 68 | 10 GB | 760 GB/s | PCIe 4.0 x16, 31.5 GB/s | Intel Core i7-13700K | 16 GB |
 | NVIDIA Jetson AGX Orin 32 GB | integrated | 16 | 32 GB shared with the CPU | 204.8 GB/s | none (shared memory) | 12-core Arm Cortex-A78AE (aarch64) | the same 32 GB |
 
 Values are the vendors' specifications unless marked as measured.
@@ -33,7 +33,7 @@ refuses a GPU of another generation.
 |---|---|---|---|
 | B200 | 100 | `sm100` (`libqml_device_sm100.so`) | tensor memory (tcgen05) and cluster kernels |
 | H200 | 90 | `sm90` (`libqml_device_sm90.so`) | |
-| RTX A6000, RTX 3080 | 86 | `sm89` (`libqml_device_sm86.so`) | RTX 3080: build and ctest 44 / 44; models in progress |
+| RTX A6000, RTX 3080 | 86 | `sm89` (`libqml_device_sm86.so`) | |
 | RTX 4090, RTX 4070 Laptop | 89 | `sm89` (`libqml_device_sm89.so`) | |
 | Jetson AGX Thor | 110 | `sm100` (`libqml_device_sm110.so`) | `sm_110a`; aarch64 host; the cuDNN frontend of the Jetson packages has no graph API: give newer headers (1.15 used) by `-DQML_CUDNN_FE_DIR` |
 | Jetson AGX Orin | 87 | `sm89` (`libqml_device_sm87.so`) | aarch64 host: the CPU tier `armv8` (CRC-32C with CRC32 / PMULL); cuDNN frontend headers given by `-DQML_CUDNN_FE_DIR`; the sm89 GPU table (the next token chosen on the GPU) |
@@ -50,6 +50,7 @@ refuses a GPU of another generation.
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | `--expert-host lend --ple-host file --batch 256 --prefill-batch 1024` |
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0, all weights in the shared memory | no `--expert-host` needed |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | see section 4 |
+| RTX 3080 10 GB (16 GB host) | Qwen4-35B-A3B Q8_0 or UD-Q4_K_XL | `--slots 1 --ctx 4096 --batch 256 --prefill-batch 1024 --expert-host hybrid`: the experts that fit neither the GPU cache nor the host budget stay in the model file and are copied in as needed; one user only (several users fill the SSD reads: 12 users on 4 slots timed out on a SATA SSD) |
 
 The conversation memory (TAWT and RIG) is on with the option sets above: give the embedding model with
 `--embed-model bge-m3-f16.gguf` or put it next to the model ([install.md](install.md) section 5). The Jetson AGX Orin
@@ -85,7 +86,7 @@ by the time until the last one ends. Temperature 0 unless named; the engine runs
 
 | Device | Model | Engine options and environment | Requests | Checked |
 |---|---|---|---|---|
-| 2 x B200 | Amazon Ergo 1.1T | `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096 --slots 4 --ctx 4096 --batch-invariant off` | 1 user; 4 users with 4 different prompts; 256-token answers | 2026-12-17 |
+| 2 x B200 | Amazon Ergo 1.1T | `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096 --slots 4 --ctx 4096 --batch-invariant off` | 1 user; 4 users with 4 different prompts; 256-token answers | 2026-12-18 |
 | 2 x H200 | Amazon Ergo 1.1T | `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096 --slots 4 --ctx 4096 --batch-invariant off`; host memory limit 480 GiB; built without the cuDNN frontend | streamed completions, temperature 0, 256-token answers to a 465-token prompt; 1 user: the median time between tokens; 4 users: the same prompt with only a request number different (not 4 different prompts) | 2026-12-17 |
 | B200 | Qwen4-35B-A3B BF16 | `QML_DEC_BF16_MMA=1`; `--slots 64 --ctx 4096 --batch 8192 --batch-invariant off` | 1, 32 and 64 users | 2026-12-16 |
 | 2 x B200 | DeepSeek-V4.1-Flash | `--expert-store … --engram … --gpus 2 --slots 8 --ctx 32768`; speculative decoding `--mtp-tokens 5` | 1 user, English and Korean prompts | 2026-12-16 |
@@ -98,6 +99,7 @@ by the time until the last one ends. Temperature 0 unless named; the engine runs
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | `--slots 1 --ctx 4096 --expert-host lend --ple-host file --batch 256 --prefill-batch 1024` | 1 user, 256-token answers in English and Korean | 2026-12-16 |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | section 4 | 1 user, 256-token answers | 2026-12-16 |
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | RIG off (`--embed-model none`); 8 users: `--slots 8 --ctx 4096`; all weights in the shared memory | 1 user, 400-token answers (the range of runs at different times); 8 users, 256-token answers | 2026-12-17 |
+| RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q4_K_XL | `--slots 1 --ctx 4096 --batch 256 --prefill-batch 1024 --expert-host hybrid --embed-model none --date-line off`, no environment variables | 1 user, 256-token answers in English and Korean, temperature 0, the second of two runs | 2026-12-18 |
 
 With the model's own sampling (temperature 1.0 and its top_p / top_k) one user decodes 0.2-0.3 ms a token slower on
 the GPUs above (the token is chosen on the GPU). Models whose defaults give no top_k (Amazon Ergo: top_p 0.99, top_k 0)

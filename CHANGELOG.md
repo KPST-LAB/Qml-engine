@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **RTX 3080 10 GB with 16 GB of host memory:** Qwen4-35B-A3B Q8_0 and UD-Q4_K_XL start with `--expert-host hybrid`;
+  the experts that fit neither the GPU cache nor the host budget stay in the model file and are copied in as needed.
+  UD-Q4_K_XL one user: 65.5 ms/token English, 40.3 ms/token Korean (SATA SSD).
+- **Amazon Ergo 1.1T on two B200:** one user 24.67 -> 23.73 ms/token (42 tokens/s) with the same answers: Q, K and V
+  in one launch, the norms and residual blends in one launch, ReLU^2 in the shared expert's up projection.
+- **Fixes:** `--ctx 16384` with `--expert-host` no longer returns HTTP 500 late in long chats; TAWT cuts the history of
+  a session restored by recomputation instead of failing with "context full"; stored KV restores for Qwen4 (n-gram
+  embedding state) and for `--gpus N`.
+- **GGUF:** the n-gram table in IQ4_NL (the current Qwen4-35B-A3B UD-Q4_K_XL files).
+
 ## 0.1.1 — per-device builds, Jetson AGX Thor, NVFP4
 
 ### Highlights

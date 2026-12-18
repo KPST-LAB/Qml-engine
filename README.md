@@ -11,7 +11,7 @@ multi-tenant workloads** — LLM, VLM, VLA and generation models behind an OpenA
 ## Status
 
 - Manuals: [`docs/manual/`](docs/manual/README.md)
-- Devices: tested on NVIDIA B200, H200, RTX A6000, RTX 4090, RTX 4070 Laptop, Jetson AGX Orin, Jetson AGX Thor; in progress: A100, RTX 3080, V100, TITAN Xp (section 3)
+- Devices: tested on NVIDIA B200, H200, RTX A6000, RTX 4090, RTX 4070 Laptop, Jetson AGX Orin, Jetson AGX Thor, RTX 3080; in progress: A100, V100, TITAN Xp (section 3)
 - Security: verified on every device and store (2026-12-16) — [`docs/manual/security.md`](docs/manual/security.md)
 - Web UI: the engine's own (sign-up with administrator approval, personal API keys); QMLV-STUDIO video tool: ready
 - License: AGPL-3.0-only or a commercial license ([LICENSE](LICENSE), [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md))
@@ -73,16 +73,16 @@ One build per GPU generation (`QML_SM`). Hardware details and options per device
 | RTX 4070 Laptop | 89 | 8 GB | Qwen4-35B-A3B, Qwen3-30B-A3B |
 | Jetson AGX Orin 32 GB | 87 | 32 GB shared | Qwen4-35B-A3B |
 | Jetson AGX Thor | 110 | 128 GB shared | Qwen4-35B-A3B |
-| RTX 3080 (in progress) | 86 | 10 GB | build and the test suite pass (44 of 44); GGUF IQ3_S reading; Qwen4-35B-A3B runs not yet measured |
+| RTX 3080 | 86 | 10 GB | Qwen4-35B-A3B Q8_0 and UD-Q4_K_XL (16 GB host: the experts that fit neither the GPU nor the host are read from the model file) |
 
-In progress: RTX 3080 (above), A100, V100, TITAN Xp. Inputs: text, images and video into the same session.
+In progress: A100, V100, TITAN Xp. Inputs: text, images and video into the same session.
 
 Speed (one user = time per generated token; concurrent = tokens per second of all requests; conditions in
 [`docs/manual/devices.md`](docs/manual/devices.md) section 5):
 
 | Device | Model | 1 user | Concurrent | vLLM, same device |
 |---|---|---|---|---|
-| 2 x B200 | Amazon Ergo 1.1T (experts mostly in host memory) | 24.8-25.0 ms (40 tok/s) | 4, different prompts: 36-40 tok/s | |
+| 2 x B200 | Amazon Ergo 1.1T (experts mostly in host memory) | 23.7-23.9 ms (42 tok/s) | 4, different prompts: 42-45 tok/s | |
 | B200 | Qwen4-35B-A3B BF16 | 3.54 ms (282 tok/s) | 64: 5,727-5,737 tok/s | 5,984 tok/s |
 | 2 x B200 | DeepSeek-V4.1-Flash | 5.63 ms; 3.29-3.53 ms with speculative decoding | | 5.50 ms |
 | B200 | Llama 3.1 70B Q4_K_M | 19.43 ms (51.5 tok/s) | | |
@@ -95,6 +95,7 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | 31 tok/s English, 38 tok/s Korean | | |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | 27.0 ms (37 tok/s) | | |
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s | |
+| RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q4_K_XL (experts read from the model file) | 65.5 ms English, 40.3 ms Korean (15-25 tok/s) | | |
 
 ## 4. Web UI, QMLV-STUDIO and generation
 
