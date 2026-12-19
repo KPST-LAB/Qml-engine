@@ -123,6 +123,220 @@ char * dup_str(const std::string & s)
 }
 
 //------------------------------------------------------------
+//Func : base64_bytes
+//  in: s — standard base64 text (padding optional); out (out) — the bytes
+// out: true when every character is base64
+//------------------------------------------------------------
+bool base64_bytes(const std::string & s, std::string & out)
+{
+    out.clear();
+    uint32_t acc = 0;
+    int bits = 0;
+    for (char ch : s)
+    {
+        int v;
+        if (ch >= 'A' && ch <= 'Z')
+            v = ch - 'A';
+        else if (ch >= 'a' && ch <= 'z')
+            v = ch - 'a' + 26;
+        else if (ch >= '0' && ch <= '9')
+            v = ch - '0' + 52;
+        else if (ch == '+')
+            v = 62;
+        else if (ch == '/')
+            v = 63;
+        else if (ch == '=')
+            break;
+        else
+            return false;
+        acc = (acc << 6) | QML_CAST(uint32_t, v), bits += 6;
+        if (bits >= 8)
+            bits -= 8, out.push_back(QML_CAST(char, (acc >> bits) & 0xFFu));
+    }
+    return true;
+}
+
+//------------------------------------------------------------
+//Func : byte_level_text
+//raw bytes as GPT-2 byte-level text (bytes_to_unicode: printable Latin-1 bytes as themselves, the others from U+0100 on)
+//  in: b — bytes; out (out) — UTF-8 text
+// out: none
+//------------------------------------------------------------
+void byte_level_text(const std::string & b, std::string & out)
+{
+    out.clear();
+    for (unsigned char c : b)
+    {
+        uint32_t cp = c;
+        if (!((c >= 0x21 && c <= 0x7E) || (c >= 0xA1 && c <= 0xAC) || (c >= 0xAE)))
+        {
+            // the n-th byte outside the printable ranges maps to U+0100 + n
+            uint32_t n = 0;
+            for (uint32_t x = 0; x < c; x++)
+                n += !((x >= 0x21 && x <= 0x7E) || (x >= 0xA1 && x <= 0xAC) || (x >= 0xAE));
+            cp = 0x100 + n;
+        }
+        if (cp < 0x80)
+            out.push_back(QML_CAST(char, cp));
+        else
+            out.push_back(QML_CAST(char, 0xC0 | (cp >> 6))), out.push_back(QML_CAST(char, 0x80 | (cp & 0x3F)));
+    }
+}
+
+//------------------------------------------------------------
+//Func : tekken_files
+//a Mistral tekken.json (tiktoken ranks of byte sequences after the special tokens) as the Hugging Face tokenizer.json and
+//tokenizer_config.json the loader reads: ids 0 .. n_special - 1 the special tokens, n_special + rank the vocabulary (byte-level
+//text); each merge of a token from the tiktoken ranks (the token's bytes merged by rank below its own until two parts remain,
+//as the Hugging Face tiktoken conversion); <s> BOS (added), </s> EOS
+//  in: tk_text — tekken.json; tok (out), tc (out) — tokenizer.json and tokenizer_config.json texts
+// out: QML_OK, QML_E_FORMAT
+//------------------------------------------------------------
+qml_status_t tekken_files(const std::string & tk_text, std::string & tok, std::string & tc)
+{
+    qml_json_t tk;
+    std::string err;
+    if (!qml_json_parse(tk_text.data(), tk_text.size(), &tk, &err))
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "tekken.json: %s", err.c_str());
+    const qml_json_t * cfg = tk.get("config"), * voc = tk.get("vocab"), * spc = tk.get("special_tokens");
+    int64_t n_all = 0, n_spec = 0;
+    if (!cfg || !voc || voc->kind != qml_json_t::ARR || !spc || spc->kind != qml_json_t::ARR ||
+        !qml_json_int(cfg->get("default_vocab_size"), 1, 1 << 24, &n_all) || !qml_json_int(cfg->get("default_num_special_tokens"), 1, 1 << 20, &n_spec) ||
+        n_spec >= n_all || QML_CAST(int64_t, spc->arr.size()) < n_spec)
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "tekken.json: config, vocab and special_tokens");
+    const size_t n_reg = std::min<size_t>(voc->arr.size(), QML_CAST(size_t, n_all - n_spec));
+    std::vector<std::string> bytes(n_reg);
+    std::map<std::string, int64_t> rank_of;
+    for (size_t i = 0; i < n_reg; i++)
+    {
+        const qml_json_t & e = voc->arr[i];
+        const qml_json_t * b = e.get("token_bytes");
+        int64_t r = -1;
+        if (!b || b->kind != qml_json_t::STR || !qml_json_int(e.get("rank"), 0, QML_CAST(int64_t, n_reg) - 1, &r) || !base64_bytes(b->str, bytes[QML_CAST(size_t, r)]))
+            return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "tekken.json: vocab entry %zu", i);
+        rank_of[bytes[QML_CAST(size_t, r)]] = r;
+    }
+    tok = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{";
+    std::string t;
+    for (size_t r = 0; r < n_reg; r++)
+    {
+        byte_level_text(bytes[r], t);
+        if (r)
+            tok += ',';
+        qml_json_escape(tok, t.data(), t.size());
+        tok += ':' + std::to_string(n_spec + QML_CAST(int64_t, r));
+    }
+    tok += "},\"merges\":[";
+    bool first = true;
+    std::vector<std::string> parts;
+    for (size_t r = 0; r < n_reg; r++)
+    {
+        const std::string & b = bytes[r];
+        if (b.size() < 2)
+            continue;
+        parts.clear();
+        for (char ch : b)
+            parts.emplace_back(1, ch);
+        while (parts.size() > 2)
+        {
+            int64_t best = QML_CAST(int64_t, r);
+            size_t at = 0;
+            for (size_t i = 0; i + 1 < parts.size(); i++)
+            {
+                const auto it = rank_of.find(parts[i] + parts[i + 1]);
+                if (it != rank_of.end() && it->second < best)
+                    best = it->second, at = i;
+            }
+            if (best == QML_CAST(int64_t, r))
+                break;
+            parts[at] += parts[at + 1];
+            parts.erase(parts.begin() + QML_CAST(std::ptrdiff_t, at) + 1);
+        }
+        if (parts.size() != 2)
+            continue;                                    // not reachable by merges below its rank (tiktoken: none)
+        std::string a, c;
+        byte_level_text(parts[0], a), byte_level_text(parts[1], c);
+        if (!first)
+            tok += ',';
+        first = false;
+        const std::string m = a + " " + c;
+        qml_json_escape(tok, m.data(), m.size());
+    }
+    tok += "]},\"added_tokens\":[";
+    for (int64_t i = 0; i < n_spec; i++)
+    {
+        const qml_json_t * s = spc->arr[QML_CAST(size_t, i)].get("token_str");
+        if (!s || s->kind != qml_json_t::STR)
+            return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "tekken.json: special token %lld", QML_CAST(long long, i));
+        tok += std::string(i ? "," : "") + "{\"id\":" + std::to_string(i) + ",\"content\":";
+        qml_json_escape(tok, s->str.data(), s->str.size());
+        tok += ",\"special\":true}";
+    }
+    tok += "]}";
+    tc = "{\"bos_token\":\"<s>\",\"eos_token\":\"</s>\",\"add_bos_token\":true}";
+    return QML_OK;
+}
+
+//------------------------------------------------------------
+//Func : mistral_config
+//a Mistral params.json (hybrid_layer_pattern, gdp, moe, residual: Mistral 5) as the config.json the loader reads: the common
+//Hugging Face keys, architectures Mistral5ForCausalLM, and the model's own values under mistral5_* keys (the spec's rules and
+//the executor read them, qml_model_ops_t.get_meta_str): mistral5_mixers one character a block (M gated delta product, *
+//attention), mistral5_ffns (n none, d dense, e mixture of experts)
+//  in: p_text — params.json; cfg (out) — config.json text
+// out: QML_OK, QML_E_FORMAT, QML_E_UNSUPPORTED
+//------------------------------------------------------------
+qml_status_t mistral_config(const std::string & p_text, std::string & cfg)
+{
+    qml_json_t p;
+    std::string err;
+    if (!qml_json_parse(p_text.data(), p_text.size(), &p, &err))
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "params.json: %s", err.c_str());
+    const qml_json_t * pat = p.get("hybrid_layer_pattern"), * gdp = p.get("gdp"), * moe = p.get("moe"), * res = p.get("residual");
+    const qml_json_t * wide = res ? res->get("wide_residual") : nullptr;
+    if (!pat || pat->kind != qml_json_t::STR || !gdp || !moe || !wide)
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "params.json: only Mistral 5 (hybrid_layer_pattern, gdp, moe, wide residual)");
+    std::string mixers, ffns;
+    for (char ch : pat->str)
+        if (ch == 'M' || ch == '*')
+            mixers += ch, ffns += 'n';
+        else if ((ch == '-' || ch == 'E') && !ffns.empty() && ffns.back() == 'n')
+            ffns.back() = ch == 'E' ? 'e' : 'd';
+        else
+            return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "params.json: hybrid_layer_pattern at '%c'", ch);
+    const qml_json_t * decay = gdp->get("decay"), * ret = wide->get("retention");
+    const auto n = [](const qml_json_t * o, const char * k, double d) {
+        const qml_json_t * v = o ? o->get(k) : nullptr;
+        return v && v->kind == qml_json_t::NUM ? v->num : d;
+    };
+    const auto num_s = [](double v) {
+        char b[48];
+        snprintf(b, sizeof b, "%.17g", v);
+        return std::string(b);
+    };
+    const qml_json_t * tie = p.get("tied_embeddings");
+    cfg = "{\"architectures\":[\"Mistral5ForCausalLM\"]";
+    cfg += ",\"hidden_size\":" + num_s(n(&p, "dim", 0)) + ",\"num_hidden_layers\":" + std::to_string(mixers.size());
+    cfg += ",\"num_attention_heads\":" + num_s(n(&p, "n_heads", 0)) + ",\"num_key_value_heads\":" + num_s(n(&p, "n_kv_heads", 0));
+    cfg += ",\"head_dim\":" + num_s(n(&p, "head_dim", 0)) + ",\"intermediate_size\":" + num_s(n(&p, "hidden_dim", 0));
+    cfg += ",\"rms_norm_eps\":" + num_s(n(&p, "norm_eps", 1e-5)) + ",\"vocab_size\":" + num_s(n(&p, "vocab_size", 0));
+    cfg += ",\"rope_theta\":" + num_s(n(&p, "rope_theta", 10000.0)) + ",\"max_position_embeddings\":" + num_s(n(&p, "max_position_embeddings", 0));
+    cfg += std::string(",\"tie_word_embeddings\":") + (tie && tie->kind == qml_json_t::BOOL && tie->b ? "true" : "false");
+    cfg += ",\"mistral5_mixers\":\"" + mixers + "\",\"mistral5_ffns\":\"" + ffns + "\"";
+    cfg += ",\"mistral5_gdp_qk_heads\":" + num_s(n(gdp, "n_qk_heads", 0)) + ",\"mistral5_gdp_v_heads\":" + num_s(n(gdp, "n_v_heads", 0));
+    cfg += ",\"mistral5_gdp_qk_dim\":" + num_s(n(gdp, "qk_head_dim", 0)) + ",\"mistral5_gdp_v_dim\":" + num_s(n(gdp, "v_head_dim", 0));
+    cfg += ",\"mistral5_gdp_conv\":" + num_s(n(gdp, "conv_kernel_size", 0)) + ",\"mistral5_gdp_steps\":" + num_s(n(gdp, "num_householder", 1));
+    cfg += ",\"mistral5_gdp_decay_floor\":" + num_s(n(decay, "lower_bound", 0));
+    cfg += ",\"mistral5_streams\":" + num_s(n(wide, "num_residuals", 1)) + ",\"mistral5_max_forget\":" + num_s(n(ret, "max_forget", 0));
+    cfg += ",\"mistral5_experts\":" + num_s(n(moe, "num_experts", 0)) + ",\"mistral5_experts_used\":" + num_s(n(moe, "num_experts_per_tok", 0));
+    cfg += ",\"mistral5_expert_ff\":" + num_s(n(moe, "expert_hidden_dim", 0)) + ",\"mistral5_latent\":" + num_s(n(moe, "expert_latent_dim", 0));
+    cfg += ",\"mistral5_routed_scale\":" + num_s(n(moe, "routed_scale", 1)) + ",\"mistral5_clamp\":" + num_s(n(&p, "squared_relu_tanh_clamp_scale", 0));
+    cfg += "}";
+    return QML_OK;
+}
+
+
+//------------------------------------------------------------
 //Func : num
 //  in: j — object; key; def
 // out: number member or def
@@ -570,6 +784,13 @@ qml_status_t st_read_tensor(qml_model_base_t * m, uint32_t idx, void * dst, uint
     uint8_t * at = QML_PTR_CAST(uint8_t *, dst);
     for (const src_t & part : s.parts)
     {
+        if (part.mxfp4)
+        {
+            // one expert's MXFP4 blocks (Mistral 5: a tensor per expert; shape [1][rows][cols / 32][16])
+            read_mxfp4(p, part, at);
+            at += QML_CAST(uint64_t, part.shape[1]) * row_bytes(QML_DTYPE_MXFP4, part.shape[2] * 32);
+            continue;
+        }
         const int64_t cols = part.shape[part.n_dims - 1], rows = part.n_dims == 1 ? 1 : part.shape[0];
         qml_status_t st = read_rows(p, part, d, at);
         if (st != QML_OK)
@@ -776,6 +997,7 @@ struct hf_src_t : qml_spec_src_t
 qml_status_t gemma4_hf_hparams(const qml_json_t & cfg, qml_hparams_t * h);
 qml_status_t deepseek2_hf_hparams(const qml_json_t & cfg, qml_hparams_t * h);
 qml_status_t raon1_hf_hparams(const qml_json_t & cfg, qml_hparams_t * h);
+qml_status_t mistral5_hf_hparams(const qml_json_t & cfg, qml_hparams_t * h);
 
 //------------------------------------------------------------
 //Func : lm_config
@@ -862,6 +1084,8 @@ qml_status_t fill_meta(qml_st_model_t * s, const qml_json_t & cfg_top, const qml
         rs = gemma4_hf_hparams(cfg, &h);
     else if (rs == QML_OK && sp->hf_hook == "deepseek2")
         rs = deepseek2_hf_hparams(cfg, &h);
+    else if (rs == QML_OK && sp->hf_hook == "mistral5")
+        rs = mistral5_hf_hparams(cfg, &h);
     else if (rs == QML_OK && sp->hf_hook == "raon1")
         rs = raon1_hf_hparams(cfg, &h);
     if (rs != QML_OK)
@@ -1115,6 +1339,39 @@ qml_status_t deepseek2_hf_hparams(const qml_json_t & cfg, qml_hparams_t * h)
 //  in: cfg — config.json; h (in/out) — hyper-parameters (generic keys and rules read)
 // out: QML_OK, QML_ERR_FORMAT (no attention layer list, a layer past 64)
 //------------------------------------------------------------
+//------------------------------------------------------------
+//Func : mistral5_hf_hparams
+//Mistral 5 (hook mistral5): from the mistral5_* keys of the config the loader made (mistral_config): the attention blocks
+//(attn_layer_mask: the * blocks of mistral5_mixers; the others gated delta product), the gated delta product's widths
+//(ssm_n_group key heads, ssm_dt_rank value heads, ssm_d_state the key head width, ssm_d_inner value heads x value head width,
+//ssm_d_conv the conv kernel), the leading blocks without experts, no RoPE
+//  in: cfg — config; h (out)
+// out: QML_OK, QML_E_FORMAT
+//------------------------------------------------------------
+qml_status_t mistral5_hf_hparams(const qml_json_t & cfg, qml_hparams_t * h)
+{
+    const qml_json_t * mx = cfg.get("mistral5_mixers"), * ff = cfg.get("mistral5_ffns");
+    if (!mx || mx->kind != qml_json_t::STR || !ff || ff->kind != qml_json_t::STR || mx->str.size() != h->n_layer || ff->str.size() != h->n_layer ||
+        h->n_layer > 64)
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "mistral5_mixers / mistral5_ffns of %u blocks (64 at most)", h->n_layer);
+    h->attn_layer_mask = 0;
+    for (uint32_t l = 0; l < h->n_layer; l++)
+        if (mx->str[l] == '*')
+            h->attn_layer_mask |= 1ull << l;
+    h->full_attn_interval = 1;                             // recurrent layers present (the mask names the attention ones)
+    const uint32_t kh = unum(cfg, "mistral5_gdp_qk_heads", 0), vh = unum(cfg, "mistral5_gdp_v_heads", 0);
+    const uint32_t kd = unum(cfg, "mistral5_gdp_qk_dim", 0), vd = unum(cfg, "mistral5_gdp_v_dim", 0);
+    h->ssm_n_group = kh, h->ssm_dt_rank = vh, h->ssm_d_state = kd, h->ssm_d_inner = vh * vd, h->ssm_d_conv = unum(cfg, "mistral5_gdp_conv", 0);
+    if (!kh || !vh || !kd || !vd || !h->ssm_d_conv)
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "mistral5_gdp_*: the gated delta product's widths");
+    h->n_layer_dense_lead = QML_CAST(uint32_t, ff->str.find('e') == std::string::npos ? h->n_layer : ff->str.find('e'));
+    h->n_rot = 0;
+    h->rope_freq_scale = 0.0f;                             // no RoPE (nope)
+    if (h->n_head_kv == 1 && h->n_head > 16)
+        h->n_head_kv = 2;                                  // the KV head read twice (the loader's rows): 16 query heads a KV head
+    return QML_OK;
+}
+
 qml_status_t raon1_hf_hparams(const qml_json_t & cfg, qml_hparams_t * h)
 {
     const uint32_t nope = unum(cfg, "qk_nope_head_dim", 0), pe = unum(cfg, "qk_rope_head_dim", 0);
@@ -1452,9 +1709,23 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
         tdir += "/tokenizer-compat";
         read_text(tdir + "/tokenizer.json", tok_t);
     }
-    if (!read_text(std::string(s->dir) + "/config.json", cfg_t) || tok_t.empty())
+    // a Mistral checkpoint (params.json, tekken.json, consolidated-*.safetensors: mistral_common's format, no config.json): its
+    // files as the Hugging Face ones (mistral_config, tekken_files)
+    std::string mp_t, tk_t;
+    const bool mistral = !read_text(std::string(s->dir) + "/config.json", cfg_t) && read_text(std::string(s->dir) + "/params.json", mp_t) &&
+                         read_text(std::string(s->dir) + "/tekken.json", tk_t);
+    if (mistral)
+    {
+        qml_status_t mr = mistral_config(mp_t, cfg_t);
+        if (mr == QML_OK)
+            mr = tekken_files(tk_t, tok_t, tc_t);
+        if (mr != QML_OK)
+            return fail(mr);
+    }
+    if (cfg_t.empty() || tok_t.empty())
         return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "%s: config.json and tokenizer.json required", s->dir));
-    read_text(tdir + "/tokenizer_config.json", tc_t);
+    if (!mistral)
+        read_text(tdir + "/tokenizer_config.json", tc_t);
     s->config_json = dup_str(cfg_t);
     s->tokenizer_json = dup_str(tok_t);
     if (!tc_t.empty())
@@ -1608,6 +1879,38 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
     std::map<std::pair<int, int>, group_t> groups;
     // NVFP4 experts: layer -> [3][n_expert] global scales (gate, up, down; NaN = not seen)
     std::map<int, std::vector<float>> gscale_of;
+    // Mistral 5 (arch mistral5): per block the wide residual's factors (sigmoid of the read logits of the mixer, FFN and
+    // shortcut reads; 2 sigmoid of the write logits; 1 - max_forget sigmoid(-retention logit)), the three causal convs of a
+    // gated delta product block, and the routed experts' MXFP4 parts (one tensor per expert in the file)
+    const bool m5 = s->base.arch == QML_ARCH_MISTRAL5;
+    struct m5_block_t
+    {
+        std::vector<float> read[3], write[2], retain[2], conv[3];
+    };
+    std::map<int, m5_block_t> m5_blocks;
+    std::vector<float> m5_final;
+    std::map<std::pair<int, int>, std::vector<src_t>> m5_experts;
+    std::string m5_mixers;
+    std::vector<int> m5_block_of;                           // the file numbers sublayers (layers.N: a mixer or an FFN): N -> block
+    double m5_forget = 0.0;
+    uint32_t m5_streams = 0;
+    if (m5)
+    {
+        const qml_json_t * mx = cfg.get("mistral5_mixers"), * fg = cfg.get("mistral5_max_forget"), * ns = cfg.get("mistral5_streams");
+        m5_mixers = mx && mx->kind == qml_json_t::STR ? mx->str : "";
+        m5_forget = fg && fg->kind == qml_json_t::NUM ? fg->num : 0.0;
+        m5_streams = ns && ns->kind == qml_json_t::NUM ? QML_CAST(uint32_t, ns->num) : 0;
+        const qml_json_t * fs = cfg.get("mistral5_ffns");
+        if (m5_mixers.size() != s->base.hparams.n_layer || !fs || fs->kind != qml_json_t::STR || fs->str.size() != m5_mixers.size() || !m5_streams ||
+            m5_streams > 8)
+            return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "%s: mistral5_mixers / mistral5_ffns / mistral5_streams", s->dir));
+        for (size_t b = 0; b < m5_mixers.size(); b++)
+        {
+            m5_block_of.push_back(QML_CAST(int, b));              // the mixer
+            if (fs->str[b] != 'n')
+                m5_block_of.push_back(QML_CAST(int, b));          // its FFN
+        }
+    }
     std::vector<qml_json_t> hjs(shards.size());
     for (size_t i = 0; i < shards.size(); i++)
     {
@@ -1822,6 +2125,139 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                         continue;
                     }
                 }
+            }
+            // Mistral 5: its own names (layers.N.* by block, tok_embeddings, norm, output); the indexer (stage 2), MTP and vision
+            // tensors are not read yet (docs/MODEL-MISTRAL5.md)
+            bool m5_mapped = false;
+            if (m5)
+            {
+                const std::string & nm = kv.first;
+                const auto floats = [&](std::vector<float> & out) -> bool {
+                    if (!dt || !sh || !off || off->arr.size() != 2 || sh->arr.size() > 2)
+                        return false;
+                    uint64_t n = 1;
+                    for (const auto & e : sh->arr)
+                        n *= QML_CAST(uint64_t, e.num);
+                    const qml_dtype_t sd = qml_st_dtype_from_str(dt->str.c_str());
+                    if (!sd || n == 0 || n > (1u << 24))
+                        return false;
+                    out.resize(n);
+                    to_f32_row(QML_PTR_CAST(const uint8_t *, p->shard_map[i]) + data0 + QML_CAST(uint64_t, off->arr[0].num), sd, n, out.data());
+                    return true;
+                };
+                const auto sigmoid = [](float v) { return 1.0f / (1.0f + std::exp(-v)); };
+                if (nm.compare(0, 4, "mtp_") == 0 || nm.compare(0, 7, "vision_") == 0 || nm.compare(0, 13, "patch_merger.") == 0 ||
+                    nm.compare(0, 22, "pre_mm_projector_norm.") == 0 || nm.find(".indexer.") != std::string::npos)
+                    continue;
+                if (nm == "wide_residual_readout.read_logit")
+                {
+                    if (!floats(m5_final) || m5_final.size() != m5_streams)
+                        return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "%s: shape", nm.c_str()));
+                    for (float & v : m5_final)
+                        v = sigmoid(v);
+                    continue;
+                }
+                int ln = -1, en = -1, pos = 0;
+                char rest[96] = { 0 };
+                if (sscanf(nm.c_str(), "layers.%d.%95s", &ln, rest) == 2 && ln >= 0)
+                {
+                    if (QML_CAST(size_t, ln) >= m5_block_of.size())
+                        return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "%s: sublayer past hybrid_layer_pattern", nm.c_str()));
+                    ln = m5_block_of[QML_CAST(size_t, ln)];
+                    const std::string r = rest;
+                    m5_block_t & b = m5_blocks[ln];
+                    static const struct { const char * n; int kind, row; } k_wide[] = {
+                        { "attention_connection.reader.read_logit", 0, 0 }, { "ffn_connection.reader.read_logit", 0, 1 },
+                        { "shortcut_moe_reader.read_logit", 0, 2 }, { "attention_connection.writer.write_logit", 1, 0 },
+                        { "ffn_connection.writer.write_logit", 1, 1 }, { "attention_connection.writer.discount.retention_logit", 2, 0 },
+                        { "ffn_connection.writer.discount.retention_logit", 2, 1 } };
+                    bool wide = false;
+                    for (const auto & w : k_wide)
+                        if (r == w.n)
+                        {
+                            std::vector<float> & v = w.kind == 0 ? b.read[w.row] : w.kind == 1 ? b.write[w.row] : b.retain[w.row];
+                            if (!floats(v) || v.size() != m5_streams)
+                                return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "%s: shape", nm.c_str()));
+                            for (float & x : v)
+                                x = w.kind == 0 ? sigmoid(x) : w.kind == 1 ? 2.0f * sigmoid(x) : QML_CAST(float, 1.0 - m5_forget * sigmoid(-x));
+                            wide = true;
+                        }
+                    if (wide)
+                        continue;
+                    const int conv = r == "attention.q_conv1d.weight" ? 0 : r == "attention.k_conv1d.weight" ? 1 : r == "attention.v_conv1d.weight" ? 2 : -1;
+                    if (conv >= 0)
+                    {
+                        if (!floats(b.conv[conv]))
+                            return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "%s: shape", nm.c_str()));
+                        continue;
+                    }
+                    char which[8] = { 0 };
+                    if (sscanf(r.c_str(), "experts.%d.%7[a-z0-9].weight%n", &en, which, &pos) == 2 && pos == QML_CAST(int, r.size()) && en >= 0)
+                    {
+                        // MXFP4: U8 [rows][cols / 2] (two FP4 values a byte, the low nibble first) and weight_scale U8 [rows][cols / 32]
+                        // (E8M0): gpt-oss's blocks of one expert, read as MXFP4 the same way (read_mxfp4)
+                        const qml_json_t * sc = hj.get((nm + "_scale").c_str());
+                        const qml_json_t * ssh = sc ? sc->get("shape") : nullptr, * soff = sc ? sc->get("data_offsets") : nullptr;
+                        const bool w1 = !strcmp(which, "w1"), w2 = !strcmp(which, "w2");
+                        if ((!w1 && !w2) || !dt || dt->str != "U8" || !sh || sh->arr.size() != 2 || !off || off->arr.size() != 2 || !ssh ||
+                            ssh->arr.size() != 2 || !soff || soff->arr.size() != 2 || ssh->arr[1].num * 16 != sh->arr[1].num || ssh->arr[0].num != sh->arr[0].num)
+                            return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "%s: MXFP4 bytes with their E8M0 scales", nm.c_str()));
+                        src_t x;
+                        x.shard = QML_CAST(uint16_t, i);
+                        x.dtype = QML_DTYPE_U8;
+                        x.n_dims = 4;
+                        x.shape[0] = 1;
+                        x.shape[1] = QML_CAST(int64_t, sh->arr[0].num);
+                        x.shape[2] = QML_CAST(int64_t, ssh->arr[1].num);
+                        x.shape[3] = 16;
+                        x.offset = data0 + QML_CAST(uint64_t, off->arr[0].num);
+                        x.bytes = QML_CAST(uint64_t, off->arr[1].num) - QML_CAST(uint64_t, off->arr[0].num);
+                        x.mxfp4 = true;
+                        x.scale_shard = QML_CAST(int32_t, i);
+                        x.scale_offset = data0 + QML_CAST(uint64_t, soff->arr[0].num);
+                        x.scale_dtype = QML_DTYPE_U8;
+                        std::vector<src_t> & parts = m5_experts[{ ln, QML_CAST(int, w1 ? QML_ROLE_FFN_UP_EXPS : QML_ROLE_FFN_DOWN_EXPS) }];
+                        if (parts.size() <= QML_CAST(size_t, en))
+                            parts.resize(QML_CAST(size_t, en) + 1);
+                        parts[QML_CAST(size_t, en)] = x;
+                        continue;
+                    }
+                    if (r.size() > 13 && r.compare(r.size() - 13, 13, ".weight_scale") == 0)
+                        continue;                                  // read with its expert's bytes
+                    const bool gdp = m5_mixers[QML_CAST(size_t, ln)] == 'M';
+                    static const struct { const char * n; qml_tensor_role_t gdp, attn; } k_roles[] = {
+                        { "attention_norm.weight", QML_ROLE_ATTN_NORM, QML_ROLE_ATTN_NORM }, { "ffn_norm.weight", QML_ROLE_FFN_NORM, QML_ROLE_FFN_NORM },
+                        { "shortcut_moe_pre_norm.weight", QML_ROLE_SHORTCUT_NORM, QML_ROLE_SHORTCUT_NORM },
+                        { "attention.wq.weight", QML_ROLE_ATTN_Q, QML_ROLE_ATTN_Q }, { "attention.wk.weight", QML_ROLE_ATTN_K, QML_ROLE_ATTN_K },
+                        { "attention.wv.weight", QML_ROLE_ATTN_V, QML_ROLE_ATTN_V }, { "attention.wo.weight", QML_ROLE_SSM_OUT, QML_ROLE_ATTN_OUT },
+                        { "attention.w_beta.weight", QML_ROLE_SSM_BETA, QML_ROLE_UNKNOWN }, { "attention.w_decay.weight", QML_ROLE_SSM_ALPHA, QML_ROLE_UNKNOWN },
+                        { "attention.decay.A_log", QML_ROLE_SSM_A, QML_ROLE_UNKNOWN }, { "attention.decay.dt_bias", QML_ROLE_SSM_DT_BIAS, QML_ROLE_UNKNOWN },
+                        { "attention.o_norm.weight", QML_ROLE_SSM_NORM, QML_ROLE_UNKNOWN }, { "attention.wo_gate.weight", QML_ROLE_ATTN_GATE, QML_ROLE_UNKNOWN },
+                        { "gate.weight", QML_ROLE_FFN_GATE_INP, QML_ROLE_FFN_GATE_INP }, { "router_biases", QML_ROLE_FFN_EXP_PROBS_B, QML_ROLE_FFN_EXP_PROBS_B },
+                        { "routed_expert_down_proj.weight", QML_ROLE_LATENT_DOWN, QML_ROLE_LATENT_DOWN },
+                        { "routed_expert_up_proj.weight", QML_ROLE_LATENT_UP, QML_ROLE_LATENT_UP },
+                        { "routed_expert_norm.weight", QML_ROLE_LATENT_NORM, QML_ROLE_LATENT_NORM },
+                        { "shared_experts.w1.weight", QML_ROLE_FFN_UP_SHEXP, QML_ROLE_FFN_UP_SHEXP },
+                        { "shared_experts.w2.weight", QML_ROLE_FFN_DOWN_SHEXP, QML_ROLE_FFN_DOWN_SHEXP },
+                        { "ffn.ffn.w1.weight", QML_ROLE_FFN_UP, QML_ROLE_FFN_UP }, { "ffn.ffn.w2.weight", QML_ROLE_FFN_DOWN, QML_ROLE_FFN_DOWN } };
+                    for (const auto & e : k_roles)
+                        if (r == e.n)
+                            role = gdp ? e.gdp : e.attn, m5_mapped = role != QML_ROLE_UNKNOWN;
+                    if (!m5_mapped)
+                        return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "%s: not a Mistral 5 tensor of a %s block", nm.c_str(),
+                                                  gdp ? "gated delta product" : "attention"));
+                    layer = QML_CAST(int16_t, ln);
+                }
+                else
+                {
+                    role = nm == "tok_embeddings.weight" ? QML_ROLE_TOKEN_EMBD : nm == "norm.weight" ? QML_ROLE_OUTPUT_NORM
+                         : nm == "output.weight" ? QML_ROLE_OUTPUT : QML_ROLE_UNKNOWN;
+                    if (role == QML_ROLE_UNKNOWN)
+                        return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "%s: not a Mistral 5 tensor", nm.c_str()));
+                    layer = -1;
+                    m5_mapped = true;
+                }
+                xf = QML_XFORM_NONE;
             }
             // gpt-oss experts: model.layers.N.mlp.experts.{gate_up,down}_proj_{blocks,scales,bias}, all
             // experts in one tensor; gate_up rows (bias columns) alternate gate / up
@@ -2057,7 +2493,7 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                     ngram_part = k;
                 }
             }
-            if (expert < 0 && stack_at < 0 && ngram_part < 0 && qml_tensor_map_resolve(s->base.spec, QML_FORMAT_SAFETENSORS, name.c_str(), &role, &layer, &xf) != QML_OK)
+            if (!m5_mapped && expert < 0 && stack_at < 0 && ngram_part < 0 && qml_tensor_map_resolve(s->base.spec, QML_FORMAT_SAFETENSORS, name.c_str(), &role, &layer, &xf) != QML_OK)
                 continue;                                          // not used by the engine (e.g. rotary inv_freq, vision tower)
             if (raon && layer >= 0 && qml_hparams_layer_recurrent(&s->base.hparams, QML_CAST(uint32_t, layer)))
             {
@@ -2076,7 +2512,7 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                 x.shape[k] = QML_CAST(int64_t, sh->arr[k].num);
             if (!x.n_dims)
                 x.n_dims = 1, x.shape[0] = 1;                      // a scalar (Raon-mHC scales): one value
-            if (raon && role == QML_ROLE_SSM_A)
+            if ((raon || m5) && role == QML_ROLE_SSM_A)
                 x.neg_exp = true;                                  // A_log kept as the role defines it: -exp(A_log)
             if (role == QML_ROLE_TOKEN_EMBD && x.n_dims == 2 && x.shape[0] > QML_CAST(int64_t, s->base.hparams.n_vocab))
                 x.shape[0] = s->base.hparams.n_vocab;          // rows past the vocabulary (Gemma 3) are not kept
@@ -2084,6 +2520,18 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                 s->base.hparams.qkv_layout = QML_QKV_FUSED;     // Phi-3 qkv_proj (not the gated delta net's)
             x.offset = data0 + QML_CAST(uint64_t, off->arr[0].num);
             x.bytes = QML_CAST(uint64_t, off->arr[1].num) - QML_CAST(uint64_t, off->arr[0].num);
+            // Mistral 5: the attention blocks' one K / V head (MQA, 32 query heads) read twice, as two KV heads of 16 query heads
+            // each (the attention kernels take at most 16 a KV head); each query head reads the same values (mistral5_hf_hparams:
+            // n_head_kv 2)
+            if (m5_mapped && layer >= 0 && m5_mixers[QML_CAST(size_t, layer)] == '*' && (role == QML_ROLE_ATTN_K || role == QML_ROLE_ATTN_V) &&
+                x.n_dims == 2)
+            {
+                const int64_t n = x.shape[0];
+                for (int k = 0; k < 2; k++)
+                    for (int64_t ri = 0; ri < n; ri++)
+                        x.perm_rows.push_back(ri);
+                x.shape[0] = 2 * n;
+            }
             // Amazon Ergo keeps the router and the shared expert as [in][out]: read by column into [out][in]
             if (ergo && x.n_dims == 2 && (role == QML_ROLE_FFN_GATE_INP || role == QML_ROLE_FFN_UP_SHEXP || role == QML_ROLE_FFN_DOWN_SHEXP))
             {
@@ -2241,6 +2689,91 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
         x.n_dims = d.n_dims;
         descs.push_back(d);
         p->src.push_back(x);
+    }
+    // Mistral 5: the computed tensors of each block (F32): wide_read [3][streams] (mixer, FFN, shortcut; a read the block lacks
+    // stays 0), wide_write and wide_retain [2][streams] (mixer, FFN), ssm_conv1d [q | k | v rows][kernel] of a gated delta
+    // product block; the final read wide_read [streams]; the routed experts as one [cols, rows, n_expert] MXFP4 tensor per
+    // block and kind (the experts' parts in order)
+    const auto m5_gen = [&](qml_tensor_role_t role, int layer, int64_t ne0, int64_t ne1, std::vector<float> v) {
+        qml_tensor_desc_t d;
+        memset(&d, 0, sizeof d);
+        d.n_dims = ne1 > 1 ? 2 : 1;
+        d.ne[0] = ne0, d.ne[1] = ne1, d.ne[2] = d.ne[3] = 1;
+        d.role = QML_CAST(uint16_t, role);
+        d.layer = QML_CAST(int16_t, layer);
+        d.dtype = QML_DTYPE_F32;
+        d.n_bytes = v.size() * 4;
+        qml_tensor_map_name(QML_FORMAT_GGUF, role, layer, d.name, sizeof d.name);
+        d.name_hash = QML_CAST(uint32_t, qml_fnv1a64(QML_FNV1A64_INIT, d.name, strlen(d.name)));
+        descs.push_back(d);
+        src_t x;
+        x.gen = std::move(v);
+        p->src.push_back(x);
+    };
+    if (m5)
+    {
+        if (m5_final.size() != m5_streams || m5_blocks.size() != s->base.hparams.n_layer)
+            return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "%s: the wide residual's tensors", s->dir));
+        m5_gen(QML_ROLE_WIDE_READ, -1, m5_streams, 1, m5_final);
+        for (auto & kv : m5_blocks)
+        {
+            m5_block_t & b = kv.second;
+            if (b.read[0].empty() || b.write[0].empty() || b.retain[0].empty())
+                return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "block %d: the mixer's wide residual logits", kv.first));
+            std::vector<float> rd(3 * m5_streams, 0.0f), wr(2 * m5_streams, 0.0f), rt(2 * m5_streams, 0.0f);
+            for (int k = 0; k < 3; k++)
+                if (!b.read[k].empty())
+                    std::copy(b.read[k].begin(), b.read[k].end(), rd.begin() + k * m5_streams);
+            for (int k = 0; k < 2; k++)
+            {
+                if (!b.write[k].empty())
+                    std::copy(b.write[k].begin(), b.write[k].end(), wr.begin() + k * m5_streams);
+                if (!b.retain[k].empty())
+                    std::copy(b.retain[k].begin(), b.retain[k].end(), rt.begin() + k * m5_streams);
+            }
+            m5_gen(QML_ROLE_WIDE_READ, kv.first, m5_streams, 3, rd);
+            m5_gen(QML_ROLE_WIDE_WRITE, kv.first, m5_streams, 2, wr);
+            m5_gen(QML_ROLE_WIDE_RETAIN, kv.first, m5_streams, 2, rt);
+            if (m5_mixers[QML_CAST(size_t, kv.first)] == 'M')
+            {
+                const uint32_t kw = s->base.hparams.ssm_d_conv;
+                std::vector<float> cv;
+                for (int k = 0; k < 3; k++)
+                {
+                    if (b.conv[k].empty() || !kw || b.conv[k].size() % kw)
+                        return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "block %d: q / k / v causal convs", kv.first));
+                    cv.insert(cv.end(), b.conv[k].begin(), b.conv[k].end());
+                }
+                const int64_t rows = QML_CAST(int64_t, cv.size() / kw);
+                m5_gen(QML_ROLE_SSM_CONV1D, kv.first, kw, rows, std::move(cv));
+            }
+        }
+        for (auto & kv : m5_experts)
+        {
+            const std::vector<src_t> & parts = kv.second;
+            for (const src_t & x : parts)
+                if (!x.mxfp4 || x.shape[1] != parts[0].shape[1] || x.shape[2] != parts[0].shape[2])
+                    return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "block %d: experts missing or of other shapes", kv.first.first));
+            qml_tensor_desc_t d;
+            memset(&d, 0, sizeof d);
+            d.n_dims = 3;                                          // [cols, rows, n_expert] MXFP4
+            d.ne[0] = parts[0].shape[2] * 32;
+            d.ne[1] = parts[0].shape[1];
+            d.ne[2] = QML_CAST(int64_t, parts.size());
+            d.ne[3] = 1;
+            d.dtype = QML_DTYPE_MXFP4;
+            d.n_bytes = QML_CAST(uint64_t, d.ne[1] * d.ne[2]) * row_bytes(QML_DTYPE_MXFP4, d.ne[0]);
+            d.role = QML_CAST(uint16_t, kv.first.second);
+            d.layer = QML_CAST(int16_t, kv.first.first);
+            qml_tensor_map_name(QML_FORMAT_GGUF, QML_CAST(qml_tensor_role_t, d.role), kv.first.first, d.name, sizeof d.name);
+            d.name_hash = QML_CAST(uint32_t, qml_fnv1a64(QML_FNV1A64_INIT, d.name, strlen(d.name)));
+            descs.push_back(d);
+            src_t x;
+            x.parts = parts;
+            x.dtype = QML_DTYPE_U8;
+            x.n_dims = 3;
+            p->src.push_back(x);
+        }
     }
     // NVFP4 experts: each layer's global scales as one F32 [3][n_expert] tensor (gate, up, down)
     for (auto & kv : gscale_of)

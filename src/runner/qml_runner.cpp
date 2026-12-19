@@ -43,6 +43,20 @@
 //------------------------------------------------------------
 //Type : qml_runner — the model description, step buffers, captured graphs
 //------------------------------------------------------------
+//------------------------------------------------------------
+//Type : wide_rows_t — the rows of Mistral 5's wide blocks (wide_block): the streams [rows][wide_n][E], the reads, the gated
+//delta product's projections, conv, expanded steps and output, the FFN's and the latent MoE's rows (wide_alloc)
+//------------------------------------------------------------
+struct wide_rows_t
+{
+    float *  s = nullptr, * xs = nullptr, * xn = nullptr, * xm = nullptr, * xf = nullptr, * u = nullptr, * u2 = nullptr, * cat = nullptr, * cv = nullptr,
+             * qn = nullptr, * kn = nullptr, * q3 = nullptr, * k3 = nullptr, * v3 = nullptr, * g3 = nullptr, * b3 = nullptr, * o3 = nullptr, * z = nullptr,
+             * a = nullptr, * b = nullptr, * g = nullptr, * ff = nullptr, * lat = nullptr, * ls = nullptr, * ls2 = nullptr, * lg = nullptr;
+    uint32_t cap = 0;
+    float ** all() { return &s; }
+    static constexpr size_t n_bufs = 26;
+};
+
 struct qml_runner
 {
     qml_runner_model_t              m{};
@@ -130,6 +144,9 @@ struct qml_runner
     uint64_t                     xc_pass_bytes = 0; // m.expert_lend_pass: the pass buffers' bytes, in the cache's lendable part
     float *                      h = nullptr, * x = nullptr, * c = nullptr, * o = nullptr, * act = nullptr, * logits = nullptr;
     float *                      act2 = nullptr;          // decode: [S][ff] up rows of a GELU-gated dense FFN (Gemma 3)
+    // Mistral 5 (m.wide_n): the wide blocks' rows of the decode step (wd, max_seqs rows) and of the prefill pass (pw, grown
+    // with the pass buffers: pf_grow)
+    wide_rows_t                  wd, pw;
     int8_t *                     xq = nullptr;            // int8 codes of the current input rows [S][max K] (mixed precision)
     float *                      xd = nullptr, * xs = nullptr;   // their group scales and sums [S][max K / 32]
     uint32_t                     kmax = 0;                // widest input row
@@ -1097,6 +1114,11 @@ qml_tensor_status_t mvq(qml_runner * d, const qml_runner_w_t & w, const float * 
                     const qml_runner_w_t * norm, const qml_runner_w_t * bias = nullptr, const qml_runner_w_t * w2 = nullptr,
                     int out_type = QML_TENSOR_T_F32);
 
+// batch invariance off: QML_TENSOR_T_Q8_0R weights on the BF16 tensor-core path from this many input rows (Mistral 5 with
+// --image-dtype q8_0, B200, a step at 1 / 4 / 8 users: matvec_q8r_k 9.85 / 17.36 / 30.4 ms, the tensor cores from 2 rows
+// 9.87 / 20.31 / 26.90 ms: from 8 rows, where it was measured faster)
+constexpr uint32_t k_q8_mma_rows = 8;
+
 //------------------------------------------------------------
 //Func : mv
 //one qml_tensor_matvec into rows of out
@@ -1113,6 +1135,8 @@ qml_tensor_status_t mv(qml_runner * d, const qml_runner_w_t & w, const float * x
     p.x = x, p.x_rs = x_rs, p.bias = bias && has(*bias) ? QML_PTR_CAST(const float *, bias->data) : nullptr, p.out = out, p.out_rs = out_rs, p.op = op;
     p.norm_w = norm ? QML_PTR_CAST(const float *, norm->data) : nullptr, p.norm_eps = d->m.eps;
     p.mma_min_s = d->m.dec_bf16_mma && w.type == QML_TENSOR_T_BF16 ? 1 : 0;   // every row count: batch invariant
+    if (w.type == QML_TENSOR_T_Q8_0R && !d->m.batch_invariant)
+        p.mma_min_s = k_q8_mma_rows;   // batch invariance off: Q8_0R from k_q8_mma_rows rows on tensor cores (fewer: matvec_q8r_k)
     p.out_type = out_type, p.act_beta = d->m.act_beta, p.act_value_beta = d->m.act_value_beta, p.any_order = d->m.batch_invariant ? 0u : 1u;
     return qml_tensor_matvec(&p, d->st);
 }
@@ -2822,7 +2846,7 @@ qml_tensor_status_t hand_copy(qml_runner * d, float * dst, uint32_t rows)
 {
     int dev = 0;
     if (!d->in_h || cudaGetDevice(&dev) != cudaSuccess || (d->in_ev && cudaStreamWaitEvent(d->st, d->in_ev, 0) != cudaSuccess) ||
-        cudaMemcpyPeerAsync(dst, dev, d->in_h, d->in_h_dev, QML_CAST(size_t, rows) * d->m.n_embd * 4, d->st) != cudaSuccess)
+        cudaMemcpyPeerAsync(dst, dev, d->in_h, d->in_h_dev, QML_CAST(size_t, rows) * d->m.n_embd * (d->m.wide_n ? d->m.wide_n : 1) * 4, d->st) != cudaSuccess)
         return QML_TENSOR_E_CUDA;
     return QML_TENSOR_OK;
 }
@@ -3560,6 +3584,300 @@ const qml_runner_ffn_ops_t * qml_runner_ffn_ops(uint8_t kind)
 }
 
 //------------------------------------------------------------
+//Func : fptr
+//  in: w
+// out: its data as f32 values
+//------------------------------------------------------------
+const float * fptr(const qml_runner_w_t & w)
+{
+    return QML_PTR_CAST(const float *, w.data);
+}
+
+//------------------------------------------------------------
+//(the prefill pass's failure record, below)
+qml_tensor_status_t pf_fail(qml_runner * d, int line, qml_tensor_status_t r);
+
+//------------------------------------------------------------
+//Type : wide_mm_t — a weight times R rows of a Mistral 5 block (the decode step's mv, the prefill pass's pf_mm)
+//------------------------------------------------------------
+using wide_mm_t = std::function<qml_tensor_status_t(const qml_runner_w_t & w, const float * in, uint32_t in_ld, uint32_t k, float * out, uint32_t out_ld)>;
+
+//------------------------------------------------------------
+//Type : wide_mm3_t — up to three weights times the same R rows in one launch (the decode step's qml_tensor_matvec3), each into
+//its out at the stride out_rs; QML_TENSOR_E_ARG when not taken (nothing launched: the caller's wide_mm_t calls)
+//------------------------------------------------------------
+using wide_mm3_t = std::function<qml_tensor_status_t(const qml_runner_w_t * const * ws, float * const * outs, uint32_t n, const float * x, uint32_t x_rs,
+                                                     uint32_t out_rs)>;
+
+//------------------------------------------------------------
+//Type : wide_seq_t — the rows' sequences for the gated delta product's conv and delta rule: the table (tok_offset / n_tokens /
+//slot row of the state pools), and on a decode step the device rows of each sequence's state (read, written) or NULL
+//------------------------------------------------------------
+struct wide_seq_t
+{
+    const qml_tensor_seq_t * seqs;
+    uint32_t                 n_seqs, st_rows;
+    const uint32_t *         slot_dev;
+};
+
+//------------------------------------------------------------
+//Func : gdp_rows
+//a gated delta product block's mixer for R rows: Q / K / V projections of the normed rows (w.xn) into one row q | k | v, the
+//causal conv with the slots' history and SiLU, q and k L2-normed per head, each token as m.gdp_steps gated delta net rows
+//(qml_tensor_gdp_expand), the delta rule from the slots' fp32 states, the last step's output gated then RMS-normed
+//(qml_tensor_gdp_gather), the output projection into w.u. The output gate, decay and beta rows side by side in w.z (z | alpha |
+//beta a row); with mm3 q | k | v in one launch and z | alpha | beta in another where it takes them
+//  in: d; w — the rows' buffers; l — layer; R; mm; sq — the sequences; mm3 — or NULL
+// out: kernel status
+//------------------------------------------------------------
+qml_tensor_status_t gdp_rows(qml_runner * d, wide_rows_t & w, uint32_t l, uint32_t R, const wide_mm_t & mm, const wide_seq_t & sq, const wide_mm3_t * mm3)
+{
+    const qml_runner_model_t & m = d->m;
+    const qml_runner_layer_t & y = d->layers[l];
+    const uint32_t E = m.n_embd, steps = m.gdp_steps, Hv = y.ssm_a.ne0, Hk = Hv;
+    const uint32_t QD = y.wq.ne1, KD = y.wk.ne1, VD = y.wv.ne1, CH = QD + KD + VD, Sk = QD / Hk, Sv = VD / (Hv * steps), DI = Hv * Sv;
+    const uint32_t ZW = DI + Hv + Hv * steps;                         // a row of w.z: z | alpha | beta
+    float * za = w.z + DI, * zb = w.z + DI + Hv;
+    cudaStream_t st = d->st;
+    qml_tensor_status_t r;
+    const qml_runner_w_t * qkv[3] = { &y.wq, &y.wk, &y.wv }, * zab[3] = { &y.ssm_z, &y.ssm_alpha, &y.ssm_beta };
+    float * const qkv_o[3] = { w.cat, w.cat + QD, w.cat + QD + KD }, * const zab_o[3] = { w.z, za, zb };
+    for (int part = 0; part < 2; part++)
+    {
+        const qml_runner_w_t * const * ws = part ? zab : qkv;
+        float * const * os = part ? zab_o : qkv_o;
+        const uint32_t ors = part ? ZW : CH;
+        r = mm3 ? (*mm3)(ws, os, 3, w.xn, E, ors) : QML_TENSOR_E_ARG;
+        if (r == QML_TENSOR_E_ARG)                                     // not taken: one call a weight
+        {
+            r = QML_TENSOR_OK;
+            for (int j = 0; j < 3 && r == QML_TENSOR_OK; j++)
+                r = mm(*ws[j], w.xn, E, E, os[j], ors);
+        }
+        if (r != QML_TENSOR_OK)
+            return d->rec_line = __LINE__, r;
+    }
+    qml_tensor_conv_t cv{};
+    cv.ch = CH, cv.K = y.ssm_conv1d.ne0, cv.n_slots = sq.st_rows, cv.n_all = R, cv.silu = 1, cv.x = w.cat, cv.x_ts = CH;
+    cv.w = fptr(y.ssm_conv1d), cv.state_in = y.conv_state, cv.state_out = y.conv_state, cv.out = w.cv, cv.out_ts = CH;
+    if (sq.slot_dev)
+        cv.slot_dev = sq.slot_dev, cv.slot_out_dev = sq.slot_dev + 1, cv.slot_dev_stride = 2;
+    if ((r = qml_tensor_conv(&cv, sq.seqs, sq.n_seqs, st)) != QML_TENSOR_OK)
+        return d->rec_line = __LINE__, r;
+    // q and k L2-normed per head (into contiguous rows, then back into the q | k | v rows)
+    if ((r = qml_tensor_l2norm(w.cv, CH, R, Hk, Sk, 1e-6f, w.qn, st)) != QML_TENSOR_OK ||
+        (r = qml_tensor_l2norm(w.cv + QD, CH, R, Hk * steps, Sk, 1e-6f, w.kn, st)) != QML_TENSOR_OK)
+        return d->rec_line = __LINE__, r;
+    if (cudaMemcpy2DAsync(w.cv, CH * 4ull, w.qn, QD * 4ull, QD * 4ull, R, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+        cudaMemcpy2DAsync(w.cv + QD, CH * 4ull, w.kn, KD * 4ull, KD * 4ull, R, cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+        return d->rec_line = __LINE__, QML_TENSOR_E_CUDA;
+    if ((r = qml_tensor_gdp_expand(w.cv, CH, R, Hk, Sk, Hv, Sv, steps, za, ZW, zb, ZW, fptr(y.ssm_a), fptr(y.ssm_dt_b),
+                                   m.gdp_floor, w.q3, w.k3, w.v3, w.g3, w.b3, st)) != QML_TENSOR_OK)
+        return d->rec_line = __LINE__, r;
+    std::vector<qml_tensor_seq_t> s3(sq.n_seqs);                // each token as its steps' rows
+    for (uint32_t i = 0; i < sq.n_seqs; i++)
+        s3[i] = { sq.seqs[i].tok_offset * steps, sq.seqs[i].n_tokens * steps, sq.seqs[i].slot };
+    qml_tensor_gdn_t g{};
+    g.Hk = Hk, g.Hv = Hv, g.Sk = Sk, g.Sv = Sv, g.head_map = 0, g.n_slots = sq.st_rows, g.n_all = R * steps;
+    g.q = w.q3, g.q_ts = QML_CAST(uint64_t, Hk) * Sk, g.k = w.k3, g.k_ts = QML_CAST(uint64_t, Hk) * Sk, g.v = w.v3, g.v_ts = DI;
+    g.g = w.g3, g.beta = w.b3, g.state_in = y.ssm_state, g.state_out = y.ssm_state, g.out = w.o3;
+    g.state_type = QML_TENSOR_T_F32, g.in_type = QML_TENSOR_T_F32;
+    if (sq.slot_dev)
+        g.slot_dev = sq.slot_dev, g.slot_out_dev = sq.slot_dev + 1, g.slot_dev_stride = 2;
+    if ((r = qml_tensor_gdn_recurrent(&g, s3.data(), sq.n_seqs, st)) != QML_TENSOR_OK ||
+        (r = qml_tensor_gdp_gather(w.o3, R, steps, Hv, Sv, w.z, ZW, fptr(y.ssm_norm), m.eps, w.g, st)) != QML_TENSOR_OK ||
+        (r = mm(y.ssm_out, w.g, DI, DI, w.u, E)) != QML_TENSOR_OK)
+        return d->rec_line = __LINE__, r;
+    return QML_TENSOR_OK;
+}
+
+//------------------------------------------------------------
+//Func : latent_moe_rows
+//a latent MoE block's FFN for R rows: the shared expert of the FFN read (w.xf) into w.u2; the router logits of the shortcut read
+//(w.xs) and the shortcut in the latent width; the experts on the decode kernel in pieces of QML_TENSOR_MV_MAX_S rows
+//(qml_tensor_moe_decode: choice by logit + selection bias, weights sigmoid(logit) summing to 1 times m.w_scale, ReLU^2 of the
+//clamped up rows, no gate) summed in the latent width, its RMS norm, back to the model width into w.u
+//  in: d; w; l; R; mm
+// out: kernel status
+//------------------------------------------------------------
+qml_tensor_status_t latent_moe_rows(qml_runner * d, wide_rows_t & w, uint32_t l, uint32_t R, const wide_mm_t & mm)
+{
+    const qml_runner_model_t & m = d->m;
+    const qml_runner_layer_t & y = d->layers[l];
+    const uint32_t E = m.n_embd, NE = y.gate_inp.ne1, LT = y.latent_down.ne1, FS = y.sh_up.ne1;
+    cudaStream_t st = d->st;
+    qml_tensor_status_t r;
+    if ((r = mm(y.sh_up, w.xf, E, E, w.ff, FS)) != QML_TENSOR_OK || (r = qml_tensor_relu2_clamp(w.ff, QML_CAST(uint64_t, R) * FS, m.act_clamp, st)) != QML_TENSOR_OK ||
+        (r = mm(y.sh_down, w.ff, FS, FS, w.u2, E)) != QML_TENSOR_OK || (r = mm(y.gate_inp, w.xs, E, E, w.lg, NE)) != QML_TENSOR_OK ||
+        (r = mm(y.latent_down, w.xs, E, E, w.lat, LT)) != QML_TENSOR_OK)
+        return d->rec_line = __LINE__, r;
+    if (cudaMemsetAsync(w.ls, 0, QML_CAST(size_t, R) * LT * 4, st) != cudaSuccess)
+        return d->rec_line = __LINE__, QML_TENSOR_E_CUDA;
+    for (uint32_t off = 0; off < R; off += QML_TENSOR_MV_MAX_S)
+    {
+        qml_tensor_moe_dec_t e{};
+        e.E = LT, e.F = y.up_exps.ne1, e.n_expert = NE, e.top_k = m.top_k, e.S = std::min<uint32_t>(QML_TENSOR_MV_MAX_S, R - off);
+        e.gating = QML_TENSOR_MOE_SIGMOID_LOGIT, e.norm_topk = 1, e.w_scale = m.w_scale, e.router = fptr(y.gate_inp), e.sel_bias = fptr(y.exp_probs_b);
+        e.logits = w.lg + QML_CAST(size_t, off) * NE;
+        e.gate_type = y.up_exps.type, e.up_type = y.up_exps.type, e.down_type = y.down_exps.type;
+        e.gate = y.up_exps.data, e.gate_nb1 = y.up_exps.nb1, e.gate_nb2 = y.up_exps.nb2;   // act 4: no gate rows (never read)
+        e.up = y.up_exps.data, e.up_nb1 = y.up_exps.nb1, e.up_nb2 = y.up_exps.nb2;
+        e.down = y.down_exps.data, e.down_nb1 = y.down_exps.nb1, e.down_nb2 = y.down_exps.nb2;
+        e.x = w.lat + QML_CAST(size_t, off) * LT, e.x_rs = LT, e.h = w.ls + QML_CAST(size_t, off) * LT, e.h_rs = LT, e.ws = d->moe_ws, e.ws_bytes = d->moe_ws_bytes;
+        e.norm_eps = m.eps, e.em_min_s = m.moe_em_min_s, e.act = 4, e.act_limit = m.act_clamp;
+        if ((r = moe_run(d, e)) != QML_TENSOR_OK)
+            return d->rec_line = __LINE__, r;
+    }
+    if ((r = qml_tensor_wide_read(w.ls, 1, LT, R, nullptr, fptr(y.latent_norm), m.eps, nullptr, w.ls2, st)) != QML_TENSOR_OK ||   // (its RMS norm)
+        (r = mm(y.latent_up, w.ls2, LT, LT, w.u, E)) != QML_TENSOR_OK)
+        return d->rec_line = __LINE__, r;
+    return QML_TENSOR_OK;
+}
+
+//------------------------------------------------------------
+//Type : wide_attn_t — an attention block's mixer for R rows (the decode step's attn_std_step, the prefill pass's attn_std_pass):
+//reads its input from the streams itself and gives the update as u (+ u2_scale u2)
+//------------------------------------------------------------
+using wide_attn_t = std::function<qml_tensor_status_t(const float * rd, const float ** u, const float ** u2, float * u2_scale)>;
+
+//------------------------------------------------------------
+//Func : wide_block
+//a Mistral 5 block for R rows (mix kind wide, docs/MODEL-MISTRAL5.md): the streams (the embedding rows h at block 0), the MoE
+//shortcut read (its norm), the mixer read and the mixer (gdp_rows on its normed rows, or attn), the mixer's write; the FFN read
+//and the dense FFN (clamped ReLU^2) or the latent MoE; the FFN's write; after the last block the final read into h (the final
+//norm follows)
+//  in: d; w; l; R; mm; sq; attn; h — the rows of the model width (in at block 0, out after the last)
+// out: kernel status
+//------------------------------------------------------------
+qml_tensor_status_t wide_block(qml_runner * d, wide_rows_t & w, uint32_t l, uint32_t R, const wide_mm_t & mm, const wide_seq_t & sq, const wide_attn_t & attn,
+                               float * h, const wide_mm3_t * mm3 = nullptr)
+{
+    const qml_runner_model_t & m = d->m;
+    const qml_runner_layer_t & y = d->layers[l];
+    const uint32_t E = m.n_embd, n = m.wide_n;
+    cudaStream_t st = d->st;
+    qml_tensor_status_t r;
+    const float * rd = fptr(y.wide_read), * wr = fptr(y.wide_write), * rt = fptr(y.wide_retain);
+    if (l == 0 && (r = qml_tensor_wide_write(w.s, n, E, R, nullptr, nullptr, nullptr, nullptr, 0.0f, h, st)) != QML_TENSOR_OK)
+        return d->rec_line = __LINE__, r;
+    if (has(y.latent_down) && (r = qml_tensor_wide_read(w.s, n, E, R, rd + 2 * n, fptr(y.shortcut_norm), m.eps, nullptr, w.xs, st)) != QML_TENSOR_OK)
+        return d->rec_line = __LINE__, r;
+    if (y.attn_kind == QML_RUNNER_ATTN_GDP)
+    {
+        if ((r = qml_tensor_wide_read(w.s, n, E, R, rd, fptr(y.attn_norm), m.eps, nullptr, w.xn, st)) != QML_TENSOR_OK ||
+            (r = gdp_rows(d, w, l, R, mm, sq, mm3)) != QML_TENSOR_OK ||
+            (r = qml_tensor_wide_write(w.s, n, E, R, rt, wr, w.u, nullptr, 0.0f, nullptr, st)) != QML_TENSOR_OK)
+            return d->rec_line = __LINE__, r;
+    }
+    else
+    {
+        const float * u = nullptr, * u2 = nullptr;
+        float u2s = 0.0f;
+        if ((r = attn(rd, &u, &u2, &u2s)) != QML_TENSOR_OK)
+            return r;
+        if ((r = qml_tensor_wide_write(w.s, n, E, R, rt, wr, u, u2, u2s, nullptr, st)) != QML_TENSOR_OK)
+            return d->rec_line = __LINE__, r;
+    }
+    if (has(y.w_up) || has(y.up_exps))
+    {
+        if ((r = qml_tensor_wide_read(w.s, n, E, R, rd + n, fptr(y.ffn_norm), m.eps, nullptr, w.xf, st)) != QML_TENSOR_OK)
+            return d->rec_line = __LINE__, r;
+        if (has(y.up_exps))
+            r = latent_moe_rows(d, w, l, R, mm);
+        else
+        {
+            const uint32_t F = y.w_up.ne1;
+            if ((r = mm(y.w_up, w.xf, E, E, w.ff, F)) == QML_TENSOR_OK && (r = qml_tensor_relu2_clamp(w.ff, QML_CAST(uint64_t, R) * F, m.act_clamp, st)) == QML_TENSOR_OK)
+                r = mm(y.w_down, w.ff, F, F, w.u, E);
+        }
+        if (r != QML_TENSOR_OK ||
+            (r = qml_tensor_wide_write(w.s, n, E, R, rt + n, wr + n, w.u, has(y.up_exps) ? w.u2 : nullptr, 1.0f, nullptr, st)) != QML_TENSOR_OK)
+            return d->rec_line = __LINE__, r;
+    }
+    if (l + 1 == m.n_layer && (r = qml_tensor_wide_read(w.s, n, E, R, fptr(m.wide_out), nullptr, 0.0f, h, nullptr, st)) != QML_TENSOR_OK)
+        return d->rec_line = __LINE__, r;
+    return QML_TENSOR_OK;
+}
+
+//------------------------------------------------------------
+//Func : wide_block_step
+//a Mistral 5 block in the decode step (wide_block on the step's rows and d->wd): weights by mv, the slots' state rows from the
+//device table rr; an attention block runs attn_std_step on the raw read in d->h (its output = d->h after minus before)
+//  in: c — the step's state; l — layer
+// out: kernel status
+//------------------------------------------------------------
+qml_tensor_status_t wide_block_step(step_t & c, uint32_t l)
+{
+    qml_runner * d = c.d;
+    const qml_runner_model_t & m = d->m;
+    const uint32_t E = m.n_embd, S = c.S;
+    const wide_mm_t mm = [&](const qml_runner_w_t & w, const float * in, uint32_t in_ld, uint32_t, float * out, uint32_t out_ld) {
+        return mv(d, w, in, in_ld, S, out, out_ld, QML_TENSOR_MV_STORE, nullptr);
+    };
+    const wide_attn_t attn = [&](const float * rd, const float ** u, const float ** u2, float * u2s) {
+        qml_tensor_status_t q;
+        if ((q = qml_tensor_wide_read(d->wd.s, m.wide_n, E, S, rd, nullptr, 0.0f, d->h, nullptr, d->st)) != QML_TENSOR_OK ||
+            cudaMemcpyAsync(d->wd.xm, d->h, QML_CAST(size_t, S) * E * 4, cudaMemcpyDeviceToDevice, d->st) != cudaSuccess)
+            return d->rec_line = __LINE__, q != QML_TENSOR_OK ? q : QML_TENSOR_E_CUDA;
+        bool ffn_in_o = false;
+        qml_tensor_mhc_t site = mhc_of(d, &d->layers[l].mhc_attn, d->mb, d->h, S);
+        c.ffn_in_o = &ffn_in_o, c.site = &site, c.rec_plan = false, c.att_plan = false, c.dec_plan = false, c.fold = false;
+        if ((q = attn_std_step(c, l)) != QML_TENSOR_OK)
+            return q;
+        *u = d->h, *u2 = d->wd.xm, *u2s = -1.0f;
+        return QML_TENSOR_OK;
+    };
+    const wide_mm3_t mm3 = [&](const qml_runner_w_t * const * ws, float * const * outs, uint32_t n, const float * x, uint32_t x_rs, uint32_t out_rs) {
+        qml_tensor_mv_t p[3];
+        for (uint32_t j = 0; j < n; j++)
+        {
+            const qml_runner_w_t & w = *ws[j];
+            p[j] = {};
+            p[j].w_type = w.type, p[j].w = w.data, p[j].nb1 = w.nb1, p[j].n_out = w.ne1, p[j].K = w.ne0, p[j].S = S, p[j].x = x, p[j].x_rs = x_rs;
+            p[j].out = outs[j], p[j].out_rs = out_rs, p[j].op = QML_TENSOR_MV_STORE, p[j].out_type = QML_TENSOR_T_F32;
+            p[j].any_order = m.batch_invariant ? 0u : 1u, p[j].mma_min_s = m.batch_invariant ? 0u : k_q8_mma_rows;   // (as mv)
+        }
+        // Q8_0R weights only (the dense Q8_0 rows; matvec_q8r_k over the parts' rows): other types by the calls one by one
+        for (uint32_t j = 0; j < n; j++)
+            if (ws[j]->type != QML_TENSOR_T_Q8_0R)
+                return QML_TENSOR_E_ARG;
+        return qml_tensor_matvec3(p, n, d->st);
+    };
+    return wide_block(d, d->wd, l, S, mm, { c.rseq.data(), S, c.st_rows, c.rr }, attn, d->h, &mm3);
+}
+
+//------------------------------------------------------------
+//Func : wide_block_pass
+//a Mistral 5 block in the prefill pass (wide_block on the pass's rows and d->pw): weights by pf_mm, the sequences' state rows
+//from the pass's table; an attention block runs attn_std_pass on the normed read in pf_x (its output in pf_t)
+//  in: c — the pass's state; l — layer
+// out: kernel status
+//------------------------------------------------------------
+qml_tensor_status_t wide_block_pass(pass_t & c, uint32_t l)
+{
+    qml_runner * d = c.d;
+    const qml_runner_model_t & m = d->m;
+    const qml_runner_layer_t & y = d->layers[l];
+    const uint32_t E = m.n_embd, T = c.T;
+    const wide_mm_t mm = [&](const qml_runner_w_t & w, const float * in, uint32_t in_ld, uint32_t k, float * out, uint32_t out_ld) {
+        return pf_mm(d, w, in, in_ld, k, T, out, out_ld, false, QML_TENSOR_T_F32);
+    };
+    const wide_attn_t attn = [&](const float * rd, const float ** u, const float ** u2, float *) {
+        qml_tensor_status_t q;
+        if ((q = qml_tensor_wide_read(d->pw.s, m.wide_n, E, T, rd, fptr(y.attn_norm), m.eps, nullptr, d->pf_x, d->st)) != QML_TENSOR_OK)
+            return d->rec_line = __LINE__, q;
+        c.x_bf = false, c.post_ffn_norm = false;
+        if ((q = attn_std_pass(c, l)) != QML_TENSOR_OK)
+            return q;
+        *c.pend = false;
+        *u = d->pf_t, *u2 = nullptr;
+        return QML_TENSOR_OK;
+    };
+    const qml_tensor_status_t r = wide_block(d, d->pw, l, T, mm, { c.rseq.data(), c.n_seqs, c.st_rows, nullptr }, attn, d->pf_h);
+    return r == QML_TENSOR_OK ? r : pf_fail(d, d->rec_line, r);
+}
+
+//------------------------------------------------------------
 //Type : qml_runner_mix_ops_t — the ops of a residual mix kind
 //------------------------------------------------------------
 struct qml_runner_mix_ops_t
@@ -3763,6 +4081,8 @@ qml_tensor_status_t record(qml_runner * d, uint32_t S, uint32_t rows, const std:
     auto layer_at = [&](uint32_t l) -> qml_tensor_status_t
     {
         const qml_runner_layer_t & y = d->layers[l];
+        if (y.mix_kind == QML_RUNNER_MIX_WIDE)                      // Mistral 5: the whole block (wide_block_step)
+            return wide_block_step(ac, l);
         bool ffn_in_o = false;                                      // o holds this layer's FFN norm rows as bf16 (ffn_xo)
         // the layer before left its FFN output in x (post_y): added here unless the attention norm below takes it
         if (post_y && (pend || y.rec || m.mla_lat || has(y.ple_table) || m.mhc_n) && (r = post_flush(nullptr, nullptr)) != QML_TENSOR_OK)
@@ -3949,6 +4269,98 @@ qml_tensor_status_t record(qml_runner * d, uint32_t S, uint32_t rows, const std:
 } // namespace
 
 //------------------------------------------------------------
+//Func : wide_free
+//  in: w — wide block rows (freed, cleared)
+// out: none
+//------------------------------------------------------------
+void wide_free(wide_rows_t & w)
+{
+    for (size_t i = 0; i < wide_rows_t::n_bufs; i++)
+        cudaFree(w.all()[i]), w.all()[i] = nullptr;
+    w.cap = 0;
+}
+
+//------------------------------------------------------------
+//Func : wide_alloc
+//Mistral 5: the wide blocks' rows for R rows (wide_rows_t), widths from the largest layer of each kind
+//  in: d; R; w (out)
+// out: false when the device memory is short
+//------------------------------------------------------------
+bool wide_alloc(const qml_runner * d, uint32_t R, wide_rows_t & w)
+{
+    const qml_runner_model_t & m = d->m;
+    size_t CHw = 0, DIw = 0, Hw = 0, Hb = 0, QDw = 0, KDw = 0, Fw = 0, LT = 0, NE = 0;
+    for (const qml_runner_layer_t & y : d->layers)
+    {
+        if (has(y.wq) && has(y.ssm_a))
+            QDw = std::max<size_t>(QDw, y.wq.ne1), KDw = std::max<size_t>(KDw, y.wk.ne1), CHw = std::max<size_t>(CHw, y.wq.ne1 + y.wk.ne1 + y.wv.ne1),
+            DIw = std::max<size_t>(DIw, y.ssm_z.ne1), Hw = std::max<size_t>(Hw, y.ssm_a.ne0), Hb = std::max<size_t>(Hb, y.ssm_beta.ne1);
+        Fw = std::max<size_t>(std::max<size_t>(Fw, has(y.w_up) ? y.w_up.ne1 : 0), has(y.sh_up) ? y.sh_up.ne1 : 0);
+        LT = std::max<size_t>(LT, has(y.latent_down) ? y.latent_down.ne1 : 0);
+        NE = std::max<size_t>(NE, has(y.gate_inp) ? y.gate_inp.ne1 : 0);
+    }
+    const size_t SS = R, E = m.n_embd, ST = m.gdp_steps ? m.gdp_steps : 1;
+    const size_t n[wide_rows_t::n_bufs] = { SS * m.wide_n * E, SS * E, SS * E, SS * E, SS * E, SS * E, SS * E, SS * CHw, SS * CHw, SS * QDw, SS * KDw,
+                                            SS * ST * QDw, SS * KDw, SS * ST * DIw, SS * ST * Hw, SS * ST * Hw, SS * ST * DIw, SS * (DIw + Hw + Hb), SS * Hw, SS * Hb,
+                                            SS * DIw, SS * Fw, SS * LT, SS * LT, SS * LT, SS * NE };   // (the order of wide_rows_t's fields)
+    wide_free(w);
+    bool ok = true;
+    for (size_t i = 0; i < wide_rows_t::n_bufs && ok; i++)
+        ok = cudaMalloc(&w.all()[i], std::max<size_t>(n[i], 1) * 4) == cudaSuccess;
+    if (!ok)
+        wide_free(w), cudaGetLastError();
+    else
+        w.cap = R;
+    return ok;
+}
+
+//------------------------------------------------------------
+//Func : wide_layer_why
+//a Mistral 5 block's weights for wide_block_step: the residual's factors, the mixer (gated delta product: Q / K / V of whole
+//heads in m.gdp_steps key and value rows, the conv over q | k | v, the decay, beta of a value head per step, the output's norm
+//and gate; attention: the standard weights), the FFN (latent MoE with the shortcut, a dense clamped ReLU^2, or none)
+//  in: m; y; ad — its attention dims
+// out: NULL, or what is wrong
+//------------------------------------------------------------
+const char * wide_layer_why(const qml_runner_model_t & m, const qml_runner_layer_t & y, const ldims_t & ad)
+{
+    const uint32_t E = m.n_embd, n = m.wide_n;
+    auto f2 = [&](const qml_runner_w_t & w, uint32_t a, uint32_t b) { return f32_ok(w, a) && w.ne1 == b; };
+    if (y.mix_kind != QML_RUNNER_MIX_WIDE || y.rec || !f2(y.wide_read, n, 3) || !f2(y.wide_write, n, 2) || !f2(y.wide_retain, n, 2))
+        return "wide residual factors of a block (f32 [3][streams] reads, [2][streams] writes and retains)";
+    if (y.attn_kind == QML_RUNNER_ATTN_GDP)
+    {
+        const uint32_t H = has(y.ssm_a) ? y.ssm_a.ne0 : 0, st = m.gdp_steps;
+        const uint32_t QD = has(y.wq) ? y.wq.ne1 : 0, KD = has(y.wk) ? y.wk.ne1 : 0, VD = has(y.wv) ? y.wv.ne1 : 0;
+        const uint32_t Sk = H ? QD / H : 0, Sv = H ? VD / (H * st) : 0, CH = QD + KD + VD, DI = H * Sv;
+        if (!H || (Sk != 64 && Sk != 128) || Sv % 16 || !Sv || QD != H * Sk || KD != st * QD || VD != st * DI || !y.conv_state || !y.ssm_state ||
+            !f32_ok(y.attn_norm, E) || !mv_ok(y.wq, E) || !mv_ok(y.wk, E) || !mv_ok(y.wv, E) || !mv_ok(y.ssm_z, E) || y.ssm_z.ne1 != DI ||
+            !mv_ok(y.ssm_alpha, E) || y.ssm_alpha.ne1 != H || !mv_ok(y.ssm_beta, E) || y.ssm_beta.ne1 != H * st || !f2(y.ssm_conv1d, y.ssm_conv1d.ne0, CH) ||
+            y.ssm_conv1d.ne0 < 2 || y.ssm_conv1d.ne0 > 8 || !f32_ok(y.ssm_a, H) || !f32_ok(y.ssm_dt_b, H) || !f32_ok(y.ssm_norm, DI) ||
+            !mv_ok(y.ssm_out, DI) || y.ssm_out.ne1 != E)
+            return "gated delta product weight type or shape";
+    }
+    else if (y.attn_kind != QML_RUNNER_ATTN_STD || !f32_ok(y.attn_norm, E) || ad.D % 64 || !m.HQ || !ad.HKV || m.HQ % ad.HKV || m.HQ / ad.HKV > 16 ||
+             !mv_ok(y.wq, E) || y.wq.ne1 != ad.HQD || !mv_ok(y.wk, E) || y.wk.ne1 != ad.KVD || !mv_ok(y.wv, E) || y.wv.ne1 != ad.KVD ||
+             !mv_ok(y.wo, ad.HQD) || y.wo.ne1 != E || m.q_gate || has(y.attn_gate) || has(y.q_norm) || has(y.k_norm))
+        return "wide block attention weight type or shape";
+    if (y.ffn_kind == QML_RUNNER_FFN_LATENT_MOE)
+    {
+        const uint32_t LT = has(y.latent_down) ? y.latent_down.ne1 : 0, NE = has(y.gate_inp) ? y.gate_inp.ne1 : 0;
+        if (!LT || !NE || NE != m.n_expert || !m.top_k || m.top_k > NE || !f32_ok(y.ffn_norm, E) || !f32_ok(y.shortcut_norm, E) || !mv_ok(y.latent_down, E) ||
+            !mv_ok(y.latent_up, LT) || y.latent_up.ne1 != E || !f32_ok(y.latent_norm, LT) || !mv_ok(y.gate_inp, E) || !f32_ok(y.exp_probs_b, NE) ||
+            !mv_ok(y.up_exps, LT) || y.up_exps.ne2 != NE || !mv_ok(y.down_exps, y.up_exps.ne1) || y.down_exps.ne1 != LT || y.down_exps.ne2 != NE ||
+            !mv_ok(y.sh_up, E) || !mv_ok(y.sh_down, y.sh_up.ne1) || y.sh_down.ne1 != E)
+            return "latent MoE weight type or shape";
+    }
+    else if (y.ffn_kind != QML_RUNNER_FFN_DENSE)
+        return "wide block FFN kind";
+    else if (has(y.w_up) && (!f32_ok(y.ffn_norm, E) || !mv_ok(y.w_up, E) || !mv_ok(y.w_down, y.w_up.ne1) || y.w_down.ne1 != E || has(y.w_gate)))
+        return "wide block dense FFN weight type or shape";
+    return nullptr;
+}
+
+//------------------------------------------------------------
 //Func : qml_runner_supported
 //stage 1: standard layers with the weights the kernels read
 //  in: m; why, why_len
@@ -3999,7 +4411,7 @@ int qml_runner_supported(const qml_runner_model_t * m, char * why, size_t why_le
         return why_set(why, why_len, "generation layers' final norm");
     if (m->theta_scale_hw > 0.0f && (!m->neox || (m->D - m->n_rot) % 4 || m->mla_lat))
         return why_set(why, why_len, "RoPE THW: NEOX pairs, the dims past n_rot in two even quarters");
-    if (m->n_expert && (m->n_expert > 512 || !m->top_k || m->top_k > 32 || m->gating > QML_TENSOR_MOE_SIGMOID ||
+    if (m->n_expert && (m->n_expert > 512 || !m->top_k || m->top_k > 32 || m->gating > QML_TENSOR_MOE_SIGMOID_LOGIT ||
                         (m->n_expert_groups > 1 && (m->n_expert_groups > 32 || m->n_expert % m->n_expert_groups || !m->n_group_used ||
                                                     m->n_group_used > m->n_expert_groups))))
         return why_set(why, why_len, "expert routing (at most 512 experts, 32 selected, 32 groups)");
@@ -4024,11 +4436,22 @@ int qml_runner_supported(const qml_runner_model_t * m, char * why, size_t why_le
                 return why_set(why, why_len, "KV dtype int8: a recurrent or sliding-window layer, sinks, or a layer of another head shape");
         }
     }
+    // Mistral 5: the wide residual's model fields (wide_block_step)
+    if (m->wide_n && (m->wide_n > 8 || !f32_ok(m->wide_out, m->wide_n) || !m->gdp_steps || m->gdp_steps > 8 || !(m->act_clamp > 0.0f) || m->rs_half ||
+                      m->mtp_layers || m->layers_gen))
+        return why_set(why, why_len, "wide residual: streams, final read, delta product steps or clamp (no MTP, state halves or generation layers)");
     for (uint32_t l = 0; l < m->n_layer; l++)
     {
         const qml_runner_layer_t & y = m->layers[l];
         const ldims_t ad = dims_of(*m, y);
         const uint32_t HQD = ad.HQD, KVD = ad.KVD;
+        if (m->wide_n || y.mix_kind == QML_RUNNER_MIX_WIDE)
+        {
+            const char * bad = wide_layer_why(*m, y, ad);
+            if (bad)
+                return why_set(why, why_len, bad);
+            continue;
+        }
         if (!y.rec && !head_ok(ad))
             return why_set(why, why_len, "head layout (head width 64, 128, 256 or 512, query heads per KV head dividing 16)");
         if (has(y.out_scale) && !f32_ok(y.out_scale, 1))
@@ -4269,8 +4692,9 @@ qml_status_t qml_runner_create(const qml_runner_model_t * m, uint32_t max_seqs, 
         qml_tensor_moe_dec_t e{};
         uint32_t F = 0;
         for (const qml_runner_layer_t & y : d->layers)
-            F = std::max(F, has(y.gate_exps) ? y.gate_exps.ne1 : 0u);
-        e.S = S, e.n_expert = m->n_expert, e.top_k = m->top_k, e.F = F, e.E = m->n_embd;
+            F = std::max(F, has(y.gate_exps) ? y.gate_exps.ne1 : has(y.up_exps) ? y.up_exps.ne1 : 0u);   // (Mistral 5: no gate rows)
+        // Mistral 5: its prefill passes run the decode expert kernel in pieces of QML_TENSOR_MV_MAX_S rows (latent_moe_rows)
+        e.S = m->wide_n ? std::max<uint32_t>(S, QML_TENSOR_MV_MAX_S) : S, e.n_expert = m->n_expert, e.top_k = m->top_k, e.F = F, e.E = m->n_embd;
         d->moe_ws_bytes = qml_tensor_moe_decode_ws_bytes(&e);
     }
     bool ok = cudaStreamCreateWithFlags(&d->st, cudaStreamNonBlocking) == cudaSuccess;
@@ -4322,6 +4746,8 @@ qml_status_t qml_runner_create(const qml_runner_model_t * m, uint32_t max_seqs, 
         }
     }
     ok = ok && (!d->moe_ws_bytes || cudaMemset(d->moe_ws, 0, d->moe_ws_bytes) == cudaSuccess);
+    if (ok && m->wide_n)
+        ok = wide_alloc(d, S, d->wd);                           // Mistral 5: the decode step's wide block rows
     if (ok && d->ple_c)
     {
         // llama.cpp per_layer_projection_scale (Gemma's embedding rows are times sqrt(E); rows not scaled are taken as they are),
@@ -4724,13 +5150,23 @@ bool rec_reset(qml_runner * d, uint32_t slot)
 {
     const qml_runner_model_t & m = d->m;
     slot += m.rs_half ? m.rs_half[slot] * m.n_slots : 0u;          // the slot's row in the part it reads (rs_half)
-    if (!m.rec.Hv)
+    std::vector<void *> zp;
+    std::vector<uint64_t> zn;
+    // Mistral 5's gated delta product blocks of this runner (--gpus: its layers' states are on its GPU): the conv over q | k | v
+    // and the fp32 [Hv][Sv][Sk] states (wide_layer_why's shapes)
+    for (uint32_t l = m.layer_first; l < end_of(m); l++)
+        if (const qml_runner_layer_t & y = d->layers[l]; y.attn_kind == QML_RUNNER_ATTN_GDP && y.mix_kind == QML_RUNNER_MIX_WIDE)
+        {
+            const size_t cb = (QML_CAST(size_t, y.wq.ne1) + y.wk.ne1 + y.wv.ne1) * (y.ssm_conv1d.ne0 - 1) * 4;
+            const size_t sb = QML_CAST(size_t, y.ssm_z.ne1) * (y.wq.ne1 / y.ssm_a.ne0) * 4;
+            zp.push_back(QML_PTR_CAST(uint8_t *, y.conv_state) + slot * cb), zn.push_back(cb);
+            zp.push_back(QML_PTR_CAST(uint8_t *, y.ssm_state) + slot * sb), zn.push_back(sb);
+        }
+    if (!m.rec.Hv && zp.empty())
         return true;
     const size_t cb = QML_CAST(size_t, m.rec.Hv * m.rec.S + 2 * m.rec.Hk * m.rec.S) * (m.rec.K - 1) * 4, sb = QML_CAST(size_t, m.rec.Hv) * m.rec.S * m.rec.S * 2;
     // every state of the slot in one launch: a cudaMemsetAsync call per state (61 a sequence) took 5 ms of host time before a
     // prefill pass of 16 new sequences (B200 Qwen4)
-    std::vector<void *> zp;
-    std::vector<uint64_t> zn;
     for (const qml_runner_layer_t & y : d->layers)
         if (y.rec)
         {
@@ -4939,7 +5375,7 @@ qml_status_t run_step(qml_runner_t * d, const qml_runner_seq_t * seqs_in, uint32
         return r;
     };
     const bool direct = it == d->graphs.end() && ++d->graph_met[gkey] < k_graph_after;
-    if (m.layer_first && hand_copy(d, d->h, n_seqs) != QML_TENSOR_OK)   // qml_serve --gpus: the rows of the GPU before
+    if (m.layer_first && hand_copy(d, m.wide_n ? d->wd.s : d->h, n_seqs) != QML_TENSOR_OK)   // qml_serve --gpus: the rows (wide: streams) of the GPU before
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "decode step: hidden rows from the GPU before: %s", cudaGetErrorString(cudaGetLastError()));
     if (direct)
     {
@@ -6141,6 +6577,8 @@ bool pf_grow(qml_runner * d, uint32_t T)
             d->pf_i8q = nullptr, d->pf_i8d = d->pf_i8s = nullptr, d->pf_i8_k = 0;   // no int8 path: every pass on the bf16 one
         }
     }
+    if (ok && m.wide_n)
+        ok = wide_alloc(d, cap, d->pw);                          // Mistral 5: the pass's wide block rows
     if (ok)
         d->pf_cap = cap;
     else
@@ -7561,7 +7999,7 @@ qml_tensor_status_t pf_record(qml_runner * d, uint32_t T, const qml_tensor_seq_p
     qml_tensor_embed_t em{};
     em.table_type = m.tok_embd.type, em.table = m.tok_embd.data, em.nb1 = m.tok_embd.nb1, em.n_vocab = m.tok_embd.ne1, em.E = E, em.n = T, em.ids = tok;
     em.scale = m.embd_scale > 0.0f ? m.embd_scale : 1.0f, em.out = d->pf_h;
-    if ((r = m.layer_first ? hand_copy(d, d->pf_h, T) : qml_tensor_embed_rows(&em, d->st)) != QML_TENSOR_OK)   // --gpus: rows of the GPU before
+    if ((r = m.layer_first ? hand_copy(d, m.wide_n ? d->pw.s : d->pf_h, T) : qml_tensor_embed_rows(&em, d->st)) != QML_TENSOR_OK)   // --gpus: rows (wide: streams) of the GPU before
         return pf_fail(d, __LINE__, r);
     // given input rows over their token rows (VLA image rows); their deepstack parts (Qwen3-VL) to pf_ds, part k of
     // a block at ds_at[block] + (k - 1) rows E (added after layer k - 1, below)
@@ -7638,6 +8076,8 @@ qml_tensor_status_t pf_record(qml_runner * d, uint32_t T, const qml_tensor_seq_p
     auto pf_layer = [&](uint32_t l) -> qml_tensor_status_t
     {
         const qml_runner_layer_t & y = d->layers[l];
+        if (y.mix_kind == QML_RUNNER_MIX_WIDE)                      // Mistral 5: the whole block (wide_block_pass)
+            return wide_block_pass(pc, l);
         // the attention norm where Q, K and V all run on the bf16 path writes its rows as bf16 into pf_x (the values that path
         // made of the fp32 rows for each of the three: no conversion per matmul); nothing else reads pf_x before the FFN norm
         // (a gated delta net with one decay per head: its four projections, when all four run on the bf16 path)
@@ -7865,6 +8305,20 @@ int qml_runner_prefill_supported(const qml_runner_t * d, char * why, size_t why_
         return why_set(why, why_len, "no tensor-core kernel set for this device (device)");
     if (m.rec.Hv && m.rec.S != 128)
         return why_set(why, why_len, "gated delta net heads other than 128 (the chunked kernel)");
+    if (m.wide_n)
+    {
+        // Mistral 5 (wide_block_pass): every block's matmuls on pf_mm (the bf16 conversion), its experts on the decode kernel
+        uint32_t bytes = 0, values = 0;
+        for (uint32_t l = m.layer_first; l < end_of(m); l++)
+        {
+            const qml_runner_layer_t & y = d->layers[l];
+            for (const qml_runner_w_t * w : { &y.wq, &y.wk, &y.wv, &y.wo, &y.ssm_z, &y.ssm_alpha, &y.ssm_beta, &y.ssm_out, &y.w_up, &y.w_down, &y.sh_up, &y.sh_down,
+                                              &y.gate_inp, &y.latent_down, &y.latent_up })
+                if (has(*w) && !qml_tensor_dequant_block(w->type, &bytes, &values))
+                    return why_set(why, why_len, "Mistral 5 block weight type (bf16 conversion)");
+        }
+        return 1;
+    }
     // expert layers (softmax gating on the tensor-core block, the rest on the decode expert kernel in pieces), or dense
     // SwiGLU layers; biases, sinks, sliding windows in the span or the ring (attention on qml_attention_run)
     const bool dense = !m.n_expert, dmoe = pf_dec_moe(d);
@@ -8616,6 +9070,7 @@ void qml_runner_destroy(qml_runner_t * d)
         cudaStreamSynchronize(d->st);
     if (d->st2)
         cudaStreamSynchronize(d->st2), cudaStreamDestroy(d->st2);
+    wide_free(d->wd), wide_free(d->pw);
     qml_tensor_ple_host_stop(&d->ple_hd);
     cudaFreeHost(d->ple_hd.ids), cudaFreeHost(d->ple_hd.rows), cudaFreeHost(d->ple_hp.ids), cudaFreeHost(d->ple_hp.rows);
     cudaFree(d->steer_tab);
@@ -8747,5 +9202,5 @@ const float * qml_runner_hand_out(const qml_runner_t * d, int prefill, void ** r
         return nullptr;
     if (ready)
         *ready = QML_PTR_CAST(void *, d->out_ev);
-    return prefill ? d->pf_h : d->h;
+    return d->m.wide_n ? (prefill ? d->pw.s : d->wd.s) : prefill ? d->pf_h : d->h;   // Mistral 5: the streams [rows][wide_n][E]
 }

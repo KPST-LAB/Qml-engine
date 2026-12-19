@@ -1,0 +1,22 @@
+{
+  "format": "mistral5",
+  "note": "Mistral 5 (mistral_common InstructTokenizerV15, tekken v15; the checkpoint has no jinja template): <s>, a system text as [SYSTEM_PROMPT]TEXT[/SYSTEM_PROMPT], a user turn as [INST]TEXT[/INST], an assistant turn as its text then </s>; the answer opens with [THINK]REASONING[/THINK]. No [MODEL_SETTINGS] block: mistral_common writes none when a request names no reasoning effort, and the model then runs at its default (high). Tools not yet (stage 1).",
+  "priority": 11,
+  "match": { "vocab": ["[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]"] },
+  "kind": "jinja",
+  "turns": {
+    "style": "pieces",
+    "system": { "head": "[SYSTEM_PROMPT]", "tail": "[/SYSTEM_PROMPT]" },
+    "user": { "head": "[INST]", "tail": "[/INST]" },
+    "assistant": { "head": "", "tail": "</s>" },
+    "generation": "",
+    "eog": "</s>",
+    "trim": "none"
+  },
+  "date_turn": "none",
+  "tools": "none",
+  "calls": "none",
+  "answer": "none",
+  "forced_call": "none",
+  "reasoning": [{ "contains": "[THINK]", "style": "think", "open": "[THINK]", "close": "[/THINK]" }]
+}

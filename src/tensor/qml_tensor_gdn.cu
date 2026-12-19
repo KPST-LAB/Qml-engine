@@ -738,13 +738,14 @@ __global__ void __launch_bounds__(128) gdn_recur(const TI * q, const TI * k, con
                                                 uint32_t head_map, float scale, const seqtab_t tab, const float * state_in,
                                                 float * state_out, float * out, const uint32_t * slot_dev, uint32_t slot_ds,
                                                 const uint32_t * slot_out_dev, uint32_t seq0, uint32_t g_ch, const float * v_scale,
-                                                float * state_mid, uint32_t tok_next, uint32_t sbf, const uint32_t * slot_mid_dev)
+                                                float * state_mid, uint32_t tok_next, uint32_t sbf, const uint32_t * slot_mid_dev, uint32_t Sv)
 {
     constexpr int R = S / 32, CW = k_recur_cols;
     const uint32_t sq = blockIdx.x, h = blockIdx.y, lane = threadIdx.x, col0 = (blockIdx.z * 4 + threadIdx.y) * CW;
     const uint32_t kh = head_map ? h / (Hv / Hk) : h % Hk;
     const uint32_t slot = slot_dev ? slot_dev[QML_CAST(size_t, seq0 + sq) * slot_ds] : tab.slot[sq];
-    const size_t sbase = (QML_CAST(size_t, slot) * Hv + h) * S * S + QML_CAST(size_t, col0) * S;   // column c: + c S
+    // a value head's state: Sv columns (value channels) of S rows (key channels); column c at + c S
+    const size_t sbase = (QML_CAST(size_t, slot) * Hv + h) * S * Sv + QML_CAST(size_t, col0) * S;
     float s[CW][R];
 #pragma unroll
     for (int c = 0; c < CW; c++)
@@ -759,7 +760,7 @@ __global__ void __launch_bounds__(128) gdn_recur(const TI * q, const TI * k, con
         {
             // the state after the first token (an MTP check), at slot_mid_dev's slot or the slot read
             const uint32_t ms = slot_mid_dev ? slot_mid_dev[QML_CAST(size_t, seq0 + sq) * slot_ds] : slot;
-            const size_t mbase = (QML_CAST(size_t, ms) * Hv + h) * S * S + QML_CAST(size_t, col0) * S;
+            const size_t mbase = (QML_CAST(size_t, ms) * Hv + h) * S * Sv + QML_CAST(size_t, col0) * S;
 #pragma unroll
             for (int c = 0; c < CW; c++)
 #pragma unroll
@@ -781,7 +782,7 @@ __global__ void __launch_bounds__(128) gdn_recur(const TI * q, const TI * k, con
 #pragma unroll
         for (int c = 0; c < CW; c++)
         {
-            const float vv = ldf(v[tok * v_ts + QML_CAST(size_t, h) * S + col0 + c]) * vs;
+            const float vv = ldf(v[tok * v_ts + QML_CAST(size_t, h) * Sv + col0 + c]) * vs;
             float o = 0.f;
             if (g_ch)
             {
@@ -819,14 +820,14 @@ __global__ void __launch_bounds__(128) gdn_recur(const TI * q, const TI * k, con
             }
             o = warp_sum(o);
             if (lane == 0)
-                out[(tok * Hv + h) * S + col0 + c] = o * scale;
+                out[(tok * Hv + h) * Sv + col0 + c] = o * scale;
 #pragma unroll
             for (int r = 0; r < R; r++)                          // a bf16 pool: the next token starts from stored values
                 s[c][r] = round_state(s[c][r], sbf);
         }
     }
     const uint32_t os = slot_out_dev ? slot_out_dev[QML_CAST(size_t, seq0 + sq) * slot_ds] : slot;
-    const size_t obase = (QML_CAST(size_t, os) * Hv + h) * S * S + QML_CAST(size_t, col0) * S;
+    const size_t obase = (QML_CAST(size_t, os) * Hv + h) * S * Sv + QML_CAST(size_t, col0) * S;
 #pragma unroll
     for (int c = 0; c < CW; c++)
 #pragma unroll
@@ -1261,9 +1262,10 @@ qml_tensor_status_t qml_tensor_gdn_check(const qml_tensor_gdn_t * p, const qml_t
     if (QML_PTR_CAST(const float *, p->out) == p->q || QML_PTR_CAST(const float *, p->out) == p->k || QML_PTR_CAST(const float *, p->out) == p->v ||
         QML_PTR_CAST(const float *, p->state_out) == p->q || QML_PTR_CAST(const float *, p->state_out) == p->v || p->state_out == p->out)
         return QML_TENSOR_E_ARG;
-    if (p->Hk == 0 || p->Hv == 0 || p->Hv % p->Hk != 0 || p->Sk != p->Sv || p->head_map > 1)
+    // key and value head widths 64 or 128; different widths (Mistral 5: keys 128, values 64) on the token-by-token kernel only
+    if (p->Hk == 0 || p->Hv == 0 || p->Hv % p->Hk != 0 || p->head_map > 1 || (p->Sk != p->Sv && (chunked || p->g_ch)))
         return QML_TENSOR_E_ARG;
-    if (chunked ? p->Sk != D : (p->Sk != 64 && p->Sk != 128))
+    if ((chunked ? p->Sk != D : (p->Sk != 64 && p->Sk != 128)) || (p->Sv != 64 && p->Sv != 128))
         return QML_TENSOR_E_ARG;
     if (chunked && (p->g_ch || p->v_scale))                    // the chunked kernel has one decay per head and no V scale
         return QML_TENSOR_E_ARG;
@@ -1292,10 +1294,10 @@ qml_tensor_status_t qml_tensor_gdn_recurrent(const qml_tensor_gdn_t * p, const q
     {
         const uint32_t n = std::min<uint32_t>(MAXS, n_seqs - s0);
         const seqtab_t tab = make_tab(seqs + s0, n);
-        const dim3 grid(n, p->Hv, p->Sk / (4 * k_recur_cols)), blk(32, 4);
+        const dim3 grid(n, p->Hv, p->Sv / (4 * k_recur_cols)), blk(32, 4);
         // one-token sequences of a bf16 pool with any_order: whole columns a load (gdn_recur_w; other bits; over many
         // tokens its 8 columns a warp are slower: 16 x 448 tokens 1.027 against 0.809 ms)
-        bool wide = p->any_order && p->state_type == QML_TENSOR_T_BF16;
+        bool wide = p->any_order && p->state_type == QML_TENSOR_T_BF16 && p->Sk == p->Sv;
         for (uint32_t s = s0; s < s0 + n && wide; s++)
             wide = seqs[s].n_tokens == 1;
         const dim3 gw(n, p->Hv, p->Sk / 32);
@@ -1315,12 +1317,12 @@ qml_tensor_status_t qml_tensor_gdn_recurrent(const qml_tensor_gdn_t * p, const q
                 gdn_recur<128, TI><<<grid, blk, 0, st>>>(q, k, v, p->g, p->beta, p->q_ts, p->k_ts, p->v_ts, p->Hk, p->Hv,
                                                      p->head_map, scale, tab, p->state_in, p->state_out, p->out, p->slot_dev,
                                                      p->slot_dev_stride, p->slot_dev ? p->slot_out_dev : nullptr, s0, p->g_ch, p->v_scale, p->state_mid, p->tok_next, p->state_type == QML_TENSOR_T_BF16 ? 1u : 0u,
-                                                    p->slot_dev ? p->slot_mid_dev : nullptr);
+                                                    p->slot_dev ? p->slot_mid_dev : nullptr, p->Sv);
             else
                 gdn_recur<64, TI><<<grid, blk, 0, st>>>(q, k, v, p->g, p->beta, p->q_ts, p->k_ts, p->v_ts, p->Hk, p->Hv,
                                                     p->head_map, scale, tab, p->state_in, p->state_out, p->out, p->slot_dev,
                                                     p->slot_dev_stride, p->slot_dev ? p->slot_out_dev : nullptr, s0, p->g_ch, p->v_scale, p->state_mid, p->tok_next, p->state_type == QML_TENSOR_T_BF16 ? 1u : 0u,
-                                                    p->slot_dev ? p->slot_mid_dev : nullptr);
+                                                    p->slot_dev ? p->slot_mid_dev : nullptr, p->Sv);
         };
         if (p->in_type == QML_TENSOR_T_BF16)
             run(__nv_bfloat16{});
@@ -1407,7 +1409,7 @@ qml_tensor_status_t qml_tensor_gdn(const qml_tensor_gdn_t * p, const qml_tensor_
             return QML_TENSOR_E_ARG;
     std::vector<qml_tensor_seq_t> shrt, lng;
     for (uint32_t s = 0; s < n_seqs; s++)
-        (seqs[s].n_tokens < QML_TENSOR_GDN_CHUNK_MIN || p->Sk != D ? shrt : lng).push_back(seqs[s]);
+        (seqs[s].n_tokens < QML_TENSOR_GDN_CHUNK_MIN || p->Sk != D || p->Sv != D ? shrt : lng).push_back(seqs[s]);
     if (!lng.empty())
     {
         const qml_tensor_status_t r = qml_tensor_gdn_chunked(p, lng.data(), QML_CAST(uint32_t, lng.size()), ws, ws_bytes, st);
@@ -1441,7 +1443,7 @@ qml_tensor_status_t qml_tensor_gdn_aligned(const qml_tensor_gdn_t * p, const qml
     if (ok != QML_TENSOR_OK)
         return ok;
     const bool rda = p->g_ch && p->Sk == D && p->Sv == D;     // per-channel decay: whole chunks through rda_prep_k / rda_scan_k
-    const bool chunk_ok = p->Sk == D && ((!p->g_ch && !p->v_scale) || rda);
+    const bool chunk_ok = p->Sk == D && p->Sv == D && ((!p->g_ch && !p->v_scale) || rda);
     // per sequence: head [p0, h), body [h, b) (whole aligned chunks), tail [b, p1)
     std::vector<qml_tensor_seq_t> head, body_first, body_cont, tail_first, tail_cont;
     for (uint32_t i = 0; i < n_seqs; i++)

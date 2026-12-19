@@ -30,6 +30,7 @@ enum qml_spec_layer_t : uint8_t
     QML_SPEC_LAYER_MLA,   // deepseek2 latent attention
     QML_SPEC_LAYER_G4,    // Gemma 4 (per-layer embeddings, shared KV, MLP + experts)
     QML_SPEC_LAYER_ERGO,  // Amazon Ergo: post norms with the residual blend, a gate-less shared expert, experts' outputs normed
+    QML_SPEC_LAYER_WIDE,  // Mistral 5: blocks on the wide residual (gated delta product or attention, latent MoE / dense / no FFN)
 };
 
 //------------------------------------------------------------

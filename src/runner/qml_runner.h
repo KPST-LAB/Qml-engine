@@ -144,6 +144,13 @@ typedef struct
     // the gate and up sums times them in the expert kernels, qml_tensor_moe_dec_t.exp_gscale), or none. Its down row is also
     // down_exps_s (each selected expert's weight times it)
     qml_runner_w_t   gscale_exps;
+    // Mistral 5 (mix kind wide): the residual's factors f32 [3][n] (reads: mixer, FFN, MoE shortcut), [2][n] (writes and
+    // retains: mixer, FFN); the latent MoE's projections [latent][E] (down) and [E][latent] (up), the experts' sum norm f32 [latent],
+    // the shortcut read's norm f32 [E]. A gated delta product block (attn kind gdp) reads wq / wk / wv, ssm_conv1d (q | k | v),
+    // ssm_alpha (decay), ssm_beta ([Hv][steps]), ssm_a, ssm_dt_b, ssm_norm f32 [Hv Sv], ssm_z, ssm_out, conv_state and ssm_state
+    // (fp32 [Hv][Sv][Sk])
+    qml_runner_w_t   wide_read, wide_write, wide_retain;
+    qml_runner_w_t   latent_down, latent_up, latent_norm, shortcut_norm;
 } qml_runner_layer_t;
 
 //------------------------------------------------------------
@@ -155,6 +162,7 @@ typedef enum
     QML_RUNNER_ATTN_STD = 0, // attention over the KV pool (Q / K / V projections, RoPE, the attention kernel, output projection)
     QML_RUNNER_ATTN_MLA = 1, // latent attention (deepseek2)
     QML_RUNNER_ATTN_GDN = 2, // gated delta net (recurrent: Qwen3.5 / Qwen3-Next / Qwen4 / Raon-1)
+    QML_RUNNER_ATTN_GDP = 3, // gated delta product (Mistral 5: keys and values in steps, a block of mix kind wide)
 } qml_runner_attn_kind_t;
 typedef enum
 {
@@ -162,11 +170,13 @@ typedef enum
     QML_RUNNER_FFN_MOE   = 1, // routed experts (and a shared expert)
     QML_RUNNER_FFN_G4    = 2, // Gemma 4: MLP + experts
     QML_RUNNER_FFN_ERGO  = 3, // Amazon Ergo
+    QML_RUNNER_FFN_LATENT_MOE = 4, // Mistral 5: routed experts in a latent width with a shared expert (mix kind wide)
 } qml_runner_ffn_kind_t;
 typedef enum
 {
     QML_RUNNER_MIX_PLAIN = 0, // one residual stream
     QML_RUNNER_MIX_MHC   = 1, // multi-stream residual (hyper-connections)
+    QML_RUNNER_MIX_WIDE  = 2, // Mistral 5's wide residual: a block's reads and writes of the streams (the whole block in one function)
 } qml_runner_mix_kind_t;
 
 //------------------------------------------------------------
@@ -370,6 +380,13 @@ typedef struct
     // the file into a pinned stage and the copy takes them from there (qml_tensor_moe_dec_t.cache_fetch). Prefill passes run
     // their experts on the decode kernel's pieces. One GPU, not with expert_cpu, expert_peer or the GPU / RAM tiers
     uint32_t                expert_file;
+    // Mistral 5 (layers of mix kind wide): the residual's streams (0: none), the final read's factors f32 [wide_n], the gated
+    // delta product's steps a token, the clamped ReLU^2's limit (relu(c tanh(x / c))^2), the log decay's lower bound
+    uint32_t                wide_n;
+    qml_runner_w_t          wide_out;
+    uint32_t                gdp_steps;
+    float                   act_clamp;
+    float                   gdp_floor;
 } qml_runner_model_t;
 
 //------------------------------------------------------------

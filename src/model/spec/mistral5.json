@@ -1,0 +1,20 @@
+{
+  "arch": "mistral5",
+  "note": "Mistral 5 (Mistral format, no config.json: the loader makes the Hugging Face config and tokenizer files from params.json and tekken.json, qml_st_model mistral_config / tekken_files; the model's own values are the mistral5_* config keys). 52 blocks on a 3-stream wide residual: gated delta product (40) or sparse MQA (12, one 256-wide KV head, no RoPE) mixers, then a latent MoE (36), a dense clamped ReLU^2 FFN (4) or none (docs/MODEL-MISTRAL5.md). Stage 1: the decode step block by block (runner wide_block_step), a prompt as one-token steps",
+  "match": { "hf": ["Mistral5ForCausalLM"] },
+  "tokenizer": { "hf_pre": "tekken_v15" },
+  "hooks": { "hf": "mistral5" },
+  "exec": { "layer": "wide", "act": "relu2", "moe_act": "relu2", "moe": "when_experts", "shared_expert": "plain", "recurrent": true },
+  "rope": "none",
+  "hparams": {
+    "hf": [
+      { "set": "n_expert", "key": "mistral5_experts", "default": 0 },
+      { "set": "n_expert_used", "key": "mistral5_experts_used", "default": 0 },
+      { "set": "n_ff_exp", "key": "mistral5_expert_ff", "default": 0 },
+      { "set": "expert_gating", "value": "sigmoid" },
+      { "set": "expert_weights_norm", "value": 1 },
+      { "set": "expert_weights_scale", "key": "mistral5_routed_scale", "default": 1.0 },
+      { "set": "rope_freq_scale", "value": 0 }
+    ]
+  }
+}

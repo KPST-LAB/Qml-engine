@@ -92,6 +92,13 @@ template <int NP> __device__ void route_token(const qml_tensor_moe_dec_t & p, co
         pr[i] = i < np && e < p.n_expert ? __ldcg(l + e) : -INFINITY;
         mx = fmaxf(mx, pr[i]);
     }
+    const bool logit_bias = p.gating == QML_TENSOR_MOE_SIGMOID_LOGIT;   // Mistral 5: the choice by logit + bias
+#pragma unroll
+    for (uint32_t i = 0; i < per && logit_bias; i++)
+    {
+        const uint32_t e = lane + 32 * i;
+        sel[i] = i < np && e < p.n_expert ? (p.sel_bias ? __fadd_rn(pr[i], p.sel_bias[e]) : pr[i]) : -INFINITY;
+    }
     if (p.gating == QML_TENSOR_MOE_SOFTMAX)
     {
         mx = warp_max(mx);
@@ -107,14 +114,14 @@ template <int NP> __device__ void route_token(const qml_tensor_moe_dec_t & p, co
         for (uint32_t i = 0; i < per; i++)
             pr[i] = __fdiv_rn(pr[i], sum);
     }
-    else if (p.gating == QML_TENSOR_MOE_SIGMOID)
+    else if (p.gating == QML_TENSOR_MOE_SIGMOID || logit_bias)
     {
 #pragma unroll
         for (uint32_t i = 0; i < per; i++)
             pr[i] = i < np && lane + 32 * i < p.n_expert ? __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-pr[i]))) : -INFINITY;
     }
 #pragma unroll
-    for (uint32_t i = 0; i < per; i++)
+    for (uint32_t i = 0; i < per && !logit_bias; i++)
     {
         const uint32_t e = lane + 32 * i;
         sel[i] = i < np && e < p.n_expert ? (p.sel_bias ? __fadd_rn(pr[i], p.sel_bias[e]) : pr[i]) : -INFINITY;
@@ -672,9 +679,9 @@ template <bool CPU = false> __device__ __forceinline__ float glu(const qml_tenso
         u = fmaxf(fminf(u, p.act_limit), -p.act_limit);
         return __fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, expf(__fmul_rn(-g, p.act_alpha)))), __fadd_rn(1.0f, u));
     }
-    if (p.act == 4)                                                  // ReLU^2 of u, no gate (Amazon Ergo)
-    {
-        const float t = fmaxf(u, 0.0f);
+    if (p.act == 4)                                                  // ReLU^2 of u, no gate (Amazon Ergo); act_limit > 0: of
+    {                                                                //   act_limit tanh(u / act_limit) (Mistral 5)
+        const float t = fmaxf(p.act_limit > 0.0f ? __fmul_rn(p.act_limit, tanhf(__fdiv_rn(u, p.act_limit))) : u, 0.0f);
         return __fmul_rn(t, t);
     }
     if (p.act == 3)                                                  // SiTU-GLU (Raon-1 mini)
@@ -1609,6 +1616,83 @@ template <int T, bool CPU, int PART> __global__ void __launch_bounds__(256) gate
 }
 
 //------------------------------------------------------------
+//Func : gateup_half_k
+//token-major up rows of short rows without a gate (act 4, E / 32 a multiple of 16, E up to 2,048: Mistral 5's 1,536-value latent
+//rows) as gateup_rows_k but a half warp a row: block (pair, 32 rows) of 8 warps, warp w the rows 4 w .. 4 w + 3, half warp h the
+//rows 4 w + h and 4 w + 2 + h, its 16 lanes the groups l, l + 16, ... (every lane the same count: 3 of 48, where 32 lanes a row
+//left half of them idle on the second group); per row the sum of the 16 lanes by a butterfly, the activation and the int8 group
+//of the 32 rows as gateup_rows_k (the sums in another order than gateup_rows_k's)
+//  in: p; w
+// out: none (w.aq / ad / as)
+//------------------------------------------------------------
+template <int T, bool CPU> __global__ void __launch_bounds__(256) gateup_half_k(qml_tensor_moe_dec_t p, ws_t w)
+{
+    qml_tensor_griddep_wait();
+    constexpr uint32_t bb = fmt<T>::bb, bv = fmt<T>::bv, RH = 2;      // rows a half warp
+    extern __shared__ __align__(16) uint8_t sm[];
+    __shared__ float a_sh[32];
+    const uint32_t lane = threadIdx.x & 31, wi = threadIdx.x >> 5, hl = lane & 15, hw = lane >> 4;
+    const uint32_t rb = p.F / 32, blk = blockIdx.x, pair = blk / rb, gr = blk % rb, s = pair / p.top_k, G = p.E / 32;
+    const uint32_t e = QML_CAST(uint32_t, __ldcg(w.ids + pair));
+    if constexpr (CPU)
+        if (cpu_pair(p, e))
+            return;
+    stage_xrow(w.xq + QML_CAST(uint64_t, s) * p.E, w.xd + QML_CAST(uint64_t, s) * G, w.xs + QML_CAST(uint64_t, s) * G, p.E, sm);
+    stage_commit();
+    const uint8_t * urow[RH];
+    uint32_t rr[RH];
+#pragma unroll
+    for (uint32_t c = 0; c < RH; c++)
+    {
+        rr[c] = gr * 32 + wi * 4 + 2 * c + hw;
+        urow[c] = exp_up(p, e) + QML_CAST(uint64_t, rr[c]) * p.up_nb1;
+    }
+    stage_wait<0>();
+    __syncthreads();
+    const int8_t * xq = QML_PTR_CAST(const int8_t *, sm);
+    const float * xd = QML_PTR_CAST(const float *, sm + p.E), * xs = xd + G;
+    float u[RH];
+#pragma unroll
+    for (uint32_t c = 0; c < RH; c++)
+        u[c] = 0.0f;
+    for (uint32_t q = hl; q < G; q += 16)
+    {
+        const uint32_t k0 = q * 32;
+        const uint64_t go = QML_CAST(uint64_t, k0 / bv) * bb;
+        gw_t wu[RH];
+#pragma unroll
+        for (uint32_t c = 0; c < RH; c++)
+            wu[c] = gdec<T>(urow[c] + go, k0 % bv);
+        const int4 a = QML_PTR_CAST(const int4 *, xq + k0)[0], b = QML_PTR_CAST(const int4 *, xq + k0)[1];
+        const int xv[8] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
+        const float dx = xd[q], sx = xs[q];
+#pragma unroll
+        for (uint32_t c = 0; c < RH; c++)
+            u[c] = __fadd_rn(u[c], gdotc<T>(wu[c], xv, dx, sx));
+    }
+#pragma unroll
+    for (uint32_t c = 0; c < RH; c++)
+    {
+        float us = u[c];
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1)
+            us = __fadd_rn(us, __shfl_xor_sync(0xffffffffu, us, o));
+        if (hl == 0)
+            a_sh[rr[c] - gr * 32] = glu<CPU>(p, e, rr[c], 0.0f, us);
+    }
+    __syncthreads();
+    if (wi == 0)
+    {
+        int8_t q;
+        float d, sum;
+        quant32(a_sh[lane], QML_CAST(int, lane), q, d, sum);
+        w.aq[QML_CAST(uint64_t, pair) * p.F + gr * 32 + lane] = q;
+        if (lane == 0)
+            w.ad[QML_CAST(uint64_t, pair) * rb + gr] = d, w.as[QML_CAST(uint64_t, pair) * rb + gr] = sum;
+    }
+}
+
+//------------------------------------------------------------
 //Func : down_rows_k
 //token-major down with exp_out_norm in small blocks: block (pair, 32 rows) of 8 warps, warp w the rows 4 w .. 4 w + 3: the
 //pair's activations staged once in shared memory, the weight rows read straight from memory; per row the sum of down_k's warp
@@ -2199,7 +2283,12 @@ template <int T, bool CPU> void launch_gateup(const qml_tensor_moe_dec_t & p, co
     {
         // small blocks (gateup_rows_k): Amazon Ergo's shapes on B200 1 token, us: gateup_k 85 (rows staged, a block of 32
         // warps an SM at a time), the rows read straight by blocks of 8 warps far less
-        qml_tensor_launch((gateup_rows_k<T, CPU, 0>), dim3(blocks), dim3(256), xb, st, p, w);
+        // short rows without a gate (Mistral 5's 1,536-value latent rows: 48 groups, 32 lanes a row left half of them idle on the
+        // second): a half warp a row (gateup_half_k)
+        if (p.act == 4 && !p.up_b && p.E <= 2048 && (p.E / 32) % 16 == 0)
+            qml_tensor_launch((gateup_half_k<T, CPU>), dim3(blocks), dim3(256), xb, st, p, w);
+        else
+            qml_tensor_launch((gateup_rows_k<T, CPU, 0>), dim3(blocks), dim3(256), xb, st, p, w);
         return;
     }
     if (em)
@@ -2225,11 +2314,13 @@ template <int T, bool CPU> void launch_down(const qml_tensor_moe_dec_t & p, cons
     }
     else
     {
-        // exp_out_norm: a block per (pair, 32 rows) with the pair's activations staged once (down_pair_k), when it fits
-        if (p.exp_out_norm && p.E % 32 == 0 && xrow_bytes(p.F) <= 48 * 1024)
+        // exp_out_norm: a block per (pair, 32 rows) with the pair's activations staged once (down_pair_k), when it fits; so too
+        // act 4 without it (Mistral 5: 1,536 output rows of 7,168 values, the per-token blocks of down_k left most SMs idle)
+        if ((p.exp_out_norm || (p.act == 4 && !p.down_b)) && p.E % 32 == 0 && xrow_bytes(p.F) <= 48 * 1024)
         {
             qml_tensor_launch((down_rows_k<T, CPU, 0>), dim3(p.S * p.top_k * (p.E / 32)), dim3(256), xrow_bytes(p.F), st, p, w);
-            qml_tensor_launch(ybnorm_k, dim3(p.S * p.top_k), dim3(k_threads), 0, st, p, w);
+            if (p.exp_out_norm)
+                qml_tensor_launch(ybnorm_k, dim3(p.S * p.top_k), dim3(k_threads), 0, st, p, w);
             qml_tensor_launch(wsum_k, dim3((p.E + k_threads - 1) / k_threads, p.S), dim3(k_threads), 0, st, p, w);
             return;
         }
@@ -2377,7 +2468,7 @@ qml_tensor_status_t decode_run(const qml_tensor_moe_dec_t * p, cudaStream_t st, 
     // past QML_TENSOR_MV_MAX_S tokens: the caller's logits of the rows as given, both grouped matmuls
     const bool long_ok = p && p->S <= k_max_s_long && p->S * p->top_k <= k_pairs_long && p->logits && !p->norm_w && g_dn;
     if (!p || !p->S || (p->S > QML_TENSOR_MV_MAX_S && !long_ok) || (p->logits && p->norm_w) || !p->n_expert || p->n_expert > k_max_expert || !p->top_k || p->top_k > k_max_k ||
-        p->top_k > p->n_expert || p->gating > QML_TENSOR_MOE_SIGMOID || !p->router || !p->gate || !p->up || !p->down || !p->x || !p->h ||
+        p->top_k > p->n_expert || p->gating > QML_TENSOR_MOE_SIGMOID_LOGIT || !p->router || !p->gate || !p->up || !p->down || !p->x || !p->h ||
         p->gate_type != p->up_type || !type_ok(p->gate_type, p->E) || !type_ok(p->down_type, p->F) || p->x_rs < p->E || p->h_rs < p->E ||
         p->x_rs % 4 || QML_PTR_CAST(uintptr_t, p->x) % 16 || p->F % 32 || p->E % 32 || !align_ok(p->gate_type, p->gate, p->gate_nb1, p->gate_nb2) ||
         !align_ok(p->up_type, p->up, p->up_nb1, p->up_nb2) || !align_ok(p->down_type, p->down, p->down_nb1, p->down_nb2) || p->act > 4 || (p->act == 3 && (!(p->act_beta > 0.0f) || !(p->act_value_beta > 0.0f))) ||

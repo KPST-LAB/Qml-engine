@@ -163,6 +163,16 @@ extern "C" qml_status_t qml_model_desc_build(const qml_model_base_t * m, qml_dty
             s.kind = QML_MIX_GDN;
             s.conv_bytes = (h.ssm_d_conv - 1) * (h.ssm_d_inner + 2 * h.ssm_n_group * h.ssm_d_state) * 4;
             s.ssm_bytes = h.ssm_d_state * h.ssm_d_state * h.ssm_dt_rank * 4;
+            if (a == QML_ARCH_MISTRAL5)
+            {
+                // gated delta product: steps keys and values a token (the conv over q, the steps keys and the steps values),
+                // a [key width][value width] state per value head
+                char sb[32];
+                const uint32_t steps = m->ops->get_meta_str && m->ops->get_meta_str(QML_CONST_CAST(qml_model_base_t *, m), "mistral5_gdp_steps", sb, sizeof sb) == QML_OK
+                                           ? QML_CAST(uint32_t, atoi(sb)) : 1;
+                s.conv_bytes = (h.ssm_d_conv - 1) * ((1 + steps) * h.ssm_n_group * h.ssm_d_state + steps * h.ssm_d_inner) * 4;
+                s.ssm_bytes = h.ssm_d_state * h.ssm_d_inner * 4;
+            }
             s.bytes = QML_CAST(uint64_t, s.conv_bytes) + s.ssm_bytes;
             y.state = QML_CAST(int16_t, st.size());
             st.push_back(s);

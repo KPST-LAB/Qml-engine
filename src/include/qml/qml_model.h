@@ -67,6 +67,8 @@ typedef enum
                               // its spec has no exec part)
     QML_ARCH_ERGO = 20, // Amazon Ergo: MXFP4 experts of ReLU^2 without a gate, each expert's output RMS-normed, a shared
                         // expert, the residual blended with the branch per channel, every 4th layer global without RoPE
+    QML_ARCH_MISTRAL5 = 21, // Mistral 5 (Mistral format: params.json, tekken.json): a 3-stream wide residual, gated delta product
+                            // and sparse MQA mixers, latent MoE with MXFP4 experts, clamped ReLU^2 (docs/MODEL-MISTRAL5.md)
 } qml_arch_t;
 
 //------------------------------------------------------------

@@ -171,6 +171,14 @@ const name_entry_t k_names[] =
     { QML_ROLE_FFN_RESIDUAL_SCALE, 1, "ffn_residual_scale.weight", nullptr },
     { QML_ROLE_FFN_EXP_OUT_NORM, 1, "ffn_exp_out_norm.weight", nullptr },
     { QML_ROLE_FFN_GSCALE_EXPS, 1, "ffn_gscale_exps.weight", nullptr },
+    { QML_ROLE_WIDE_READ, 0, "wide_read.weight", nullptr },
+    { QML_ROLE_WIDE_READ, 1, "wide_read.weight", nullptr },
+    { QML_ROLE_WIDE_WRITE, 1, "wide_write.weight", nullptr },
+    { QML_ROLE_WIDE_RETAIN, 1, "wide_retain.weight", nullptr },
+    { QML_ROLE_LATENT_DOWN, 1, "latent_down.weight", nullptr },
+    { QML_ROLE_LATENT_UP, 1, "latent_up.weight", nullptr },
+    { QML_ROLE_LATENT_NORM, 1, "latent_norm.weight", nullptr },
+    { QML_ROLE_SHORTCUT_NORM, 1, "shortcut_norm.weight", nullptr },
 };
 
 //------------------------------------------------------------

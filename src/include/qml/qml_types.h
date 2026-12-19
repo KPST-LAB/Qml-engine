@@ -397,6 +397,17 @@ typedef enum
     // NVFP4 experts: the global scales of each expert's gate, up and down matrices, F32 [3][n_expert]
     // (ne0 = n_expert; rows gate, up, down: the checkpoint's weight_scale_2)
     QML_ROLE_FFN_GSCALE_EXPS     = 166,
+    // Mistral 5: the wide residual's factors per block, F32 (the loader computes them from the logits): read [3][n_stream]
+    // (rows: mixer input, FFN input, MoE shortcut; model-level [n_stream]: the final read), write [2][n_stream] and retain
+    // [2][n_stream] (rows: mixer, FFN); the latent MoE's projections into and out of the experts' width and the RMS norm of
+    // the experts' sum; the RMS norm of the MoE shortcut read
+    QML_ROLE_WIDE_READ           = 167,
+    QML_ROLE_WIDE_WRITE          = 168,
+    QML_ROLE_WIDE_RETAIN         = 169,
+    QML_ROLE_LATENT_DOWN         = 170,   // [n_embd -> latent]
+    QML_ROLE_LATENT_UP           = 171,   // [latent -> n_embd]
+    QML_ROLE_LATENT_NORM         = 172,   // [latent]
+    QML_ROLE_SHORTCUT_NORM       = 173,   // [n_embd]
 } qml_tensor_role_t;
 
 //------------------------------------------------------------

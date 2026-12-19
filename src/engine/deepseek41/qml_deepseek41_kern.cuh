@@ -2067,14 +2067,16 @@ struct expw_t
 #define QML_ED_CN 2   // H200 down 42.2 / 34.8 / 32.3 us at 8 / 4 / 2 (6 experts, one row)
 #endif
 constexpr int EU_CN = QML_EU_CN, ED_CN = QML_ED_CN;
+// ord (pair_ord_k, a pass of more pairs than experts): grid (pairs, inter / 8), block x the pair ord[x], so the pairs of one
+// expert run one after another and read its rows from L2 once (a pair's sums unchanged); NULL: grid (inter / 8, pairs)
 __global__ void exp_up_k(const uint8_t * xq, const float * xs, int D, int I, expw_t ew, const int * idx, const float * wt,
-                         int K, float limit, bf16 * act, int elo, int ehi)
+                         int K, float limit, bf16 * act, int elo, int ehi, const int * ord)
 {
     gd_wait();
     gd_launch();
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int n0 = (blockIdx.x * 8 + warp) * EU_CN;
-    int pr = blockIdx.y, t = pr / K;
+    int n0 = ((ord ? blockIdx.y : blockIdx.x) * 8 + warp) * EU_CN;
+    int pr = ord ? ord[blockIdx.x] : blockIdx.y, t = pr / K;
     int e = idx[pr];
     if (e < elo || e >= ehi) return;
     e -= elo;
@@ -2124,14 +2126,15 @@ __global__ void exp_up_k(const uint8_t * xq, const float * xs, int D, int I, exp
         }
     }
 }
-// down projection of a (row, slot) pair: out [T * K][D] bf16; aq / as the act's fp8 values
-__global__ void exp_down_k(const uint8_t * aq, const float * as, int D, int I, expw_t ew, const int * idx, bf16 * out, int elo, int ehi)
+// down projection of a (row, slot) pair: out [T * K][D] bf16; aq / as the act's fp8 values; ord as exp_up_k
+__global__ void exp_down_k(const uint8_t * aq, const float * as, int D, int I, expw_t ew, const int * idx, bf16 * out, int elo, int ehi,
+                           const int * ord)
 {
     gd_wait();
     gd_launch();
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int n0 = (blockIdx.x * 8 + warp) * ED_CN;
-    int pr = blockIdx.y;
+    int n0 = ((ord ? blockIdx.y : blockIdx.x) * 8 + warp) * ED_CN;
+    int pr = ord ? ord[blockIdx.x] : blockIdx.y;
     int e = idx[pr];
     if (e < elo || e >= ehi) return;
     e -= elo;
@@ -2165,6 +2168,21 @@ __global__ void exp_down_k(const uint8_t * aq, const float * as, int D, int I, e
     for (int c = 0; c < ED_CN; c++) {
         float v = warp_sum(acc[c]);
         if (lane == 0) out[(long)pr * D + n0 + c] = __float2bfloat16(v);
+    }
+}
+// the pairs of a pass ordered by their expert (key: id or GPU slot), stable: ord[rank] = pair; one block, n <= 4096
+__global__ void __launch_bounds__(1024) pair_ord_k(const int * key, int n, int * ord)
+{
+    gd_wait();
+    gd_launch();
+    __shared__ int k[4096];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) k[i] = key[i];
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int ki = k[i];
+        int r = 0;
+        for (int j = 0; j < n; j++) r += k[j] < ki || (k[j] == ki && j < i);
+        ord[r] = i;
     }
 }
 // raw half2 words (hardware cvt): two e2m1 (low nibble first) / two e4m3 (low byte first)

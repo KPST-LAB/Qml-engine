@@ -264,6 +264,7 @@ struct gpu_t
     float * xs, * xs2, * xs3;             // experts' (xq keeps xn for both)
     int * done, * tk, * eidx, * rslot, * rpos, * rfirst, * rlast, * tok, * lrow;
     int * eslot;   // GPU slot of each chosen expert (tier_resident)
+    int * pord;    // pairs ordered by expert (pair_ord_k)
     long long * eids;
     float2 * rope_base, * rope_comp;
     bf16 * embed, * head, * norm;
@@ -1605,7 +1606,7 @@ static void alloc_gpu(gpu_t & g, int dev, int rows = 0)   // rows: pass rows the
     g.xq3 = (uint8_t *)dalloc((size_t)T * TOPE * INTER);
     g.xs3 = F((size_t)T * TOPE * INTER / 32);
     g.keep = (uint8_t *)dalloc(T * (size_t)(C.maxctx / 8 + 1));
-    g.done = I(T); g.tk = I(T * ITOP); g.eidx = I(T * TOPE); g.eslot = I(T * TOPE); g.rslot = I(T); g.rpos = I(T); g.rfirst = I(T); g.rlast = I(T);
+    g.done = I(T); g.tk = I(T * ITOP); g.eidx = I(T * TOPE); g.eslot = I(T * TOPE); g.pord = I(T * TOPE); g.rslot = I(T); g.rpos = I(T); g.rfirst = I(T); g.rlast = I(T);
     g.tok = I(T); g.lrow = I(C.slots);
     g.qkv = B(T * (QL + HD)); g.sgu = B(T * 2 * INTER);
     if (DSPARK) {
@@ -2092,10 +2093,17 @@ static void moe(gpu_t & g, int l, int T)
         if (l + 1 < NL) tier_prefetch(g, l, T, tope, lay(g, l + 1));
         ew.base = TIER.gpool, xi = g.eslot, xlo = 0, xhi = TIER.d.nphys;
     }
-    kl(exp_up_k, dim3(eI / (8 * EU_CN), T * tope), 256, 0, g.st, g.xq, g.xs, D, eI, ew, xi, g.ew, tope, 10.f, g.eact, xlo, xhi);
+    // a pass of more pairs than experts: the pairs of one expert one after another (its rows read from L2 for all of them;
+    // each pair's sums unchanged)
+    const int np = T * tope;
+    const int * ord = np > ne && np <= 4096 ? g.pord : nullptr;
+    if (ord) kl(pair_ord_k, 1, 1024, 0, g.st, xi, np, g.pord);
+    if (ord) kl(exp_up_k, dim3(np, eI / (8 * EU_CN)), 256, 0, g.st, g.xq, g.xs, D, eI, ew, xi, g.ew, tope, 10.f, g.eact, xlo, xhi, ord);
+    else kl(exp_up_k, dim3(eI / (8 * EU_CN), np), 256, 0, g.st, g.xq, g.xs, D, eI, ew, xi, g.ew, tope, 10.f, g.eact, xlo, xhi, ord);
     dbg(g, l, "eact", g.eact, (size_t)T * tope * eI * 2);
     kl(act_qw_k, nb((long)T * tope * eI / 32, 8), 256, 0, g.st, (const bf16 *)g.eact, eI, T * tope, eI, g.xq3, g.xs3);
-    kl(exp_down_k, dim3(D / (8 * ED_CN), T * tope), 256, 0, g.st, g.xq3, g.xs3, D, eI, ew, xi, g.eo, xlo, xhi);
+    if (ord) kl(exp_down_k, dim3(np, D / (8 * ED_CN)), 256, 0, g.st, g.xq3, g.xs3, D, eI, ew, xi, g.eo, xlo, xhi, ord);
+    else kl(exp_down_k, dim3(D / (8 * ED_CN), np), 256, 0, g.st, g.xq3, g.xs3, D, eI, ew, xi, g.eo, xlo, xhi, ord);
     if (STORE && l < NL && CX_WORKERS && T * tope <= CX_DEC_MAX && T <= CX_DEC_TMAX) {
         kl(cx_wait_k, 1, 512, 0, g.st, g.cxj, (const cx_dev_t *)g.cxd, g.eo);
     } else if (STORE && l < NL && CX_WORKERS && CX_PREFILL && T * tope <= CX_MAX && T <= CX_TMAX) {

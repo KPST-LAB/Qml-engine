@@ -218,8 +218,9 @@ struct reader_t
             !turn(*t, "tool", &s->tool) || !str(*t, "generation", &s->generation) || !str(*t, "eog", &s->eog) ||
             !name(*t, "trim", k_trim, &s->trim) || !flag(*t, "system_opens_user", &s->system_opens_user))
             return false;
-        if (s->style == "pieces" && (s->user.head.empty() || s->assistant.head.empty() || s->eog.empty()))
-            return fail("turns: pieces need user and assistant heads and eog");
+        // an empty assistant head only after a user tail that closes the turn (Mistral: [/INST], then the answer)
+        if (s->style == "pieces" && (s->user.head.empty() || (s->assistant.head.empty() && s->user.tail.empty()) || s->eog.empty()))
+            return fail("turns: pieces need a user head, an assistant head (or a user tail) and eog");
         if (s->generation.empty())
             s->generation = s->assistant.head;
         s->system_text = "plain";

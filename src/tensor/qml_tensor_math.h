@@ -117,9 +117,9 @@ QML_TM_FN float glu_portable(uint32_t act, float alpha, float limit, float beta,
     if (act == 3)
         return tm_mul(tm_mul(tm_mul(beta, tanh_portable(tm_div(g, beta))), tm_div(1.0f, tm_add(1.0f, exp_portable(-g)))),
                       tm_mul(value_beta, tanh_portable(tm_div(u, value_beta))));
-    if (act == 4)                                                    // ReLU^2 of u (Amazon Ergo), no gate
-    {
-        const float t = fmaxf(u, 0.0f);
+    if (act == 4)                                                    // ReLU^2 of u (Amazon Ergo), no gate; limit > 0: of
+    {                                                                //   limit tanh(u / limit) (Mistral 5)
+        const float t = fmaxf(limit > 0.0f ? tm_mul(limit, tanh_portable(tm_div(u, limit))) : u, 0.0f);
         return tm_mul(t, t);
     }
     if (act == 2)

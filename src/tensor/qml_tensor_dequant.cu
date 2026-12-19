@@ -160,7 +160,8 @@ __global__ void dequant8_q8r_k(const uint8_t * src, size_t nb1, uint32_t groups,
 //------------------------------------------------------------
 //Func : quant_q8r_k
 //rows of F32 / F16 / BF16 values to QML_TENSOR_T_Q8_0R rows with the values of GGUF Q8_0 (the converter's quantize_q8_0: d =
-//max |x| / 127 stored as f16, codes round(x / d) of the fp32 d, half away from zero): one 32-value group per thread
+//max |x| / 127 stored as f16, codes round(x / d) of the fp32 d, half away from zero); rows of Q8_0 blocks moved as they are
+//(each block's codes and f16 d to their places: the same values): one 32-value group per thread
 //  in: T; src, nb1; groups — rows * k / 32; k32 — k / 32; k; dst, dnb1
 // out: dst
 //------------------------------------------------------------
@@ -170,6 +171,16 @@ __global__ void quant_q8r_k(const uint8_t * src, size_t nb1, uint32_t groups, ui
     for (uint32_t g = blockIdx.x * blockDim.x + threadIdx.x; g < groups; g += gridDim.x * blockDim.x)
     {
         const uint32_t r = g / k32, b = g - r * k32;
+        uint8_t * row = dst + QML_CAST(uint64_t, r) * dnb1;
+        if constexpr (T == QML_TENSOR_T_Q8_0)
+        {
+            const uint8_t * blk = src + QML_CAST(uint64_t, r) * nb1 + QML_CAST(size_t, b) * 34;   // f16 d, then 32 int8 codes
+#pragma unroll
+            for (int i = 0; i < 32; i++)
+                row[QML_CAST(size_t, b) * 32 + i] = blk[2 + i];
+            row[k + QML_CAST(size_t, b) * 2] = blk[0], row[k + QML_CAST(size_t, b) * 2 + 1] = blk[1];
+            continue;
+        }
         float v[32];
         decode32<T>(src + QML_CAST(uint64_t, r) * nb1 + QML_CAST(size_t, b) * 32 * fmt<T>::bb, 0, v);
         float am = 0.0f;
@@ -177,7 +188,6 @@ __global__ void quant_q8r_k(const uint8_t * src, size_t nb1, uint32_t groups, ui
         for (int i = 0; i < 32; i++)
             am = fmaxf(am, fabsf(v[i]));
         const float d = __fdiv_rn(am, 127.0f), id = d != 0.0f ? __fdiv_rn(1.0f, d) : 0.0f;
-        uint8_t * row = dst + QML_CAST(uint64_t, r) * dnb1;
         __align__(16) int8_t q[32];
 #pragma unroll
         for (int i = 0; i < 32; i++)
@@ -376,7 +386,7 @@ qml_tensor_status_t qml_tensor_quant_weight(int type, const void * src, size_t n
                                     cudaStream_t st)
 {
     if (!src || !dst || !k || k % 32 || out_type != QML_TENSOR_T_Q8_0R || dst_nb1 < QML_CAST(size_t, k) / 32 * 34 || dst_nb1 % 16 ||
-        QML_PTR_CAST(uintptr_t, dst) % 16 || (type != QML_TENSOR_T_F32 && type != QML_TENSOR_T_F16 && type != QML_TENSOR_T_BF16))
+        QML_PTR_CAST(uintptr_t, dst) % 16 || (type != QML_TENSOR_T_F32 && type != QML_TENSOR_T_F16 && type != QML_TENSOR_T_BF16 && type != QML_TENSOR_T_Q8_0))
         return QML_TENSOR_E_ARG;
     const uint64_t groups = n_rows * k / 32;
     if (!groups)
@@ -391,6 +401,8 @@ qml_tensor_status_t qml_tensor_quant_weight(int type, const void * src, size_t n
         quant_q8r_k<QML_TENSOR_T_F32><<<grid, 128, 0, st>>>(s, nb1, g, k32, k, d, dst_nb1);
     else if (type == QML_TENSOR_T_F16)
         quant_q8r_k<QML_TENSOR_T_F16><<<grid, 128, 0, st>>>(s, nb1, g, k32, k, d, dst_nb1);
+    else if (type == QML_TENSOR_T_Q8_0)
+        quant_q8r_k<QML_TENSOR_T_Q8_0><<<grid, 128, 0, st>>>(s, nb1, g, k32, k, d, dst_nb1);
     else
         quant_q8r_k<QML_TENSOR_T_BF16><<<grid, 128, 0, st>>>(s, nb1, g, k32, k, d, dst_nb1);
     return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;

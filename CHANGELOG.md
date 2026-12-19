@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Mistral 5 Flash Preview 422B** (`mistral5`, text) on two B200 or two H200: tekken tokenizer, gated delta product layers,
+  three-lane residual, latent MoE. Two B200 with `--image-dtype q8_0`: 9.7-9.9 ms/token for one user, 298 tokens/s for 8
+  users with `--batch-invariant off`. Not yet: the sparse-attention indexer, multi-token prediction, image input.
 - **RTX 3080 10 GB with 16 GB of host memory:** Qwen4-35B-A3B Q8_0 and UD-Q4_K_XL start with `--expert-host hybrid`;
   the experts that fit neither the GPU cache nor the host budget stay in the model file and are copied in as needed.
   UD-Q4_K_XL one user: 65.5 ms/token English, 40.3 ms/token Korean (SATA SSD). Qwen3-30B-A3B Q4_K_M: 48.4 / 25.7 ms/token.

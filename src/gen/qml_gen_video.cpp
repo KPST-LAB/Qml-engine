@@ -42,13 +42,16 @@ namespace
 constexpr uint32_t k_max_tokens = 21u * 30u * 52u;
 
 // MiniMax-H3: the release's canvas (16:9, short edge 768) at 124 frames (5.2 s) is the largest packed sequence the DiT's buffers
-// are made for: 37 latent frames of 24 x 42 patches, 2 x 207 audio latents, 1024 text tokens (more when the video leaves room, up to 8192); 24 fps, 5 .. 15 s
+// are made for: 37 latent frames of 24 x 42 patches, 2 x 207 audio latents, 2048 text tokens (more when the video leaves room, up to 8192); 24 fps, 5 .. 15 s
 constexpr uint32_t k_h3_w = 1344, k_h3_h = 768, k_h3_frames = 124, k_h3_fps = 24, k_h3_steps = 50;
 // with a step-distilled LoRA (transformer_lora.safetensors) and no transformer_lora.json: 9 grid points (8 passes)
 constexpr uint32_t k_h3_lora_steps = 9;
 // k_h3_text: the text rows a request is sized with; a longer prompt is taken when the video leaves room in k_h3_rows (up to the
 // DiT's 8192 text rows), checked once the prompt is encoded
-constexpr uint32_t k_h3_text = 1024, k_h3_text_max = 8192, k_h3_rows = 37u * 24u * 42u + 2u * 207u + k_h3_text;
+// k_h3_keys: room for both keyframes (first_frame / last_frame, one latent frame of rows each) at the largest size, so a video
+// that continues a shot is taken at the release's canvas
+constexpr uint32_t k_h3_keys = 2u * (768u / 32u) * (1344u / 32u);
+constexpr uint32_t k_h3_text = 2048, k_h3_text_max = 8192, k_h3_rows = 37u * 24u * 42u + 2u * 207u + k_h3_text + k_h3_keys;
 constexpr uint32_t k_h3_long = 243;     // frames at the largest size on a device of 100 GB or more (video_model.h3_rows)
 
 // the release's negative prompt (wan/configs/shared_config.py sample_neg_prompt)
@@ -177,7 +180,7 @@ std::string video_open(const std::string & dir, video_model ** out)
             {
                 uint32_t F = 0, na = 0;
                 h3_latents(k_h3_long, F, na);
-                v->h3_rows = F * (k_h3_h / 32) * (k_h3_w / 32) + 2 * na + k_h3_text, v->h3_frames = k_h3_long;
+                v->h3_rows = F * (k_h3_h / 32) * (k_h3_w / 32) + 2 * na + k_h3_text + k_h3_keys, v->h3_frames = k_h3_long;
             }
         }
         const std::string lora = exists(dir + "/transformer_lora.safetensors") ? dir + "/transformer_lora.safetensors" : "";

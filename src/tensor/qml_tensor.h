@@ -65,7 +65,8 @@ typedef struct
 typedef struct
 {
     uint32_t      Hk, Hv;       // key heads, value heads (Hv a multiple of Hk)
-    uint32_t      Sk, Sv;       // head dims (64 or 128, Sk = Sv; the chunked kernel needs 128)
+    uint32_t      Sk, Sv;       // head dims (64 or 128; Sk = Sv except on qml_tensor_gdn_recurrent: Mistral 5 keys 128, values 64;
+                                //   the chunked kernel needs 128 for both)
     uint32_t      head_map;     // key head of value head h: 0 = h % Hk (Qwen3.5), 1 = h / (Hv / Hk) (Qwen3-Next)
     uint32_t      n_slots;      // slots in the state pools
     uint32_t      n_all;        // token rows in the pass
@@ -423,6 +424,60 @@ QML_API qml_tensor_status_t qml_tensor_gated_rmsnorm(const float * o, const floa
                                      int gate, void * out, int out_type, cudaStream_t st);
 
 //------------------------------------------------------------
+//Func : qml_tensor_wide_read
+//Mistral 5's wide residual read: out[r] = sum_i f[i] s[r][i] over n streams of E values, and / or that RMS-normed by w
+//  in: s — [rows][n][E]; n (1 .. 8); E (<= 12288); rows; f — [n] device (NULL with n 1: the factor 1, a plain RMS norm); w — [E]
+//      (NULL without normed); eps; out, normed (out; either may be NULL)
+// out: QML_TENSOR_OK, QML_TENSOR_E_ARG, QML_TENSOR_E_CUDA
+//------------------------------------------------------------
+QML_API qml_tensor_status_t qml_tensor_wide_read(const float * s, uint32_t n, uint32_t E, uint32_t rows, const float * f, const float * w, float eps,
+                                                 float * out, float * normed, cudaStream_t st);
+
+//------------------------------------------------------------
+//Func : qml_tensor_wide_write
+//Mistral 5's wide residual write: s[r][i] = s[r][i] retain[i] + write[i] (u[r] + u2_scale u2[r]); with h every stream set to h[r]
+//(the embedding at the first block)
+//  in: s — [rows][n][E] (in / out); n; E; rows; retain, write — [n] device; u — [rows][E]; u2 — [rows][E] or NULL; u2_scale; h —
+//      [rows][E] or NULL; st
+// out: QML_TENSOR_OK, QML_TENSOR_E_ARG, QML_TENSOR_E_CUDA
+//------------------------------------------------------------
+QML_API qml_tensor_status_t qml_tensor_wide_write(float * s, uint32_t n, uint32_t E, uint32_t rows, const float * retain, const float * write,
+                                                  const float * u, const float * u2, float u2_scale, const float * h, cudaStream_t st);
+
+//------------------------------------------------------------
+//Func : qml_tensor_gdp_expand
+//Mistral 5's gated delta product as gated delta net rows (qml_tensor_gdn_recurrent): token t's j-th of `steps` keys, values
+//and betas at row t steps + j; q on the last step only, the decay on the first only (g = max(a_neg softplus(alpha + dt), floor),
+//beta = sigmoid(beta_in))
+//  in: x — [S] rows at stride x_ts of q [Hk][Sk] | k [Hk][steps][Sk] | v [Hv][steps][Sv] (after the conv; q / k L2-normed);
+//      S; Hk (= Hv), Sk, Hv, Sv, steps; alpha — [S][Hv] at a_ts; beta_in — [S][Hv][steps] at b_ts; a_neg (-exp(A_log)), dt —
+//      [Hv]; floor; q3, k3 — [S steps][Hk][Sk], v3 — [S steps][Hv][Sv], g3, b3 — [S steps][Hv] (out); st
+// out: QML_TENSOR_OK, QML_TENSOR_E_ARG, QML_TENSOR_E_CUDA
+//------------------------------------------------------------
+QML_API qml_tensor_status_t qml_tensor_gdp_expand(const float * x, uint64_t x_ts, uint32_t S, uint32_t Hk, uint32_t Sk, uint32_t Hv, uint32_t Sv,
+                                                  uint32_t steps, const float * alpha, uint64_t a_ts, const float * beta_in, uint64_t b_ts,
+                                                  const float * a_neg, const float * dt, float floor, float * q3, float * k3, float * v3, float * g3,
+                                                  float * b3, cudaStream_t st);
+
+//------------------------------------------------------------
+//Func : qml_tensor_gdp_gather
+//the gated delta product's output per token: the last step's row of each value head times silu(z), then RMS-normed over its
+//Sv values and times w (a weight per channel, [Hv Sv]): the gate before the norm
+//  in: o3 — [S steps][Hv][Sv]; S; steps; Hv; Sv (<= 1024); z — [S][Hv Sv] at z_ts; w; eps; out — [S][Hv Sv] (out); st
+// out: QML_TENSOR_OK, QML_TENSOR_E_ARG, QML_TENSOR_E_CUDA
+//------------------------------------------------------------
+QML_API qml_tensor_status_t qml_tensor_gdp_gather(const float * o3, uint32_t S, uint32_t steps, uint32_t Hv, uint32_t Sv, const float * z, uint64_t z_ts,
+                                                  const float * w, float eps, float * out, cudaStream_t st);
+
+//------------------------------------------------------------
+//Func : qml_tensor_relu2_clamp
+//x = relu(c tanh(x / c))^2 in place (Mistral 5's clamped squared ReLU)
+//  in: x; n; c (> 0); st
+// out: QML_TENSOR_OK, QML_TENSOR_E_ARG, QML_TENSOR_E_CUDA
+//------------------------------------------------------------
+QML_API qml_tensor_status_t qml_tensor_relu2_clamp(float * x, uint64_t n, float c, cudaStream_t st);
+
+//------------------------------------------------------------
 //Func : qml_tensor_gdn_gates
 //the decay and write gates of a gated delta net layer per (token, value head): g = softplus(alpha + dt_bias) * a (a =
 //-exp(A_log) as stored), beta = sigmoid(beta_in); as llama.cpp qwen35 builds them
@@ -750,7 +805,7 @@ QML_API qml_tensor_status_t qml_tensor_dequant_bf16(int type, const void * src, 
 //Func : qml_tensor_quant_weight
 //n_rows rows of k F32 / F16 / BF16 values to QML_TENSOR_T_Q8_0R rows with the values of GGUF Q8_0 (the converter's: d =
 //max |x| / 127 as f16, codes round(x / d) of the fp32 d): the rows a weight image made with QML_IMAGE_DTYPE=q8_0 would hold,
-//in the decode copy's order
+//in the decode copy's order; rows of Q8_0 blocks (such an image's) moved into that order as they are
 //  in: type; src, nb1 — rows nb1 bytes apart; n_rows; k (multiple of 32); out_type — QML_TENSOR_T_Q8_0R; dst, dst_nb1 — rows
 //      dst_nb1 bytes apart (16-byte aligned, at least k / 32 x 34); st
 // out: QML_TENSOR_OK, QML_TENSOR_E_ARG (a type or shape it does not take, nothing launched), QML_TENSOR_E_CUDA
@@ -1422,7 +1477,8 @@ typedef enum
 {
     QML_TENSOR_MOE_SOFTMAX = 0,            // softmax over all experts, top-k of the probabilities (qwen3moe)
     QML_TENSOR_MOE_SOFTMAX_SELECTED = 1,   // top-k of the logits, softmax over the selected (gpt-oss)
-    QML_TENSOR_MOE_SIGMOID = 2             // sigmoid per expert (deepseek)
+    QML_TENSOR_MOE_SIGMOID = 2,            // sigmoid per expert (deepseek)
+    QML_TENSOR_MOE_SIGMOID_LOGIT = 3       // sigmoid per expert, sel_bias added to the logits for the choice (Mistral 5; decode only)
 } qml_tensor_moe_gating_t;
 
 struct qml_device_i8_group_s;   // device/qml_device.h
@@ -1475,7 +1531,8 @@ typedef struct
     uint32_t      act;                                 // 0 SwiGLU; 1 gpt-oss: g = min(g, limit), u = clamp(u, +-limit),
     float         act_alpha, act_limit;                //   g / (1 + exp(-alpha g)) * (u + 1); 2 GELU (tanh form) of g times u (Gemma 4)
                                                        //   3 SiTU-GLU (Raon-1 mini, act_beta / act_value_beta)
-                                                       //   4 ReLU^2 of u, no gate (Amazon Ergo): the gate rows are not read
+                                                       //   4 ReLU^2 of u, no gate (Amazon Ergo): the gate rows are not read;
+                                                       //   with act_limit > 0 ReLU^2 of act_limit tanh(u / act_limit) (Mistral 5)
                                                        //   (gate may be up) and the cache holds no gate rows
     // the expert-major path's matmuls as the device set's grouped int8 matmuls (device qml_device_i8_group_t)
     // where they take the types (SwiGLU, no biases), or NULL: the decode kernels
