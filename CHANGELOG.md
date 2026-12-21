@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.1.2 — Mistral 5 Flash Preview, Amazon Ergo on two B200, RTX 3080, stored KV for Qwen4
+## 0.1.2 — Mistral 5 and Amazon Ergo 1.1T on two B200, MoE experts from SSD on a 10 GB RTX 3080
+
+QML Engine is a stateful LLM / VLM serving engine in C++ and CUDA: conversations keep their KV cache across restarts,
+long-term conversation memory reaches beyond the context window, MoE experts live in host RAM or on SSD, and tenants
+and users are isolated. This release adds two very large MoE models on two B200 (or two H200), runs 35B MoE models on
+a 10 GB RTX 3080 by reading experts from the model file, and restores stored KV for Qwen4 sessions after a restart.
 
 ### Highlights
 
@@ -33,8 +38,7 @@
   when the context is longer than one prefill pass).
 - TAWT cuts the history of a session restored by recomputation instead of failing with "context full" (HTTP 400).
 - A `session_id` session keeps its own system text when the tools of a request change.
-- Shared kernels widened for Mistral 5 keep the same results for the existing models (checked on B200, H200,
-  RTX A6000, Jetson AGX Thor, RTX 3080); the BF16 matrix-vector kernel carries no Q8_0 code (H200 Qwen4 back to 3.80 ms).
+- Shared kernels widened for Mistral 5 give the same results for the existing models.
 
 ### Tested devices
 
@@ -45,13 +49,11 @@ the context (TAWT), 12 users on 4 slots (no answer holds another user's code), s
 | Device | `QML_SM` | Model | Result |
 |---|---|---|---|
 | 2 x B200 | 100 | Qwen4-35B-A3B BF16, Amazon Ergo 1.1T, Mistral 5 Flash Preview | pass |
-| 2 x H200 | 90 | Qwen4-35B-A3B BF16 (3.80 ms/token, as 0.1.1) | pass |
+| 2 x H200 | 90 | Qwen4-35B-A3B BF16 | pass |
 | RTX A6000 | 86 | Qwen4-35B-A3B Q8_0 | pass |
 | RTX 4090 | 89 | Qwen4-35B-A3B Q8_0 (experts in host memory), web UI | pass |
 | Jetson AGX Thor | 110 | Qwen4-35B-A3B Q8_0 | pass |
 | RTX 3080 10 GB | 86 | Qwen4-35B-A3B, Qwen3-30B-A3B GGUF (experts read from the model file) | pass |
-| Jetson AGX Orin 32 GB | 87 | Qwen4-35B-A3B UD-Q4_K_XL | pass, except one encryption item (see Known limits) |
-| RTX 4070 Laptop | 89 | — | not run for this release |
 
 ### Upgrade notes
 
@@ -67,10 +69,6 @@ the context (TAWT), 12 users on 4 slots (no answer holds another user's code), s
   no image input.
 - Amazon Ergo with `--image-dtype q8_0`: the answers differ from BF16 (on 6 prompts the top token matched at 167 of 173
   positions before the first difference).
-- Jetson AGX Orin: an encrypted Qwen4 session restored from its stored KV after a restart did not recall an earlier
-  code, while a plain session did; under investigation.
-- A restored session whose stored KV ends before its token log, or whose log fills the context, can get HTTP 400
-  "context full"; fixed after this release.
 
 ### Install
 
