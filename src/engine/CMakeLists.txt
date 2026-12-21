@@ -35,6 +35,7 @@ add_library(qml_engine_obj OBJECT
     kvsched/qml_kv_pool.cpp
     kvsched/qml_kv_tier.cpp
     exec/qml_exec.cpp
+    dflash2/qml_dflash2.cu
     interop/qml_qsf.cpp
     interop/qml_interop.cpp
     collab/qml_collab.cpp

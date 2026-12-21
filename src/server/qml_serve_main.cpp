@@ -121,6 +121,7 @@ const opt_t k_opts[] = {
     {"--kv-dtype", "f16|int8", "f16", OPER, "K and V rows on the GPU: f16; int8 = one byte per value + a scale per head (about 0.56 of the KV memory; values differ slightly from f16, so check the answers of the model in use). int8: sm90 GPUs, models of head width 128 with at most 8 KV heads and plain attention layers, with --batch-invariant off and --kv-store raw (other models and devices are refused at start)", "f16"},
     {"--restore-cost", "on|off", "on", OPER, "a restore that would read stored KV slower than the measured prefill computes the session from the token log instead", "on"},
     {"--restore-min-ms", "N", "150", OPER, "no stored KV for a session the measured prefill computes within N ms, 0 = every session keeps its KV", "150"},
+    {"--store-budget-mb", "N", "0", OPER, "stored session KV in the store at most N MiB (the store's blob budget): past it the KV of the sessions used least recently and not in use is removed, their token log, archive and keys kept; such a session's next turn computes it again from its log; 0 = no limit (0..67108864)", "204800"},
     {"--window", "N", "at --ctx and when KV memory runs short", OPER, "TAWT: archive past N tokens, 0 = off", "8192"},
     {"--tawt-keep", "N", "0 (half the window)", OPER, "TAWT: tokens kept in the context after archiving", "0"},
     {"--tawt-repair-first", "0|1", "1", OPER, "TAWT: repair the context before the turn", "1"},
@@ -132,7 +133,8 @@ const opt_t k_opts[] = {
     {"--rig-long-turn", "skip|part|whole", "skip", OPER, "RIG: a recalled turn longer than --rig-budget: left out; its budget-sized part that shares the most with the question; or whole when the window has room", "part"},
     {"--rig-trigger", "TEXT", "every turn", REPRO, "RIG: search only turns containing TEXT (case-sensitive; a session RIG policy wins)", "recall"},
     {"--rig-cache-mb", "N", "1024", OPER, "RIG vectors kept in memory", "1024"},
-    {"--mtp-tokens", "N", "0", OPER, "tokens the model's own MTP layer proposes per decode step (0 = off; 1: Qwen4; 5: DeepSeek-V4.1 DSpark drafts, with --expert-store and --gpus 2, one greedy request at a time)", "0"},
+    {"--mtp-tokens", "N", "0", OPER, "tokens the model's own MTP layer proposes per decode step (0 = off; 1: Qwen4; 5: DeepSeek-V4.1 DSpark drafts, with --expert-store and --gpus 2, one greedy request at a time); with --draft-model: the drafter's proposals a step (2 .. 15)", "0"},
+    {"--draft-model", "FILE", "", OPER, "a DFlash-2 drafter GGUF (arch dflash) beside the model (Muse Glimmer 1.5 GGUF: dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf); with --mtp-tokens N a greedy request checks N proposed tokens a step in one pass (the greedy ids of that pass: where two logits nearly tie, 0.03 on RTX 4090 Muse Glimmer, the pick can differ from the step-by-step decode)", ""},
     {"--warm-up", "on|off", "off", OPER, "on: before the server takes requests, two requests that store nothing (about 1,200 and 40 tokens, two tokens generated each) load the GPU kernels and make the plans the first requests would otherwise wait for (RTX 4090 Qwen3.5-35B-A3B: first request after start 496 -> about 100 ms; the start takes that much longer)", "off"},
     {"--expert-host", "on|off|lend|hybrid", "off", OPER, "the experts of the MoE layers in pinned host memory and a GPU cache of the experts used last in the device memory left after the KV pool: a MoE model larger than the GPU runs (same answers; decode speed then follows the cache hits and PCIe); lend: the same, and the prefill buffers (of --prefill-batch rows) live in that cache's memory, which a prefill pass borrows and the next decode step takes back; hybrid: as on within one host memory budget (the smaller of the container's limit and the memory available at the start, less min(48 GiB, a quarter of the machine's)): the n-gram tables (Qwen4) in pinned host memory when they and the experts fit it, else their rows read from the model file into a 1 GiB row cache, the file's pages let go after each read, the experts in pinned host memory while they fit the rest, else GPU / RAM tiers (same answers; not with --ple-host)", "off"},
     {"--expert-host-cpu", "N", "0", OPER, "with --expert-host: N CPU threads (on the GPU's NUMA node) compute the experts the GPU cache lacks where they are in host memory, and a decode step copies at most two of them a layer into the cache (only activations cross PCIe; answers nearly the same: the CPU's sums follow the GPU's order, its exp / tanh may differ in the last bit); 0 = off", "22"},
@@ -294,6 +296,7 @@ int main(int argc, char ** argv)
     std::string kv_dtype = "f16";                             // K and V rows on the GPU
     std::string restore_cost = "on";
     int restore_min_ms = 150;
+    int store_budget_mb = 0;                       // --store-budget-mb: qml_store_params_t.blob_budget_bytes in MiB
     std::string rig_same_text = "skip";
     std::string rig_blocks = "turn", rig_filter = "on", rig_select = "fused", rig_decide, rig_segments = "off", rig_entities = "off", rig_live_fact = "off", knowledge_query = "history", batch_invariant = "on";
     int file_inline_tokens = 4096;
@@ -308,6 +311,7 @@ int main(int argc, char ** argv)
     int gpus = 1;                                             // --gpus N
     int expert_peer = 0;                                      // --expert-peer on|off
     std::string expert_store, engram;                         // --expert-store PATH, --engram PATH (DeepSeek-V4.1)
+    std::string draft_model;                                  // --draft-model FILE (DFlash-2 drafter)
     bool warm_up = false;                                     // --warm-up
     int kv_wait_ms = 30000;
     int weight_cache_mb = 0;
@@ -365,6 +369,7 @@ int main(int argc, char ** argv)
         }
         else if (a == "--restore-cost") restore_cost = v;
         else if (a == "--restore-min-ms") restore_min_ms = atoi(v);
+        else if (a == "--store-budget-mb") { if (!whole(v, 0, 67108864, &store_budget_mb)) return refuse(std::string("--store-budget-mb: a whole number in 0..67108864, not ") + v); }
         else if (a == "--window") window = atoi(v);
         else if (a == "--tawt-keep") keep = atoi(v);
         else if (a == "--tawt-repair-first") { if (!whole(v, 0, 1, &repair_first)) return refuse(std::string("--tawt-repair-first: a whole number in 0..1, not ") + v); }
@@ -424,7 +429,7 @@ int main(int argc, char ** argv)
                 return refuse(std::string("--video-fps: a number in 0.1..30, not ") + v);
         }
         else if (a == "--graph-cache") { if (!whole(v, 1, 4096, &graph_cache)) return refuse(std::string("--graph-cache: a whole number in 1..4096, not ") + v); }
-        else if (a == "--mtp-tokens") { if (!whole(v, 0, 5, &mtp_tokens)) return refuse(std::string("--mtp-tokens: 0 .. 5, not ") + v); }
+        else if (a == "--mtp-tokens") { if (!whole(v, 0, 15, &mtp_tokens)) return refuse(std::string("--mtp-tokens: 0 .. 15, not ") + v); }
         else if (a == "--ple-host")
         {
             if (strcmp(v, "on") && strcmp(v, "off") && strcmp(v, "file"))
@@ -444,6 +449,7 @@ int main(int argc, char ** argv)
             expert_host = !strcmp(v, "on") ? 1 : !strcmp(v, "lend") ? 2 : !strcmp(v, "hybrid") ? 3 : 0;
         }
         else if (a == "--expert-store") expert_store = v;
+        else if (a == "--draft-model") draft_model = v;
         else if (a == "--engram") engram = v;
         else if (a == "--expert-peer")
         {
@@ -522,8 +528,10 @@ int main(int argc, char ** argv)
         return refuse("--expert-peer needs --expert-host on (or lend) and --gpus 2 or more");
     if (gpus > 2 && !expert_store.empty())
         return refuse("--gpus with --expert-store: DeepSeek-V4.1's own executor runs on one GPU or two (tensor parallel)");
-    if (mtp_tokens > 1 && (expert_store.empty() || mtp_tokens != 5 || gpus != 2))
-        return refuse("--mtp-tokens above 1: DeepSeek-V4.1 DSpark (5) with --expert-store and --gpus 2");
+    if (mtp_tokens > 1 && draft_model.empty() && (expert_store.empty() || mtp_tokens != 5 || gpus != 2))
+        return refuse("--mtp-tokens above 1: DeepSeek-V4.1 DSpark (5) with --expert-store and --gpus 2, or a --draft-model");
+    if (!draft_model.empty() && (mtp_tokens < 2 || gpus > 1 || !expert_store.empty()))
+        return refuse("--draft-model: with --mtp-tokens 2 .. 15, one GPU, no --expert-store");
     if (gpus > 1 && expert_store_cpu)
         return refuse("--expert-store-cpu: not with --gpus 2 (every expert is on the GPUs)");
     if (!image_dir.empty() && !video_model_dir(model))
@@ -597,6 +605,7 @@ int main(int argc, char ** argv)
     }
     ep.restore_cost = restore_cost == "on" ? 1 : 0;
     ep.restore_min_ms = QML_CAST(uint32_t, restore_min_ms);
+    ep.store.blob_budget_bytes = QML_CAST(uint64_t, store_budget_mb) << 20;   // 0 = no limit (the store's default)
     // TAWT on by default: the history is archived when a turn would pass the context (the model's trained
     // length unless --ctx) or when the KV pool cannot hold it, so a long chat keeps going; --window 0 turns it off
     ep.restore_window = window < 0 ? UINT32_MAX : QML_CAST(uint32_t, window);
@@ -637,6 +646,7 @@ int main(int argc, char ** argv)
     ep.n_gpus = QML_CAST(uint32_t, gpus);
     ep.expert_peer = QML_CAST(uint8_t, expert_peer);
     ep.expert_store = expert_store.empty() ? nullptr : expert_store.c_str();
+    ep.draft_model = draft_model.empty() ? nullptr : draft_model.c_str();
     ep.engram_path = engram.empty() ? nullptr : engram.c_str();
     ep.kv_wait_ms = QML_CAST(uint32_t, kv_wait_ms);
     ep.weight_cache_mb = QML_CAST(uint32_t, weight_cache_mb);

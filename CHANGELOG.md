@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Meta Muse Glimmer 1.5 30B** (`muse_glimmer`, text): HF safetensors (BF16) and Meta's INT4 GGUF. H200 BF16: the same
+  tokens as transformers on 4 prompts. RTX 4090 INT4 GGUF: the same text as llama.cpp, 17.84 ms/token (llama.cpp 18.24).
+- **DFlash-2 drafter** (`--draft-model FILE` with `--mtp-tokens 2` .. `15`): Muse Glimmer's drafter proposes tokens that
+  the model checks in one pass; RTX 4090 6.52 ms/token (153 tokens/s), mean of 4 prompts.
+- **Mistral 5 Flash Preview on two H200:** 14.8 -> 10.1 ms/token for one user, 8 users 47.0 -> 25.0 ms a step, the same
+  bits for one user (the MXFP4 experts' dot products without decoding the signs, expert routing a warp per expert group).
+- **`--store-budget-mb N`:** the stored KV of all sessions at most N MiB; the least recently used idle sessions lose their
+  KV first and are computed again from their token log at their next turn. Default `0` = no limit.
+- **Fixes:** a restored session whose stored KV ends before its log, or whose log fills the window, no longer gets HTTP 400:
+  the remaining rows are computed first (or the log alone is cut) and TAWT archives the front as usual.
+
 ## 0.1.2 — Mistral 5 and Amazon Ergo 1.1T on two B200, MoE experts from SSD on a 10 GB RTX 3080
 
 QML Engine is a stateful LLM / VLM serving engine in C++ and CUDA: conversations keep their KV cache across restarts,

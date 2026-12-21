@@ -1472,10 +1472,19 @@ qml_tensor_status_t qml_attention_run(const qml_attention_t * p, const qml_tenso
     atab_t tab = make_tab(seqs, n_seqs, rw / G);
     const uint32_t n_split = maxpos / SPLIT + 1;
     size_t need = ws_need(p, seqs, n_seqs, rw);
-    int dev = 0, sms = 0, smem_max = 0;
+    int dev = 0, sms = 0, smem_max = 0, major = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     cudaDeviceGetAttribute(&smem_max, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    // compute capability 8.x, D 128: a short call whose 64-row tiles fill under half the SMs takes 16-row tiles (the same bits;
+    // RTX 4090 Muse Glimmer, 16 rows x 16 query heads a KV head: 18 -> 13 us a layer)
+    if (!rws && major == 8 && p->D == 128 && rw == ROWS && QML_CAST(uint64_t, tab.tile0[n_seqs]) * p->HKV * 2 < QML_CAST(uint64_t, sms))
+    {
+        rw = 16;
+        tab = make_tab(seqs, n_seqs, rw / G);
+        need = ws_need(p, seqs, n_seqs, rw);
+    }
     bool split = n_split > 1 && n_split <= SPLIT_MAX && QML_CAST(uint64_t, tab.tile0[n_seqs]) * p->HKV < QML_CAST(uint64_t, sms) && ws && ws_bytes >= need;
     const char * way = qml_env_get(QML_ENV_NK_ATTN_WAY);
     if (way && !strcmp(way, "block"))

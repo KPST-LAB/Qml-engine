@@ -20,6 +20,8 @@
 #include "device/sm89/qml_device_sm89.h"
 #include "tensor/qml_tensor_decode.cuh"
 
+#include <algorithm>
+
 namespace
 {
 constexpr int k_wm = 64;      // weight rows of a block
@@ -39,6 +41,7 @@ struct g89_t
     float *         out;
     size_t          out_ld;
     uint32_t        rows;                       // input rows (nu NULL)
+    uint64_t        part_stride;                // K in gridDim.z parts: part z writes out + z * part_stride (0: one part)
 };
 
 //------------------------------------------------------------
@@ -121,14 +124,20 @@ __device__ __forceinline__ float small_float(int v)
 //------------------------------------------------------------
 //Func : i8g_k
 //one (64-row tile, group) of the grouped matmul (see the file comment)
-//  in: T, NP templates (NP: input rows of a chunk, 16 / 32 / 64); p
+//  in: T, NP templates (NP: input rows of a chunk, 16 / 32 / 64), ST (K in parts: Q4_K staged, two blocks an SM); p
 // out: none
 //------------------------------------------------------------
-template <int T, int NP> __global__ void __launch_bounds__(256, 2) i8g_k(const g89_t p)
+template <int T, int NP, bool ST = false> __global__ void __launch_bounds__(256, NP == 16 && !ST ? 4 : 2) i8g_k(const g89_t p)
 {
     constexpr bool H16 = h16_of<T>();
     constexpr uint32_t bb = fmt<T>::bb, bv = fmt<T>::bv, SB = 256 / bv * bb;   // bytes of 256 values of a row
     constexpr int NW = NP / 2, NT = NW / 8;                                       // input rows of a warp; its 8-row tiles
+    // short passes of Q4_K in K parts (ST; 16-byte aligned rows and steps; Q5_K's two buffers do not fit 48 KB; alone, two blocks
+    // an SM made 8-row passes slower, 25.6 -> 27.3 ms on RTX 4090 Muse Glimmer): the tile's weight bytes of the
+    // next step copied into shared memory (cp.async, two buffers) while this step is decoded from the other, instead of the L1
+    // prefetch (the same values)
+    constexpr bool STAGE = ST && NP == 16 && T == QML_TENSOR_T_Q4_K && SB % 16 == 0;
+    __shared__ __align__(16) uint8_t wsm[STAGE ? 2 * k_wm * SB : 16];
     __shared__ __align__(16) uint8_t as[k_wm * k_sp];
     __shared__ __align__(16) uint8_t xs[NP * k_sp];
     __shared__ float wa[k_wm * 8], wb[k_wm * 8];
@@ -146,7 +155,10 @@ template <int T, int NP> __global__ void __launch_bounds__(256, 2) i8g_k(const g
 #pragma unroll
     for (int j = 0; j < NT; j++)
         acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
-    const int nks = QML_CAST(int, p.K / 256);
+    // the K steps of this block's part (gridDim.z parts, consecutive ranges)
+    const int nks_all = QML_CAST(int, p.K / 256), per = (nks_all + QML_CAST(int, gridDim.z) - 1) / QML_CAST(int, gridDim.z);
+    const int ks0 = QML_CAST(int, blockIdx.z) * per, nks = min(nks_all, ks0 + per);
+    float * const pout = p.out + QML_CAST(uint64_t, blockIdx.z) * p.part_stride;
     // this thread's two (row, group) tasks: rows rr0 and rr0 + 32, group g; the lines of a row's next step prefetched into
     // L1 by its groups' threads (line g of the step's bytes)
     const int rr0 = t >> 3, g0 = t & 7;
@@ -156,10 +168,24 @@ template <int T, int NP> __global__ void __launch_bounds__(256, 2) i8g_k(const g
             if (QML_CAST(uint32_t, g0) * 128 < SB + 127)
                 asm volatile("prefetch.global.L1 [%0];\n" ::"l"(wbase + QML_CAST(uint64_t, rr0 + 32 * it) * p.w_nb1 + QML_CAST(uint64_t, ks) * SB + g0 * 128));
     };
-    prefetch(0);
-    for (int ks = 0; ks < nks; ks++)
+    // STAGE: the tile's bytes of step ks into buffer b
+    const auto stage = [&](int ks, int b) {
+        for (int i = t; i < k_wm * QML_CAST(int, SB / 16); i += 256)
+        {
+            const int r = i / QML_CAST(int, SB / 16), c = i % QML_CAST(int, SB / 16);
+            cp16(wsm + (b * k_wm + r) * SB + c * 16, wbase + QML_CAST(uint64_t, r) * p.w_nb1 + QML_CAST(uint64_t, ks) * SB + c * 16, 16u);
+        }
+    };
+    if constexpr (STAGE)
     {
-        if (ks + 1 < nks)
+        stage(ks0, 0);
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
+    else
+        prefetch(ks0);
+    for (int ks = ks0; ks < nks; ks++)
+    {
+        if (!STAGE && ks + 1 < nks)
             prefetch(ks + 1);
         // the chunk's input rows, their scales and group sums (rows past the group: zeros)
         for (int i = t; i < NP * 16; i += 256)
@@ -179,13 +205,26 @@ template <int T, int NP> __global__ void __launch_bounds__(256, 2) i8g_k(const g
                 cp16(xd + r * 8 + c * 4, p.xd + at, ok ? 16u : 0u);
         }
         asm volatile("cp.async.commit_group;\n" ::);
+        if constexpr (STAGE)
+        {
+            // the next step's bytes in flight, this step's (and the inputs) waited for
+            if (ks + 1 < nks)
+                stage(ks + 1, (ks + 1 - ks0) & 1);
+            asm volatile("cp.async.commit_group;\n" ::);
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            __syncthreads();
+        }
         // the tile's 64 rows x 8 groups decoded, two per thread
 #pragma unroll
         for (int it = 0; it < 2; it++)
         {
             const int rr = rr0 + 32 * it, g = g0;
             const uint32_t k0 = QML_CAST(uint32_t, g) * 32;
-            const gw_t gw = gdec<T, true>(wbase + QML_CAST(uint64_t, rr) * p.w_nb1 + QML_CAST(uint64_t, ks) * SB + (k0 / bv) * bb, k0 % bv);
+            gw_t gw;
+            if constexpr (STAGE)
+                gw = gdec<T, false>(wsm + (((ks - ks0) & 1) * k_wm + rr) * SB + (k0 / bv) * bb, k0 % bv);
+            else
+                gw = gdec<T, true>(wbase + QML_CAST(uint64_t, rr) * p.w_nb1 + QML_CAST(uint64_t, ks) * SB + (k0 / bv) * bb, k0 % bv);
             uint4 * row = QML_PTR_CAST(uint4 *, as + rr * k_sp + g * 32);
             row[0] = make_uint4(gw.c[0], gw.c[1], gw.c[2], gw.c[3]);
             row[1] = make_uint4(gw.c[4], gw.c[5], gw.c[6], gw.c[7]);
@@ -195,7 +234,8 @@ template <int T, int NP> __global__ void __launch_bounds__(256, 2) i8g_k(const g
             else
                 wb[rr * 8 + g] = gw.b;
         }
-        asm volatile("cp.async.wait_all;\n" ::: "memory");
+        if constexpr (!STAGE)
+            asm volatile("cp.async.wait_all;\n" ::: "memory");
         __syncthreads();
         const int ra = wm * 16 + (lane >> 2);
         // the warp's 8-row tiles that hold rows of the group (0: the warp only waits at the barriers)
@@ -259,8 +299,84 @@ template <int T, int NP> __global__ void __launch_bounds__(256, 2) i8g_k(const g
         {
             const int c = wn * NW + j * 8 + 2 * (lane & 3) + (i & 1), row = o0 + wm * 16 + (lane >> 2) + ((i & 2) ? 8 : 0);
             if (c < tv)
-                p.out[QML_CAST(size_t, p.out_row ? __ldcg(p.out_row + t0 + c) : t0 + c) * p.out_ld + QML_CAST(size_t, row)] = acc[j][i];
+                pout[QML_CAST(size_t, p.out_row ? __ldcg(p.out_row + t0 + c) : t0 + c) * p.out_ld + QML_CAST(size_t, row)] = acc[j][i];
         }
+}
+
+//------------------------------------------------------------
+//Func : part_sum_k
+//out[t][r] = the parts' sums ws[z][t][r] added in part order
+//------------------------------------------------------------
+__global__ void part_sum_k(const float * ws, uint32_t parts, uint32_t T, uint32_t n, float * out, size_t out_ld)
+{
+    const size_t all = QML_CAST(size_t, T) * n;
+    for (size_t i = QML_CAST(size_t, blockIdx.x) * blockDim.x + threadIdx.x; i < all; i += QML_CAST(size_t, gridDim.x) * blockDim.x)
+    {
+        float s = ws[i];
+        for (uint32_t z = 1; z < parts; z++)
+            s = __fadd_rn(s, ws[z * all + i]);
+        out[(i / n) * out_ld + i % n] = s;
+    }
+}
+
+//------------------------------------------------------------
+//Func : parts_of
+//parts of K for a short pass's tiles: the count (1 .. 32, a divisor-friendly split of the K steps) whose blocks fill the SMs
+//most evenly (blocks / (SMs x the most blocks an SM runs)); the fewest parts among equals
+//  in: tiles; steps — K / 256
+// out: parts
+//------------------------------------------------------------
+uint32_t parts_of(uint32_t tiles, uint32_t steps)
+{
+    static const uint32_t sms = [] {
+        int dev = 0, n = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        return QML_CAST(uint32_t, n > 0 ? n : 1);
+    }();
+    uint32_t best = 1;
+    double be = 0.0;
+    for (uint32_t s = 1; s <= 32 && s <= steps; s++)
+    {
+        if ((steps + s - 1) / s * (s - 1) >= steps)
+            continue;                                                     // an empty last part
+        const uint32_t units = tiles * s, per = (units + sms - 1) / sms;
+        const double e = QML_CAST(double, units) / (QML_CAST(double, sms) * per);
+        if (e > be + 0.02)
+            be = e, best = s;
+    }
+    return best;
+}
+
+//------------------------------------------------------------
+//Func : part_ws
+//the device's workspace for the parts' sums, grown to n floats (not while the stream is captured: NULL then)
+//  in: n; st
+// out: workspace, or NULL
+//------------------------------------------------------------
+float * part_ws(size_t n, cudaStream_t st)
+{
+    static float * ws[16] = {};
+    static size_t have[16] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16)
+        return nullptr;
+    if (have[dev] >= n)
+        return ws[dev];
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone)
+        return nullptr;
+    cudaStreamSynchronize(st);
+    cudaFree(ws[dev]);
+    ws[dev] = nullptr, have[dev] = 0;
+    if (cudaMalloc(&ws[dev], n * sizeof(float)) != cudaSuccess)
+    {
+        cudaGetLastError();
+        return nullptr;
+    }
+    have[dev] = n;
+    return ws[dev];
 }
 
 //------------------------------------------------------------
@@ -271,7 +387,7 @@ template <int T, int NP> __global__ void __launch_bounds__(256, 2) i8g_k(const g
 //------------------------------------------------------------
 template <int T> qml_tensor_status_t group_launch(const qml_device_i8_group_t * g, cudaStream_t st)
 {
-    const g89_t p{ QML_PTR_CAST(const uint8_t *, g->w), g->w_nb1, g->n_rows, g->K, g->xq, g->xd, g->xs, g->nu, g->eu, g->eo, g->out_row, g->out, g->out_ld, g->rows };
+    const g89_t p{ QML_PTR_CAST(const uint8_t *, g->w), g->w_nb1, g->n_rows, g->K, g->xq, g->xd, g->xs, g->nu, g->eu, g->eo, g->out_row, g->out, g->out_ld, g->rows, 0 };
     const dim3 grid(g->n_rows / k_wm, g->max_groups, 1);
     if (g->max_rows <= 16)
         i8g_k<T, 16><<<grid, 256, 0, st>>>(p);
@@ -289,8 +405,22 @@ template <int T> qml_tensor_status_t group_launch(const qml_device_i8_group_t * 
 //------------------------------------------------------------
 template <int T> qml_tensor_status_t gemm_launch(const qml_device_i8_gemm_t * g, cudaStream_t st)
 {
-    const g89_t p{ QML_PTR_CAST(const uint8_t *, g->w), g->w_nb1, g->n_rows, g->K, g->xq, g->xd, g->xs, nullptr, nullptr, nullptr, nullptr, g->out, g->out_ld, g->T };
+    g89_t p{ QML_PTR_CAST(const uint8_t *, g->w), g->w_nb1, g->n_rows, g->K, g->xq, g->xd, g->xs, nullptr, nullptr, nullptr, nullptr, g->out, g->out_ld, g->T, 0 };
     const unsigned tiles = g->n_rows / k_wm;
+    const uint32_t parts = g->split && g->T <= 16 ? parts_of(tiles, g->K / 256) : 1u;
+    if (parts > 1)
+    {
+        // K in parts: each part's sums into the workspace, then added in part order into out
+        float * ws = part_ws(QML_CAST(size_t, parts) * g->T * g->n_rows, st);
+        if (ws)
+        {
+            p.out = ws, p.out_ld = g->n_rows, p.part_stride = QML_CAST(uint64_t, g->T) * g->n_rows;
+            i8g_k<T, 16, true><<<dim3(tiles, 1, parts), 256, 0, st>>>(p);
+            const size_t n = QML_CAST(size_t, g->T) * g->n_rows;
+            part_sum_k<<<QML_CAST(unsigned, std::min<size_t>(4096, (n + 255) / 256)), 256, 0, st>>>(ws, parts, g->T, g->n_rows, g->out, g->out_ld);
+            return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
+        }
+    }
     if (g->T <= 16)
         i8g_k<T, 16><<<dim3(tiles, 1), 256, 0, st>>>(p);
     else if (g->T <= 32)

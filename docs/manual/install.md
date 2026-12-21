@@ -777,6 +777,7 @@ ctx 32768; the device and its options in [devices.md](devices.md)):
 | `--kv-store raw\|int8` | `raw` | stored session KV: `raw` restores bit-identical; `int8` is about half the bytes, restored values differ slightly |
 | `--restore-cost on\|off` | `on` | a session is recomputed from its token log when that is faster than reading its stored KV |
 | `--restore-min-ms N` | `150` | no stored KV for a session whose prefill takes at most N ms; `0` = every session keeps its KV |
+| `--store-budget-mb N` | `0` | stored session KV at most N MiB: past it the KV of sessions used least recently (none in use) is removed, their token log, archive and keys kept; their next turn is computed again from the log; `0` = no limit |
 | `--window N` | at `--ctx` and when KV memory runs short | archive the front of the history past N tokens; `0` = off |
 | `--tawt-keep N` | `0` (half the window) | tokens kept in the context after archiving |
 | `--tawt-repair-first 0\|1` | `1` | repair the context before the turn |
@@ -814,7 +815,8 @@ Tool server configuration and tool policies: [tools.md](tools.md).
 | `--system TEXT` | none | system text of sessions whose requests bring none (up to 1023 bytes) |
 | `--image-model DIR`, `--music-model DIR` | none | on a video model's server: picture and music models beside it ([generation.md](generation.md)) |
 | `--date-line on\|off` | `on` | today's date in the system text of models whose template has none |
-| `--mtp-tokens N` | `0` | tokens the model's own multi-token prediction layer proposes per decode step (`0` or `1`; `5`: DeepSeek-V4.1 DSpark drafts with `--expert-store` and `--gpus 2`, see [multi-gpu.md](multi-gpu.md) 4) |
+| `--mtp-tokens N` | `0` | tokens the model's own multi-token prediction layer proposes per decode step (`0` or `1`; `5`: DeepSeek-V4.1 DSpark drafts with `--expert-store` and `--gpus 2`, see [multi-gpu.md](multi-gpu.md) 4; `2` .. `15` with `--draft-model`) |
+| `--draft-model FILE` | none | a separate drafter GGUF beside the model (DFlash-2, arch `dflash`: Muse Glimmer 1.5's `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`); with `--mtp-tokens N` a temperature-0 request checks the drafter's N tokens in one pass a step. One GPU, no `--expert-store`. Where two logits are nearly equal the pass may pick another token than one-token decode |
 | `--block-char-china on\|off\|auto` | `off` | keep Han ideographs and kana out of answers (`auto`: unless the question uses them) |
 | `--block-char-other on\|off\|auto` | `off` | keep letters of other scripts (Cyrillic, Arabic, Thai, ...) out of answers |
 | `--image-gen on\|off` | `off` | the tool `image__create` makes pictures on the model's own generation layers (models that have them) |

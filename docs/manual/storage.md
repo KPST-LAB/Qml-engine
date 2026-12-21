@@ -87,6 +87,7 @@ attention layers, `--batch-invariant off` and `--kv-store raw`. Other combinatio
 |---|---|---|
 | `--restore-cost on\|off` | `on` | When reading the stored KV would be slower than the measured prefill, the session is computed from the token log instead |
 | `--restore-min-ms N` | `150` | A session the measured prefill computes within N ms keeps no KV in the store (only its token log). `0`: every session keeps its KV |
+| `--store-budget-mb N` | `0` | The stored KV of all sessions together at most N MiB (section 6). `0`: no limit |
 
 - A different model with the same tokenizer: stored KV does not match and is not used. Sessions are computed again from
   their token logs.
@@ -108,6 +109,14 @@ attention layers, `--batch-invariant off` and `--kv-store raw`. Other combinatio
 
 - When the KV store is full, the KV chains of idle sessions are evicted first, least recently used first. Evicted
   sessions are computed from their token logs on the next request.
+- `--store-budget-mb N` sets that limit in advance: when a new KV segment would take the stored KV past N MiB, the KV
+  of the sessions used least recently (never one with a request running) is removed and their session files deleted. Their
+  token log, archive, memory index and keys (encrypted sessions) stay, so no conversation is lost; such a session's next
+  request computes its state again from the token log (a slower first reply, as with `--restore-cost`). Without the option
+  (`0`) the stored KV grows with the sessions kept (B200, Mistral 5 Flash, 150 new sessions an hour: about 7 GB an hour).
+- The tenant policy's `max_store_bytes` counts the same stored KV per tenant and refuses new sessions of a tenant past it
+  (429). The budget is for the whole store and removes old KV instead of refusing; a tenant past `max_store_bytes` is
+  below it again once its old sessions' KV is removed. The budget picks the least recently used sessions of any tenant.
 - Per-tenant limits are set in the tenant policy (`PUT /v1/qml/tenants/{t}/policy`): `max_store_bytes`,
   `max_sessions`, `max_attach_bytes`, `max_attach_bytes_user`. `0` means no limit. Requests beyond a limit answer 429.
 - Control commands help keep the store small (`POST /v1/qml/control`, see section 8):

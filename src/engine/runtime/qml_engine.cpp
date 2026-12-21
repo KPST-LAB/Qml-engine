@@ -2098,6 +2098,16 @@ qml_status_t restore_slot(qml_engine * e, slot_t & s, req_t * q, bool leave_tail
     s.vocab_set = vocab_known;
     if (!n)
         return QML_OK;                                         // new session: nothing to restore (path stays 0xFF)
+    if (n + 1 > e->max_ctx && leave_tail && window_of(e, q))
+    {
+        // a log that fills max_ctx (an answer that ran to the end of the window): no KV is restored, the request's
+        // tawt_cut cuts the log (tawt_cut_log) and its prefill computes the kept rows. Before, every later request of
+        // such a session failed with "session of N tokens > max_ctx" (400)
+        s.n_kv = 0;
+        s.tail_rows = QML_CAST(uint32_t, n);
+        s.kv_think_off = think_off_of(e, q);
+        return QML_OK;
+    }
     if (n + 1 > e->max_ctx)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_SCHED, QML_E_TOO_LARGE), "session of %zu tokens > max_ctx %u", n,
                              e->max_ctx);
@@ -3154,6 +3164,8 @@ qml_status_t answer_align(qml_engine * e, slot_t & s, req_t * q)
     s.n_kv = std::min<uint32_t>(s.n_kv, QML_CAST(uint32_t, R));
     qml_kv_pool_set_used(e->pool, slot, s.n_kv);
     s.rows.resize(R);
+    if (s.tail_rows)
+        s.tail_rows = QML_CAST(uint32_t, R) - s.n_kv;      // rows a restore left to this request: those still in the log
     s.last_turn = T;
     q->res.n_realigned += QML_CAST(uint32_t, n - R);
     stat(e, ST_ANSWER_ALIGN, 1);
@@ -7412,7 +7424,7 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
                     "\"kv pool exhausted\" (free device memory, or a smaller --ctx / --batch / --prefill-batch)",
                     QML_CAST(unsigned long long, QML_CAST(uint64_t, ps.chunks_total) * ps.chunk_bytes / e->run.geom.bytes_per_token), e->max_ctx);
     }
-    if (r == QML_OK && p->mtp_tokens && !e->model->hparams.mtp_layers && !(p->expert_store && *p->expert_store))   // DeepSeek-V4.1: its executor checks
+    if (r == QML_OK && p->mtp_tokens && !e->model->hparams.mtp_layers && !(p->expert_store && *p->expert_store) && !(p->draft_model && *p->draft_model))   // DeepSeek-V4.1: its executor checks
         r = qml_error_set(QML_ERR_MAKE(QML_MOD_SCHED, QML_E_UNSUPPORTED), "--mtp-tokens %u: the model has no MTP layer", p->mtp_tokens);
     if (r == QML_OK)
     {
@@ -7476,6 +7488,8 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
                             p->expert_store, p->engram_path, p->n_gpus,
                             p->expert_peer);
     }
+    if (r == QML_OK && p->draft_model && *p->draft_model)
+        r = qml_exec_set_draft(e->x, p->draft_model, p->mtp_tokens);
     if (r == QML_OK && p->image_gen)
         r = qml_gen_create(p->model_path, QML_CAST(int, e->be->device_index), &e->gen);   // its reason in the error detail
     if (r == QML_OK && p->vision_path && *p->vision_path)

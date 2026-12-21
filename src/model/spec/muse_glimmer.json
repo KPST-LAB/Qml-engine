@@ -1,0 +1,35 @@
+{
+  "arch": "muse_glimmer",
+  "note": "Meta Muse Glimmer 1.5 (text): every 4th layer full attention without RoPE (rope_freq_scale 0: no rotation), the others a 2048-token window with RoPE base rope_parameters.rope_theta; per head weight-less Q / K RMS norms, Q times qk_scale_factor (one query scale with 1 / sqrt(head_dim)); the attention output times sigmoid(x gate_proj) per channel (q_gate); four layer norms of (1 + w), SwiGLU, the final norm of w; the token table's rows RMS-normed without a weight; logits times output_multiplier, then tanh softcap. The transform muse_glimmer reads gate_proj into attn_q, makes the norms and scales the token table and the output matrix at conversion. Vision tower not read. GGUF (llama.cpp muse-glimmer, Meta INT4 Q4_K): norms already 1 + w, the Q norm already times qk_scale_factor; the hook muse_glimmer reads the window pattern (a bool per layer) and writes the converted tensors (Q | gate by heads, the token table's rows RMS-normed, the output matrix times logit_scale, all by the Q4_K block scales) into a side file beside the model.",
+  "match": { "gguf": ["muse-glimmer"], "hf": ["MuseGlimmerForConditionalGeneration"] },
+  "exec": { "layer": "std", "act": "silu", "q_gate": true, "qk_norm": true, "post_norms": true, "swa": true },
+  "rope": "neox",
+  "hooks": { "gguf": "muse_glimmer" },
+  "hparams": {
+    "gguf": [
+      { "set": "rope_freq_base_swa", "key": "{arch}.rope.freq_base_swa", "default": 500000 },
+      { "set": "rope_freq_scale_swa", "value": 1 },
+      { "set": "rope_freq_scale", "value": 0 }
+    ],
+    "hf": [
+      { "set": "n_swa", "key": "sliding_window", "default": 0 },
+      { "set": "swa_pattern", "key": "layer_types", "op": "first_index_plus1:full_attention" },
+      { "set": "swa_pattern", "zero_unless": "n_swa" },
+      { "set": "rope_freq_base", "key": "rope_theta", "scope": "rope_parameters", "default": 10000 },
+      { "set": "rope_freq_base_swa", "copy": "rope_freq_base" },
+      { "set": "rope_freq_scale_swa", "value": 1 },
+      { "set": "rope_freq_scale", "value": 0 },
+      { "set": "final_logit_softcap", "key": "final_logit_softcapping", "default": 0 },
+      { "set": "norm_eps", "key": "rms_norm_eps", "default": 1e-5 }
+    ]
+  },
+  "tensors": {
+    "hf_names": {
+      "post_attention_layernorm.weight": "post_attention_norm.weight",
+      "pre_feedforward_layernorm.weight": "ffn_norm.weight",
+      "post_feedforward_layernorm.weight": "post_ffw_norm.weight"
+    },
+    "hf_xforms": ["muse_glimmer"]
+  },
+  "tokenizer": { "hf_pre": "gpt-4o" }
+}

@@ -338,6 +338,11 @@ struct qml_runner
     std::vector<void *>          hc_di;                   // compute capability 10.x: the gated sites' W_down and W_inj copied as one matrix
                                                           // (the sites' down / inj point into it; the sm100 kind's site read)
     float *                      pf_g4 = nullptr;
+    // prefill passes: the layer inputs of these layers copied out (qml_runner_set_taps): rows [T][n][n_embd], part k the input
+    // of tap_layers[k]
+    std::vector<uint32_t>        tap_layers;
+    float *                      tap_out = nullptr;
+    uint32_t                     tap_rows = 0;
 };
 
 //------------------------------------------------------------
@@ -6418,7 +6423,8 @@ qml_tensor_status_t pf_mm(qml_runner * d, const qml_runner_w_t & w, const float 
                 return r;
         }
         // xs: the min terms of Q4_K / Q5_K
-        qml_device_i8_gemm_t g{ w.type, w.data, w.nb1, w.ne1, k, d->pf_i8q, d->pf_i8d, T, out, out_ld, d->pf_i8s };
+        // with layer taps (a drafter beside the model: qml_runner_set_taps) the short passes may sum K in parts
+        qml_device_i8_gemm_t g{ w.type, w.data, w.nb1, w.ne1, k, d->pf_i8q, d->pf_i8d, T, out, out_ld, d->pf_i8s, d->tap_out ? 1u : 0u };
         return d->dev->i8_gemm(&g, d->st);
     }
     const qml_tensor_dense_call_t c{ w.type, w.data, w.nb1, w.ne1, w.ne0, in, QML_CAST(size_t, in_ld) * 4, T, out, QML_CAST(size_t, out_ld) * 4, 0 };
@@ -8120,6 +8126,12 @@ qml_tensor_status_t pf_record(qml_runner * d, uint32_t T, const qml_tensor_seq_p
         if (!x_done && !(x_by_site && site.kind == QML_TENSOR_MHC_GATED) &&
             (r = add_norm(d, d->pf_h, pend ? d->pf_t : nullptr, T, y.attn_norm, d->pf_x, x_bf ? QML_TENSOR_T_BF16 : QML_TENSOR_T_F32)) != QML_TENSOR_OK)
             return pf_fail(d, __LINE__, r);
+        // the layer's input (pf_h now holds it: the layer before's FFN output is added) to the taps (qml_runner_set_taps)
+        for (size_t k = 0; d->tap_out && k < d->tap_layers.size(); k++)
+            if (d->tap_layers[k] == l &&
+                cudaMemcpy2DAsync(d->tap_out + k * E, d->tap_layers.size() * E * 4, d->pf_h, QML_CAST(size_t, E) * 4, QML_CAST(size_t, E) * 4, T,
+                                  cudaMemcpyDeviceToDevice, d->st) != cudaSuccess)
+                return pf_fail(d, __LINE__, QML_TENSOR_E_CUDA);
         // the layer's attention by its kind (qml_runner_attn_ops)
         pc.x_bf = x_bf, pc.post_ffn_norm = post_ffn_norm;
         if ((r = qml_runner_attn_ops(y.attn_kind)->pass(pc, l)) != QML_TENSOR_OK)
@@ -8672,6 +8684,8 @@ qml_status_t qml_runner_prefill_out(qml_runner_t * d, const int32_t * tokens, co
     for (uint32_t i = 0; i < n_hid; i++)
         if (!hid[i].out || !hid[i].n || QML_CAST(uint64_t, hid[i].row) + hid[i].n > T)
             return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_INVALID_ARG), "prefill pass: hidden rows %u + %u of %u", hid[i].row, hid[i].n, T);
+    if (d->tap_out && T > d->tap_rows)
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_INVALID_ARG), "prefill pass of %u rows: the layer taps hold %u", T, d->tap_rows);
     bool full = false;
     for (uint32_t s = 0; s < n_seqs; s++)
         full = full || seqs[s].full_attn;
@@ -9187,6 +9201,21 @@ void qml_runner_hand_in(qml_runner_t * d, const float * h, int32_t device, void 
 {
     if (d)
         d->in_h = h, d->in_h_dev = device, d->in_ev = QML_PTR_CAST(cudaEvent_t, ready);
+}
+
+//------------------------------------------------------------
+//Func : qml_runner_set_taps
+//------------------------------------------------------------
+qml_status_t qml_runner_set_taps(qml_runner_t * d, const uint32_t * layers, uint32_t n, float * out, uint32_t max_rows)
+{
+    if (!d)
+        return QML_ERR_INVALID_ARG;
+    for (uint32_t k = 0; k < n; k++)
+        if (layers[k] >= d->m.n_layer || d->m.wide_n || d->m.mhc_n)
+            return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_INVALID_ARG), "layer taps: layer %u of %u (one residual stream only)", layers[k], d->m.n_layer);
+    d->tap_layers.assign(layers, layers + n);
+    d->tap_out = n ? out : nullptr, d->tap_rows = n ? max_rows : 0;
+    return QML_OK;
 }
 
 //------------------------------------------------------------

@@ -72,6 +72,10 @@ struct src_t
     bool               nvfp4 = false;
     // FP8 with one scale for the whole tensor (scale_* a single F32 value; the Qwen4 n-gram tables of ModelOpt checkpoints)
     bool               tensor_scale = false;
+    // Muse Glimmer: each row x / sqrt(mean(x^2) + rms_eps) when rms_eps > 0 (the token table: the embedding's weight-less norm
+    // applied to every row), then every value x mul (the output matrix: output_multiplier, applied before the softcap)
+    float              rms_eps = 0.0f;
+    float              mul = 1.0f;
 };
 
 //------------------------------------------------------------
@@ -694,7 +698,8 @@ qml_status_t read_rows(priv_t * p, const src_t & s, const qml_tensor_desc_t & d,
             memset(out + ns, 0, sp - ns);
             memcpy(out + sp, in, QML_CAST(size_t, cols));
         }
-        else if (s.dtype == QML_CAST(qml_dtype_t, d.dtype) && !scales && !s.add_one && !s.pick && !s.neg_exp && s.perm_cols.empty())
+        else if (s.dtype == QML_CAST(qml_dtype_t, d.dtype) && !scales && !s.add_one && !s.pick && !s.neg_exp && s.perm_cols.empty() &&
+                 s.rms_eps <= 0.0f && QML_FLOAT_EQ(s.mul, 1.0f))
             memcpy(out, in, QML_CAST(size_t, cols) * ss);
         else
         {
@@ -711,6 +716,18 @@ qml_status_t read_rows(priv_t * p, const src_t & s, const qml_tensor_desc_t & d,
             if (s.add_one)
                 for (int64_t c = 0; c < cols; c++)
                     row[QML_CAST(size_t, c)] += 1.0f;
+            if (s.rms_eps > 0.0f)
+            {
+                double sq = 0.0;
+                for (int64_t c = 0; c < cols; c++)
+                    sq += QML_CAST(double, row[QML_CAST(size_t, c)]) * QML_CAST(double, row[QML_CAST(size_t, c)]);
+                const float inv = powf(QML_CAST(float, sq / QML_CAST(double, cols)) + s.rms_eps, -0.5f);
+                for (int64_t c = 0; c < cols; c++)
+                    row[QML_CAST(size_t, c)] *= inv;
+            }
+            if (QML_FLOAT_NOT_EQ(s.mul, 1.0f))
+                for (int64_t c = 0; c < cols; c++)
+                    row[QML_CAST(size_t, c)] *= s.mul;
             if (scales && s.scale_block)
             {
                 const uint8_t * sb = scales + QML_CAST(uint64_t, from) * QML_CAST(uint64_t, cols / s.scale_block);
@@ -1080,6 +1097,9 @@ qml_status_t fill_meta(qml_st_model_t * s, const qml_json_t & cfg_top, const qml
     h.tied_embeddings = QML_CAST(uint8_t, tie ? tie->kind == qml_json_t::BOOL && tie->b : sp->hf_tie_default != 0);   // Gemma ties by default
     // the architecture's own settings: its spec's rules
     qml_status_t rs = qml_spec_apply(sp, QML_FORMAT_SAFETENSORS, hf_src_t(cfg), "", &h);
+    // Muse Glimmer: Q times qk_scale_factor after its weight-less RMS norm and the scores times 1 / sqrt(head_dim): one query scale
+    if (rs == QML_OK && qml_spec_has_xform(sp, "muse_glimmer") && h.head_dim_k)
+        h.attn_scale = QML_CAST(float, num(cfg, "qk_scale_factor", 1.0) / sqrt(QML_CAST(double, h.head_dim_k)));
     if (rs == QML_OK && sp->hf_hook == "gemma4")
         rs = gemma4_hf_hparams(cfg, &h);
     else if (rs == QML_OK && sp->hf_hook == "deepseek2")
@@ -1890,6 +1910,10 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
     std::map<int, m5_block_t> m5_blocks;
     std::vector<float> m5_final;
     std::map<std::pair<int, int>, std::vector<src_t>> m5_experts;
+    // Muse Glimmer (spec transform muse_glimmer): per layer q_proj and gate_proj, read together into one attn_q below
+    const bool muse = qml_spec_has_xform(s->base.spec, "muse_glimmer") != 0;
+    std::map<int, std::vector<src_t>> muse_qg;
+    const float muse_out_mul = QML_CAST(float, num(lm_config(cfg), "output_multiplier", 1.0));
     std::string m5_mixers;
     std::vector<int> m5_block_of;                           // the file numbers sublayers (layers.N: a mixer or an FFN): N -> block
     double m5_forget = 0.0;
@@ -2445,6 +2469,31 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                     continue;
                 }
             }
+            // Muse Glimmer: the attention output gate gate_proj [HQ x D, hidden] (sigmoid(x gate_proj) times the attention output)
+            // kept with q_proj for the q_gate layout of attn_q [HQ][2][D] (each head's D query rows, then its D gate rows), below
+            if (muse)
+            {
+                int ln = -1, pos = 0;
+                char which[8] = { 0 };
+                if (sscanf(name.c_str(), "model.layers.%d.self_attn.%7[a-z]_proj.weight%n", &ln, which, &pos) == 2 &&
+                    pos == QML_CAST(int, name.size()) && ln >= 0 && (!strcmp(which, "q") || !strcmp(which, "gate")))
+                {
+                    src_t y;
+                    y.shard = QML_CAST(uint16_t, i);
+                    y.dtype = dt ? qml_st_dtype_from_str(dt->str.c_str()) : QML_DTYPE_UNKNOWN;
+                    if (!y.dtype || !sh || sh->arr.size() != 2 || !off || off->arr.size() != 2)
+                        return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "%s: dtype / shape", kv.first.c_str()));
+                    y.n_dims = 2;
+                    y.shape[0] = QML_CAST(int64_t, sh->arr[0].num);
+                    y.shape[1] = QML_CAST(int64_t, sh->arr[1].num);
+                    y.offset = data0 + QML_CAST(uint64_t, off->arr[0].num);
+                    y.bytes = QML_CAST(uint64_t, off->arr[1].num) - QML_CAST(uint64_t, off->arr[0].num);
+                    std::vector<src_t> & qg = muse_qg[ln];
+                    qg.resize(2);
+                    qg[!strcmp(which, "q") ? 0 : 1] = y;
+                    continue;
+                }
+            }
             // MoE experts: model.layers.N.mlp.experts.E.{gate,up,down}_proj.weight (stacked below)
             int expert = -1;
             {
@@ -2547,6 +2596,17 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                          role == QML_ROLE_MHC_OUT_NORM || role == QML_ROLE_PLE_KEY_NORM || role == QML_ROLE_PLE_QUERY_NORM ||
                          role == QML_ROLE_PLE_CONV_NORM || role == QML_ROLE_IDX_Q_NORM || role == QML_ROLE_IDX_K_NORM ||
                          role == QML_ROLE_MTP_NORM_EMBD || role == QML_ROLE_MTP_NORM_HIDDEN || role == QML_ROLE_MTP_NORM_OUT);
+            // Muse Glimmer: the four layer norms multiply by (1 + w), the final norm by w; the token table's rows normalized as the
+            // embedding's weight-less RMS norm does; the output matrix times output_multiplier
+            if (muse)
+            {
+                x.add_one = role == QML_ROLE_ATTN_NORM || role == QML_ROLE_ATTN_POST_NORM || role == QML_ROLE_FFN_NORM ||
+                            role == QML_ROLE_FFN_POST_NORM;
+                if (role == QML_ROLE_TOKEN_EMBD)
+                    x.rms_eps = s->base.hparams.norm_eps;
+                if (role == QML_ROLE_OUTPUT)
+                    x.mul = muse_out_mul;
+            }
             if (qml_spec_has_xform(s->base.spec, "qwen35_linear_attn"))
                 qwen35_xform(s->base.hparams, role, x, true);
             else if (qml_spec_has_xform(s->base.spec, "qwen3next_linear_attn"))
@@ -2710,6 +2770,54 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
         x.gen = std::move(v);
         p->src.push_back(x);
     };
+    // Muse Glimmer: attn_q of each layer as the q_gate layout [HQ][2][D] (head h: its D q_proj rows, then its D gate_proj rows,
+    // each read as a part); the weight-less Q / K norms as weights of ones
+    if (muse)
+    {
+        const qml_hparams_t & h = s->base.hparams;
+        const int64_t D = h.head_dim_k, HQ = h.n_head;
+        for (uint32_t l = 0; l < h.n_layer; l++)
+        {
+            auto it = muse_qg.find(QML_CAST(int, l));
+            if (it == muse_qg.end() || it->second.size() != 2 || !it->second[0].dtype || !it->second[1].dtype ||
+                it->second[0].shape[0] != HQ * D || it->second[1].shape[0] != HQ * D || it->second[0].shape[1] != it->second[1].shape[1] ||
+                it->second[0].dtype != it->second[1].dtype)
+                return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "layer %u: q_proj and gate_proj of %lld rows", l,
+                                          QML_CAST(long long, HQ * D)));
+            const int64_t cols = it->second[0].shape[1];
+            const qml_dtype_t sd = it->second[0].dtype;
+            const qml_dtype_t td = want != QML_DTYPE_UNKNOWN && !(want == QML_DTYPE_Q8_0 && cols % 32) ? want : sd;
+            qml_tensor_desc_t d;
+            memset(&d, 0, sizeof d);
+            d.n_dims = 2;
+            for (int q = 0; q < QML_MAX_DIMS; q++)
+                d.ne[q] = 1;
+            d.ne[0] = cols;
+            d.ne[1] = 2 * HQ * D;
+            d.dtype = QML_CAST(uint16_t, td);
+            d.n_bytes = QML_CAST(uint64_t, 2 * HQ * D) * row_bytes(td, cols);
+            d.role = QML_CAST(uint16_t, QML_ROLE_ATTN_Q);
+            d.layer = QML_CAST(int16_t, l);
+            qml_tensor_map_name(QML_FORMAT_GGUF, QML_ROLE_ATTN_Q, QML_CAST(int, l), d.name, sizeof d.name);
+            d.name_hash = QML_CAST(uint32_t, qml_fnv1a64(QML_FNV1A64_INIT, d.name, strlen(d.name)));
+            src_t x;
+            x.dtype = sd;
+            x.n_dims = 2;
+            for (int64_t hh = 0; hh < HQ; hh++)
+                for (int k = 0; k < 2; k++)
+                {
+                    src_t part = it->second[QML_CAST(size_t, k)];
+                    part.shape[0] = D;
+                    for (int64_t r = 0; r < D; r++)
+                        part.perm_rows.push_back(hh * D + r);
+                    x.parts.push_back(part);
+                }
+            descs.push_back(d);
+            p->src.push_back(x);
+            m5_gen(QML_ROLE_ATTN_Q_NORM, QML_CAST(int, l), D, 1, std::vector<float>(QML_CAST(size_t, D), 1.0f));
+            m5_gen(QML_ROLE_ATTN_K_NORM, QML_CAST(int, l), D, 1, std::vector<float>(QML_CAST(size_t, D), 1.0f));
+        }
+    }
     if (m5)
     {
         if (m5_final.size() != m5_streams || m5_blocks.size() != s->base.hparams.n_layer)

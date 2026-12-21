@@ -68,6 +68,7 @@ history again.
 | `--kv-store` | `raw` / `int8` | `raw` | stored session KV: `raw` = as computed (restores bit-identical); `int8` = int8 with a scale per head, about half the bytes, restored values differ slightly |
 | `--restore-cost` | `on` / `off` | `on` | a restore that would read stored KV slower than the measured prefill computes the session from the token log instead |
 | `--restore-min-ms` | `N` | `150` | no stored KV for a session the measured prefill computes within N ms; `0` = every session keeps its KV |
+| `--store-budget-mb` | `N` | `0` | stored session KV at most N MiB (the oldest unused sessions' KV is removed first, their token log kept); `0` = no limit |
 
 When the GPU needs room, a session without a running request leaves the KV pool. Its next request restores it from the
 store (or recomputes it from the token log, as above). The `qml` object of the reply shows `resident`,

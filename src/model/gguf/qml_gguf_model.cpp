@@ -615,6 +615,351 @@ std::vector<split_t> * splits_of(qml_gguf_model_t * g)
 }
 
 //------------------------------------------------------------
+//Func : muse_glimmer_hparams
+//Muse Glimmer GGUF (llama.cpp muse-glimmer): the window pattern is one bool per layer (true = window); swa_pattern = the first
+//full layer, counted from 1 (every 4th); the rotation adjacent pairs (rope norm)
+//  in: gg; a — key prefix; h (in/out)
+// out: QML_OK, QML_ERR_FORMAT (no pattern)
+//------------------------------------------------------------
+qml_status_t muse_glimmer_hparams(const qml_gguf_t * gg, const std::string & a, qml_hparams_t * h)
+{
+    const int64_t k = qml_gguf_find_key(gg, (a + ".attention.sliding_window_pattern").c_str());
+    if (k < 0 || qml_gguf_get_kv_type(gg, k) != QML_GGUF_TYPE_ARRAY || qml_gguf_get_arr_type(gg, k) != QML_GGUF_TYPE_BOOL)
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "muse-glimmer: %s.attention.sliding_window_pattern (a bool per layer) missing",
+                             a.c_str());
+    const size_t n = qml_gguf_get_arr_n(gg, k);
+    const uint8_t * v = QML_PTR_CAST(const uint8_t *, qml_gguf_get_arr_data(gg, k));
+    h->swa_pattern = 0;
+    for (size_t i = 0; i < n; i++)
+        if (!v[i])
+        {
+            h->swa_pattern = QML_CAST(uint32_t, i + 1);
+            break;
+        }
+    if (!h->n_swa)
+        h->swa_pattern = 0;
+    // llama.cpp runs muse-glimmer with LLAMA_ROPE_TYPE_NORM: its conversion permuted the Q and K rows of each head for it
+    h->rope_kind = QML_CAST(uint8_t, QML_ROPE_NORM);
+    return QML_OK;
+}
+
+//------------------------------------------------------------
+//Func : f16_f32 / f32_f16 — IEEE half <-> float (round to nearest even)
+//------------------------------------------------------------
+float f16_f32(uint16_t x)
+{
+    const uint32_t s = (x & 0x8000u) << 16, e = (x >> 10) & 0x1fu, m = x & 0x3ffu;
+    uint32_t u;
+    if (e == 0)
+    {
+        if (!m)
+            u = s;
+        else
+        {
+            int ee = -1;
+            uint32_t mm = m;
+            do
+            {
+                ee++;
+                mm <<= 1;
+            } while (!(mm & 0x400u));
+            u = s | QML_CAST(uint32_t, 127 - 15 - ee) << 23 | (mm & 0x3ffu) << 13;
+        }
+    }
+    else if (e == 31)
+        u = s | 0x7f800000u | m << 13;
+    else
+        u = s | (e + 112) << 23 | m << 13;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+uint16_t f32_f16(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    const uint32_t s = (u >> 16) & 0x8000u;
+    const int32_t e = QML_CAST(int32_t, (u >> 23) & 0xffu) - 127 + 15;
+    uint32_t m = u & 0x7fffffu;
+    if (e >= 31)
+        return QML_CAST(uint16_t, s | 0x7c00u);
+    if (e <= 0)
+    {
+        if (e < -10)
+            return QML_CAST(uint16_t, s);
+        m |= 0x800000u;
+        const uint32_t sh = QML_CAST(uint32_t, 14 - e), hm = m >> sh, rem = m & ((1u << sh) - 1), half = 1u << (sh - 1);
+        return QML_CAST(uint16_t, s | (hm + (rem > half || (rem == half && (hm & 1u)))));
+    }
+    uint32_t hv = s | QML_CAST(uint32_t, e) << 10 | m >> 13;
+    const uint32_t rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hv & 1u)))
+        hv++;
+    return QML_CAST(uint16_t, hv);
+}
+
+//------------------------------------------------------------
+//Func : q4k_scale_rows
+//Q4_K rows times a factor per row: each 256-value block's d and dmin (the values are d sc q - dmin m, so both scale them)
+//  in: p (in/out) — rows; rows; rb — bytes a row; f — factor of each row
+// out: none
+//------------------------------------------------------------
+void q4k_scale_rows(uint8_t * p, uint64_t rows, uint64_t rb, const std::vector<float> & f)
+{
+    for (uint64_t r = 0; r < rows; r++)
+        for (uint64_t o = 0; o + 144 <= rb; o += 144)
+        {
+            uint8_t * blk = p + r * rb + o;
+            for (int k = 0; k < 2; k++)
+            {
+                uint16_t x;
+                memcpy(&x, blk + 2 * k, 2);
+                x = f32_f16(f16_f32(x) * f[r]);
+                memcpy(blk + 2 * k, &x, 2);
+            }
+        }
+}
+
+//------------------------------------------------------------
+//Func : q4k_row_ms
+//the mean square of a Q4_K row's values (llama.cpp dequantize_row_q4_K)
+//  in: p — row; n — values
+// out: mean of x^2
+//------------------------------------------------------------
+double q4k_row_ms(const uint8_t * p, uint64_t n)
+{
+    double s2 = 0.0;
+    for (uint64_t b = 0; b < n / 256; b++)
+    {
+        const uint8_t * blk = p + b * 144;
+        uint16_t hd, hm;
+        memcpy(&hd, blk, 2);
+        memcpy(&hm, blk + 2, 2);
+        const float d = f16_f32(hd), dmin = f16_f32(hm);
+        const uint8_t * sc = blk + 4, * qs = blk + 16;
+        for (int j = 0; j < 8; j++)
+        {
+            uint8_t s, m;
+            if (j < 4)
+                s = sc[j] & 63, m = sc[j + 4] & 63;
+            else
+                s = QML_CAST(uint8_t, (sc[j + 4] & 0xf) | ((sc[j - 4] >> 6) << 4)), m = QML_CAST(uint8_t, (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4));
+            const float a = d * s, c = dmin * m;
+            const uint8_t * q = qs + (j / 2) * 32;
+            for (int i = 0; i < 32; i++)
+            {
+                const float v = a * QML_CAST(float, (j & 1) ? q[i] >> 4 : q[i] & 0xf) - c;
+                s2 += QML_CAST(double, v) * QML_CAST(double, v);
+            }
+        }
+    }
+    return n ? s2 / QML_CAST(double, n) : 0.0;
+}
+
+//------------------------------------------------------------
+//Func : muse_glimmer_tensors
+//Muse Glimmer GGUF: the tensors the engine reads otherwise, in a side file beside the model (<dir>/.qml/<file>.muse_glimmer,
+//made once, kept while the model file's size and time match): each layer's Q and gate as one ATTN_Q of [HQ][2][D] rows (the
+//q_gate layout), the token table's rows RMS-normed without a weight (the model's embedding norm), the output matrix times
+//logit_scale; Q4_K only (by the block scales). The side file is one more split of the model (shard after the GGUF's).
+//  in: g — model (path, splits); a — key prefix; h — hyper-parameters; b (in/out) — the tensor table
+// out: QML_OK, QML_ERR_FORMAT, QML_ERR_IO
+//------------------------------------------------------------
+qml_status_t muse_glimmer_tensors(qml_gguf_model_t * g, const std::string & a, const qml_hparams_t & h, qml_model_base_t & b)
+{
+    auto fmt = [&](const char * why, const char * name) {
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "muse-glimmer %s: %s (%s)", b.path, why, name);
+    };
+    if (splits_of(g))
+        return fmt("split GGUF not read", "split.count");
+    const float out_mul = kv_f32(g->gguf, a + ".logit_scale", 1.0f);
+    const uint32_t L = h.n_layer, HQ = h.n_head, D = h.head_dim_k;
+    // the tensors to convert: per layer Q and gate; the token table; the output matrix
+    std::vector<int64_t> q(L, -1), gt(L, -1);
+    int64_t emb = -1, out = -1;
+    for (uint32_t i = 0; i < b.n_tensors; i++)
+    {
+        const qml_tensor_desc_t & t = b.tensors[i];
+        int l = -1, pos = 0;
+        if (sscanf(t.name, "blk.%d.%n", &l, &pos) == 1 && pos > 0 && l >= 0 && QML_CAST(uint32_t, l) < L)
+        {
+            if (!strcmp(t.name + pos, "attn_q.weight"))
+                q[QML_CAST(size_t, l)] = i;
+            else if (!strcmp(t.name + pos, "attn_gate.weight"))
+                gt[QML_CAST(size_t, l)] = i;
+        }
+        else if (t.role == QML_ROLE_TOKEN_EMBD)
+            emb = i;
+        else if (t.role == QML_ROLE_OUTPUT)
+            out = i;
+    }
+    if (emb < 0 || out < 0)
+        return fmt("token table or output matrix missing", "token_embd / output");
+    for (int64_t i : { emb, out })
+        if (b.tensors[i].dtype != QML_DTYPE_Q4_K || b.tensors[i].ne[0] % 256)
+            return fmt("not Q4_K rows of a multiple of 256", b.tensors[i].name);
+    for (uint32_t l = 0; l < L; l++)
+    {
+        if (q[l] < 0 || gt[l] < 0)
+            return fmt("Q or gate missing", "attn_q / attn_gate");
+        const qml_tensor_desc_t & tq = b.tensors[q[l]], & tg = b.tensors[gt[l]];
+        if (tq.ne[1] != QML_CAST(int64_t, HQ) * D || tg.ne[1] != tq.ne[1] || tg.ne[0] != tq.ne[0] || tg.dtype != tq.dtype || tg.n_bytes != tq.n_bytes ||
+            tq.n_bytes % QML_CAST(uint64_t, tq.ne[1]))
+            return fmt("Q and gate of other shapes", tq.name);
+    }
+    // the side file: header (magic, source size and time, bytes) then the tensors, each at a 4 KiB boundary
+    struct stat st;
+    if (fstat(g->fd, &st) != 0)
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "stat %s: %s", b.path, strerror(errno));
+    const std::string src = b.path;
+    const size_t sl = src.find_last_of('/');
+    const std::string dir = sl == std::string::npos ? "." : src.substr(0, sl), base = sl == std::string::npos ? src : src.substr(sl + 1);
+    const std::string side_dir = dir + "/.qml", side = side_dir + "/" + base + ".muse_glimmer";
+    const uint64_t k_al = 4096;
+    struct part_t
+    {
+        int64_t  idx;
+        uint64_t off, bytes;
+    };
+    std::vector<part_t> parts;
+    uint64_t off = k_al;
+    auto add = [&](int64_t idx, uint64_t bytes) {
+        parts.push_back({ idx, off, bytes });
+        off += (bytes + k_al - 1) / k_al * k_al;
+    };
+    for (uint32_t l = 0; l < L; l++)
+        add(q[l], 2 * b.tensors[q[l]].n_bytes);
+    add(emb, b.tensors[emb].n_bytes);
+    add(out, b.tensors[out].n_bytes);
+    const uint64_t V = QML_CAST(uint64_t, b.tensors[emb].ne[1]);
+    const uint64_t rms_at = off;                                       // each token row's RMS before the norm (token_embd.rms)
+    off += (V * 4 + k_al - 1) / k_al * k_al;
+    struct head_t
+    {
+        char     magic[8];
+        uint64_t src_size, src_mtime, bytes;
+        float    out_mul, eps;
+    } hd{}, have{};
+    memcpy(hd.magic, "QMLMUSE2", 8);
+    hd.src_size = QML_CAST(uint64_t, st.st_size), hd.src_mtime = QML_CAST(uint64_t, st.st_mtime), hd.bytes = off;
+    hd.out_mul = out_mul, hd.eps = h.norm_eps;
+    int fd = open(side.c_str(), O_RDONLY);
+    struct stat ss;
+    bool ok = fd >= 0 && pread(fd, &have, sizeof have, 0) == QML_CAST(ssize_t, sizeof have) && !memcmp(&have, &hd, sizeof hd) &&
+              fstat(fd, &ss) == 0 && QML_CAST(uint64_t, ss.st_size) >= off;
+    if (!ok)
+    {
+        if (fd >= 0)
+            close(fd);
+        mkdir(side_dir.c_str(), 0755);
+        const std::string tmp = side + ".tmp";
+        fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0)
+            return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "muse-glimmer side file %s: %s", tmp.c_str(), strerror(errno));
+        bool w = ftruncate(fd, QML_CAST(off_t, off)) == 0;
+        std::vector<uint8_t> buf, row;
+        std::vector<float> rms(V, 1.0f);
+        auto rd = [&](const qml_tensor_desc_t & t, uint8_t * dst) {
+            for (uint64_t done = 0; done < t.n_bytes;)
+            {
+                const ssize_t r = pread(g->fd, dst + done, t.n_bytes - done, QML_CAST(off_t, t.file_offset + done));
+                if (r <= 0)
+                    return false;
+                done += QML_CAST(uint64_t, r);
+            }
+            return true;
+        };
+        auto wr = [&](const uint8_t * p, uint64_t n, uint64_t at) {
+            for (uint64_t done = 0; done < n;)
+            {
+                const ssize_t r = pwrite(fd, p + done, n - done, QML_CAST(off_t, at + done));
+                if (r <= 0)
+                    return false;
+                done += QML_CAST(uint64_t, r);
+            }
+            return true;
+        };
+        for (size_t k = 0; w && k < parts.size(); k++)
+        {
+            const part_t & pt = parts[k];
+            const qml_tensor_desc_t & t = b.tensors[pt.idx];
+            const uint64_t rows = QML_CAST(uint64_t, t.ne[1]), rb = t.n_bytes / rows;
+            if (k < L)
+            {
+                // Q | gate by heads: head j = Q rows [jD, jD + D) then gate rows [jD, jD + D)
+                std::vector<uint8_t> qb(t.n_bytes), gb(t.n_bytes);
+                buf.resize(pt.bytes);
+                w = rd(t, qb.data()) && rd(b.tensors[gt[k]], gb.data());
+                for (uint32_t j = 0; w && j < HQ; j++)
+                {
+                    memcpy(buf.data() + (2ull * j) * D * rb, qb.data() + QML_CAST(uint64_t, j) * D * rb, D * rb);
+                    memcpy(buf.data() + (2ull * j + 1) * D * rb, gb.data() + QML_CAST(uint64_t, j) * D * rb, D * rb);
+                }
+            }
+            else
+            {
+                buf.resize(t.n_bytes);
+                w = rd(t, buf.data());
+                std::vector<float> f(rows, out_mul);
+                if (pt.idx == emb)
+                    for (uint64_t r = 0; r < rows; r++)
+                    {
+                        const double ms = sqrt(q4k_row_ms(buf.data() + r * rb, QML_CAST(uint64_t, t.ne[0])) + QML_CAST(double, h.norm_eps));
+                        f[r] = QML_CAST(float, 1.0 / ms), rms[r] = QML_CAST(float, ms);
+                    }
+                if (w)
+                    q4k_scale_rows(buf.data(), rows, rb, f);
+            }
+            w = w && wr(buf.data(), pt.bytes, pt.off);
+        }
+        w = w && wr(QML_PTR_CAST(const uint8_t *, rms.data()), V * 4, rms_at) && wr(QML_PTR_CAST(const uint8_t *, &hd), sizeof hd, 0) && fsync(fd) == 0;
+        close(fd);
+        if (!w || rename(tmp.c_str(), side.c_str()) != 0)
+        {
+            unlink(tmp.c_str());
+            return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "muse-glimmer side file %s: write failed", side.c_str());
+        }
+        qml_log(QML_LOG_INFO, "gguf", "muse-glimmer: side file %s written (%.2f GB)", side.c_str(), QML_CAST(double, off) / 1e9);
+        fd = open(side.c_str(), O_RDONLY);
+        if (fd < 0)
+            return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "muse-glimmer side file %s: %s", side.c_str(), strerror(errno));
+    }
+    // the side file as split 1; the converted tensors read from it, the gates dropped (their rows are in ATTN_Q)
+    std::vector<split_t> * sp = new std::vector<split_t>(1);
+    split_t & x = (*sp)[0];
+    x.path = side, x.fd = fd, x.map_bytes = off, x.data_offset = 0;
+    g->splits = sp;
+    for (const part_t & pt : parts)
+    {
+        qml_tensor_desc_t & t = b.tensors[pt.idx];
+        t.shard = 1, t.file_offset = pt.off, t.n_bytes = pt.bytes;
+        if (t.role == QML_ROLE_ATTN_Q)
+            t.ne[1] *= 2;
+    }
+    // the token rows' RMS (a DFlash drafter reads the rows as they were: token_embd.rms) in place of the first gate; the other
+    // gates out of the table (their rows are in ATTN_Q; the executor puts every tensor of the table on the device)
+    {
+        qml_tensor_desc_t & r = b.tensors[gt[0]];
+        snprintf(r.name, sizeof r.name, "token_embd.rms");
+        r.name_hash = QML_CAST(uint32_t, qml_fnv1a64(QML_FNV1A64_INIT, r.name, strlen(r.name)));
+        r.role = QML_CAST(uint16_t, QML_ROLE_UNKNOWN), r.layer = -1, r.dtype = QML_CAST(uint16_t, QML_DTYPE_F32), r.n_dims = 1;
+        for (int k = 0; k < QML_MAX_DIMS; k++)
+            r.ne[k] = 1;
+        r.ne[0] = QML_CAST(int64_t, V), r.shard = 1, r.file_offset = rms_at, r.n_bytes = V * 4, r.xform = 0;
+    }
+    std::vector<char> drop(b.n_tensors, 0);
+    for (uint32_t l = 1; l < L; l++)
+        drop[QML_CAST(size_t, gt[l])] = 1;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < b.n_tensors; i++)
+        if (!drop[i])
+            b.tensors[n++] = b.tensors[i];
+    b.n_tensors = n;
+    return QML_OK;
+}
+
+//------------------------------------------------------------
 //Func : g_close
 //ops.close: unmaps the file, closes it, frees the gguf context, the tensor table and the model
 //  in: m — model
@@ -898,6 +1243,8 @@ extern "C" qml_status_t qml_gguf_open(const char * path, const qml_model_params_
             deepseek2_hparams(gg, a, &h);
         else if (hs == QML_OK && sp->gguf_hook == "qwen4exp")
             hs = qwen4exp_hparams(gg, a, &h);
+        else if (hs == QML_OK && sp->gguf_hook == "muse_glimmer")
+            hs = muse_glimmer_hparams(gg, a, &h);
         if (hs != QML_OK)
         {
             g_close(&g->base);
@@ -1090,6 +1437,16 @@ extern "C" qml_status_t qml_gguf_open(const char * path, const qml_model_params_
         {
             g_close(&g->base);
             return qs;
+        }
+    }
+    // muse_glimmer: Q | gate, the token table and the output matrix from its side file
+    if (b.spec && b.spec->gguf_hook == "muse_glimmer")
+    {
+        const qml_status_t ms = muse_glimmer_tensors(g, a, h, b);
+        if (ms != QML_OK)
+        {
+            g_close(&g->base);
+            return ms;
         }
     }
     h.tied_embeddings = has_output ? 0 : 1;

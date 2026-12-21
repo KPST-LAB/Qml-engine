@@ -40,6 +40,9 @@ static const qml_pretok_spec_t k_pretok_specs[] =
     { "gpt-4o", "gpt-oss", 0, 1, 1, {
         "R[^\\r\\n\\p{L}\\p{N}]\077[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(\077i:'s|'t|'re|'ve|'m|'ll|'d)\077|[^\\r\\n\\p{L}\\p{N}]\077[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(\077i:'s|'t|'re|'ve|'m|'ll|'d)\077|\\p{N}{1,3}| \077[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(\077!\\S)|\\s+",
     } },
+    { "inkling2", "gpt-oss", 0, 1, 1, {
+        "R[^\\r\\n\\p{L}\\p{N}]\077[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(\077i:'s|'t|'re|'ve|'m|'ll|'d)\077|[^\\r\\n\\p{L}\\p{N}]\077[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(\077i:'s|'t|'re|'ve|'m|'ll|'d)\077|\\p{N}{1,3}| \077[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(\077!\\S)|\\s+",
+    } },
     { "gpt-2", "gpt2", 0, 0, 1, {
         "R's|'t|'re|'ve|'m|'ll|'d| \077\\p{L}+| \077\\p{N}+| \077[^\\s\\p{L}\\p{N}]+|\\s+(\077!\\S)|\\s+",
     } },

@@ -31,6 +31,7 @@
 #include "attention/qml_attention.h"
 #include "tensor/qml_tensor.h"
 #include "engine/deepseek41/qml_deepseek41.h"
+#include "engine/dflash2/qml_dflash2.h"
 #include "model/hf/qml_st_model.h"
 
 #include <cuda_fp16.h>
@@ -243,6 +244,15 @@ struct qml_exec
     void *                     harena_dev = nullptr;   // its device address (the tensors' data)
     bool                       harena_mmap = false; // harena from mmap + cudaHostRegister (2 MB pages), not cudaHostAlloc
     std::vector<qml_runner_w_t> wh;                // per model tensor (data NULL: none)
+    // --draft-model (qml_exec_set_draft): the DFlash-2 drafter, the prefill passes' layer inputs it reads ([dft_rows][n][E]),
+    // proposals a step, per slot the position its context rows reach (-1: none) and their owner
+    dflash2 *                  dft = nullptr;
+    float *                    dft_tap = nullptr;
+    uint32_t                   dft_rows = 0, dft_n = 0, dft_taps = 0;
+    std::vector<int32_t>       dft_end;
+    std::vector<uint64_t>      dft_owner;
+    uint64_t                   dft_steps = 0, dft_proposed = 0, dft_accepted = 0;
+    int64_t                    dft_us[4] = {};   // a step's pass, its ids, the context rows, the proposals (us)
     float *                    runner_yarn = nullptr; // YaRN frequency factors
     void *                     runner_ring = nullptr; // sliding-window ring of every ring layer and slot: ring_pool's slot 0
     qml_kv_pool_t *            ring_pool = nullptr;   // the ring's memory: a span-layout pool of ring_r entries a slot, an entry the
@@ -952,6 +962,15 @@ void qml_exec_destroy(qml_exec_t * x)
         return;
     }
     free_stages(x);
+    if (x->dft)
+        qml_log(QML_LOG_INFO, "exec", "--draft-model: %llu steps, %llu proposals, %llu accepted (%.2f tokens a step)", QML_CAST(unsigned long long, x->dft_steps),
+                QML_CAST(unsigned long long, x->dft_proposed), QML_CAST(unsigned long long, x->dft_accepted),
+                x->dft_steps ? 1.0 + QML_CAST(double, x->dft_accepted) / QML_CAST(double, x->dft_steps) : 0.0);
+    if (x->dft_steps)
+        qml_log(QML_LOG_INFO, "exec", "--draft-model: a step %.2f ms pass, %.2f ms ids, %.2f ms context, %.2f ms proposals",
+                x->dft_us[0] / 1e3 / x->dft_steps, x->dft_us[1] / 1e3 / x->dft_steps, x->dft_us[2] / 1e3 / x->dft_steps, x->dft_us[3] / 1e3 / x->dft_steps);
+    dflash2_close(x->dft);
+    cudaFree(x->dft_tap);
     qml_runner_destroy(x->dec);
     cudaFree(x->kv_blk);
     cudaFree(x->warena);
@@ -987,7 +1006,7 @@ const char * dec_kind_why(const qml_exec * x)
     // are text tokens
     // Gemma 3: GELU-gated dense FFN, embedding scale, post norms, Q scale, the sliding-window layers' own RoPE
     // Gemma 4 dense: each layer kind's head width, KV heads and RoPE, V = K without a V projection, the V norm, the
-    // layer output scale, the logit softcap; per-layer embeddings and shared KV layers (E2B / E4B); the dense FFN
+    // layer output scale, the logit softcap (also on standard layers: Muse Glimmer); per-layer embeddings and shared KV layers (E2B / E4B); the dense FFN
     // beside GELU-gated experts (26B-A4B)
     const bool g4 = x->spec->layer == QML_SPEC_LAYER_G4;
     // deepseek2 latent attention from an MLA GGUF: k_b / v_b per head, V = the latent of the K row; ggml's YaRN ramp
@@ -1003,7 +1022,7 @@ const char * dec_kind_why(const qml_exec * x)
     if ((x->spec->layer != QML_SPEC_LAYER_STD && !g4 && !mla && !relu2) || (x->spec->act != QML_SPEC_ACT_SILU && x->spec->act != QML_SPEC_ACT_GELU && !situ && !relu2) ||
         (h.n_expert && x->spec->moe_act != QML_SPEC_ACT_SILU && x->spec->moe_act != QML_SPEC_ACT_OAI && !g4 && !situ && !relu2) ||
         (x->spec->act == QML_SPEC_ACT_GELU && h.n_expert && !g4) ||
-        (x->spec->v_norm && !g4) || (x->mla && !mla) || (x->mrope && x->rope_mode != k_rope_imrope && x->rope_mode != k_rope_mrope) || (h.final_logit_softcap > 0.0f && !g4))
+        (x->spec->v_norm && !g4) || (x->mla && !mla) || (x->mrope && x->rope_mode != k_rope_imrope && x->rope_mode != k_rope_mrope) || (h.final_logit_softcap > 0.0f && !g4 && x->spec->layer != QML_SPEC_LAYER_STD))
         return "layer kind";
     const bool mrope_text = x->mrope && (x->rope_mode == k_rope_imrope || x->rope_mode == k_rope_mrope);
     if ((x->rope_mode != 0 && x->rope_mode != k_rope_neox && !mrope_text) || (r.ext_factor > 0.0f && !mla) || (rs.ext_factor > 0.0f && !mla) ||
@@ -1726,7 +1745,7 @@ const char * expert_put_all(qml_exec * x, const qml_model_base_t * mb)
 //attention output, the MLPs' up and down, the output layer; K 4,096 or 8,192), and Mistral 5's (those, the gated delta product's
 //output gate and projection, the latent MoE's projections; K a multiple of 32 up to 16,384) as QML_TENSOR_T_Q8_0R with the values of
 //Q8_0 (qml_tensor_quant_weight, after the load from a BF16 copy on their GPU): half the bytes read a token and half the
-//device memory, which the expert cache takes. Only where every GPU has compute capability 10 (matvec_q8r_k). Not the
+//device memory, which the expert cache takes. Only where every GPU has compute capability 10 or 9 (matvec_q8r_k). Not the
 //answers of the BF16 weights
 //  in: x; mb — model; q8 (out) — per model tensor, 1: converted
 // out: none
@@ -1748,10 +1767,10 @@ void dense_q8_plan(qml_exec * x, const qml_model_base_t * mb, std::vector<uint8_
     for (uint32_t g = 0; g < std::max<uint32_t>(x->n_gpus, 1); g++)
     {
         int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, QML_CAST(int, g) + (x->n_gpus > 1 ? 0 : dev)) != cudaSuccess || major != 10)
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, QML_CAST(int, g) + (x->n_gpus > 1 ? 0 : dev)) != cudaSuccess || (major != 10 && major != 9))
         {
             cudaGetLastError();
-            qml_log(QML_LOG_WARN, "exec", "--image-dtype q8_0: the dense matrices stay BF16 (the Q8_0 rows' kernel runs on compute capability 10 only)");
+            qml_log(QML_LOG_WARN, "exec", "--image-dtype q8_0: the dense matrices stay BF16 (the Q8_0 rows' kernel runs on compute capability 10 and 9 only)");
             return;
         }
     }
@@ -3405,6 +3424,169 @@ static qml_status_t stage_pass(qml_exec * x, const int32_t * tokens, const qml_r
 }
 
 //------------------------------------------------------------
+//Func : qml_exec_set_draft
+//------------------------------------------------------------
+qml_status_t qml_exec_set_draft(qml_exec_t * x, const char * path, uint32_t n_drafts)
+{
+    auto no = [&](const char * why) { return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "--draft-model: %s", why); };
+    if (!x || x->ds41 || !x->dec || x->n_gpus > 1)
+        return no("the model on the runner of one GPU");
+    const qml_model_base_t * mb = x->m;
+    const qml_hparams_t & h = mb->hparams;
+    const qml_runner_w_t tok = runner_w(x, QML_ROLE_TOKEN_EMBD, -1), out = runner_w(x, QML_ROLE_OUTPUT, -1);
+    if (!tok.data || !out.data)
+        return no("a model with its own output layer");
+    dflash2_target_t t;
+    t.tok_type = tok.type, t.tok = tok.data, t.tok_nb1 = tok.nb1, t.out_type = out.type, t.out = out.data, t.out_nb1 = out.nb1;
+    t.n_embd = h.n_embd, t.n_vocab = h.n_vocab, t.n_layer = h.n_layer;
+    // a model whose token rows were RMS-normed and whose output rows carry logit_scale at the load (Muse Glimmer GGUF: its side
+    // file): the rows' RMS (token_embd.rms) and the factor, so the drafter reads the rows as the target's file has them
+    for (uint32_t i = 0; i < mb->n_tensors; i++)
+        if (!strcmp(mb->tensors[i].name, "token_embd.rms") && x->wh[i].data)
+        {
+            t.tok_scale = QML_PTR_CAST(const float *, x->wh[i].data);
+            char arch[64] = {}, v[64] = {};
+            if (mb->ops->get_meta_str && mb->ops->get_meta_str(QML_CONST_CAST(qml_model_base_t *, mb), "general.architecture", arch, sizeof arch) == QML_OK)
+            {
+                const std::string k = std::string(arch) + ".logit_scale";
+                if (mb->ops->get_meta_str(QML_CONST_CAST(qml_model_base_t *, mb), k.c_str(), v, sizeof v) == QML_OK)
+                    t.out_scale = QML_CAST(float, atof(v));
+            }
+        }
+    if (mb->spec && mb->spec->id == "muse_glimmer" && !t.tok_scale)
+        return no("Muse Glimmer as its GGUF (the safetensors image holds the token rows normed)");
+    x->dft_rows = 2048;
+    std::string err;
+    x->dft = dflash2_open(path, t, x->n_slots, x->dft_rows, nullptr, err);
+    if (!x->dft)
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "%s", err.c_str());
+    const uint32_t blk = dflash2_block(x->dft);
+    if (!n_drafts || n_drafts > blk - 1)
+    {
+        dflash2_close(x->dft), x->dft = nullptr;
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "--mtp-tokens %u: 1 .. %u with this drafter", n_drafts, blk - 1);
+    }
+    uint32_t n = 0;
+    const uint32_t * layers = dflash2_layers(x->dft, &n);
+    if (cudaMalloc(&x->dft_tap, QML_CAST(size_t, x->dft_rows) * n * h.n_embd * 4) != cudaSuccess ||
+        qml_runner_set_taps(x->dec, layers, n, x->dft_tap, x->dft_rows) != QML_OK)
+    {
+        cudaGetLastError();
+        dflash2_close(x->dft), x->dft = nullptr;
+        cudaFree(x->dft_tap), x->dft_tap = nullptr;
+        return no("device memory for the layer inputs of a pass, or layers the runner does not copy out");
+    }
+    x->dft_n = n_drafts, x->dft_taps = n;
+    x->dft_end.assign(x->n_slots, -1), x->dft_owner.assign(x->n_slots, 0);
+    qml_log(QML_LOG_INFO, "exec", "--draft-model %s: %u proposals a step, the inputs of %u target layers", path, n_drafts, n);
+    return QML_OK;
+}
+
+namespace
+{
+//------------------------------------------------------------
+//Func : draft_take
+//the drafter's context rows of a prefill pass's sequence (its rows' layer inputs at tap rows row0 ..): a slot whose context
+//does not reach pos0 (another owner, rows skipped) starts again
+//  in: x; slot; owner; pos0; row0 — its first row in the pass; n
+// out: 0 / -1
+//------------------------------------------------------------
+int draft_take(qml_exec * x, uint32_t slot, uint64_t owner, int32_t pos0, uint32_t row0, uint32_t n)
+{
+    // the runner's rows are written (its stream), the drafter runs on the default stream and is done before the next pass
+    cudaDeviceSynchronize();
+    if (x->dft_end[slot] != pos0 || x->dft_owner[slot] != owner)
+        dflash2_reset(x->dft, slot);
+    std::string err;
+    const size_t rs = QML_CAST(size_t, x->dft_taps) * x->m->hparams.n_embd;
+    if (dflash2_inject(x->dft, slot, pos0, n, x->dft_tap + row0 * rs, rs, err) != 0)
+    {
+        qml_log(QML_LOG_WARN, "exec", "--draft-model: %s", err.c_str());
+        x->dft_end[slot] = -1;
+        return -1;
+    }
+    cudaDeviceSynchronize();
+    x->dft_end[slot] = pos0 + QML_CAST(int32_t, n), x->dft_owner[slot] = owner;
+    return 0;
+}
+
+//------------------------------------------------------------
+//Func : draft_step
+//one greedy decode row with the drafter (qml_exec_set_draft): a prefill pass over the row's token and the proposals of the
+//step before (the leading ones given), each row's greedy id from its final-norm row (the drafter's argmax over the output
+//layer), the proposals kept while each equals the id drawn before it, the kept rows' context to the drafter, then its
+//proposals after the last id drawn
+//  in: x; batch — one sequence, one row (n_drafts > 1, drafts_out, accepted_out, tokens_out)
+// out: status
+//------------------------------------------------------------
+qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
+{
+    const qml_batch_seq_t & sq = batch->seqs[0];
+    const uint32_t slot = QML_CAST(uint32_t, sq.slot), nd = batch->n_drafts, E = x->m->hparams.n_embd;
+    const int32_t p = sq.pos0;
+    std::vector<int32_t> toks(1, batch->tokens[sq.tok_offset]);
+    for (uint32_t j = 0; j < nd && batch->drafts_in && batch->drafts_in[j] >= 0 && QML_CAST(uint32_t, p) + 1 + toks.size() <= x->max_tokens; j++)
+        toks.push_back(batch->drafts_in[j]);
+    const uint32_t n = QML_CAST(uint32_t, toks.size());
+    for (uint32_t j = 0; j < nd; j++)
+        batch->drafts_out[j] = -1, batch->accepted_out[j] = -1;
+    qml_status_t st = qml_kv_pool_reserve(x->pool, slot, QML_CAST(uint32_t, p) + n);
+    if (st != QML_OK)
+        return st;
+    if (x->ring_r)
+    {
+        std::vector<int64_t> at;
+        uint32_t nr = 0, rb = 0;
+        bool rc = false;
+        if ((st = ring_prepare(x, slot, QML_CAST(uint32_t, p), n, at, &nr, &rb, &rc)) != QML_OK)
+            return st;
+    }
+    const int64_t t0 = now_us();
+    qml_runner_pass_seq_t ps = { slot, QML_CAST(uint32_t, p), n, p + sq.pos_delta, 0, 0, 0, sq.think_off ? 1u : 0u };
+    std::vector<float> hrow(QML_CAST(size_t, n) * E);
+    qml_runner_hidden_t hid = { 0, n, hrow.data() };
+    st = qml_runner_prefill_out(x->dec, toks.data(), &ps, 1, nullptr, nullptr, 0, &hid, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    cudaDeviceSynchronize();
+    const int64_t t1 = now_us();
+    std::vector<int32_t> ids(n, -1);
+    std::string err;
+    if (st == QML_OK && dflash2_argmax(x->dft, hrow.data(), n, ids.data(), err) != 0)
+        st = qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "--draft-model: %s", err.c_str());
+    if (st != QML_OK)
+    {
+        if (x->ring_r)
+            x->rs_pos[slot] = -1, std::fill(x->ring_row[slot].begin(), x->ring_row[slot].end(), -1);
+        x->dft_end[slot] = -1;
+        return st;
+    }
+    uint32_t a = 0;
+    batch->tokens_out[0] = ids[0];
+    while (a + 1 < n && toks[a + 1] == ids[a])
+    {
+        batch->accepted_out[a] = ids[a + 1];
+        a++;
+    }
+    x->rs_pos[slot] = p + QML_CAST(int32_t, a) + 1, x->rs_owner[slot] = sq.owner_hash;
+    x->dft_steps++, x->dft_proposed += n - 1, x->dft_accepted += a;
+    // the kept rows' context, then the proposals after the last id drawn (at p + a + 1)
+    const int64_t t2 = now_us();
+    const bool took = draft_take(x, slot, sq.owner_hash, p, 0, a + 1) == 0;
+    const int64_t t3 = now_us();
+    if (took && dflash2_draft(x->dft, slot, ids[a], p + QML_CAST(int32_t, a) + 1, nd, batch->drafts_out, err) != 0)
+    {
+        qml_log(QML_LOG_WARN, "exec", "--draft-model: %s", err.c_str());
+        for (uint32_t j = 0; j < nd; j++)
+            batch->drafts_out[j] = -1;
+    }
+    const int64_t t4 = now_us();
+    x->dft_us[0] += t1 - t0, x->dft_us[1] += t2 - t1, x->dft_us[2] += t3 - t2, x->dft_us[3] += t4 - t3;
+    x->st.n_forward++;
+    x->st.us_compute += t4 - t0;
+    return QML_OK;
+}
+} // namespace
+
+//------------------------------------------------------------
 //Func : qml_exec_forward
 //runs one forward pass over one or more sequences (continuous batching) on the runner: a decode step (every sequence
 //one token with its logits: qml_runner_step) or a prefill pass (qml_runner_prefill_out)
@@ -3637,6 +3819,12 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "input rows, full attention or hidden rows of a pass need the runner's prefill path");
     if (batch->n_rows && x->n_gpus > 1)                  // each GPU's call would put them over the rows handed in
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "--gpus: input rows (images) of a pass are not taken by the layer split");
+    // --draft-model: one greedy decode row with proposal slots (the step before's proposals checked, the next asked for)
+    if (x->dft && batch->n_drafts > 1 && batch->drafts_out && batch->accepted_out && batch->tokens_out && batch->sampling && S == 1 &&
+        batch->seqs[0].n_tokens == 1 && !batch->seqs[0].is_prefill && batch->seqs[0].want_logits == 1 && batch->sampling[0] &&
+        batch->sampling[0]->temperature <= 0.0f && !batch->sampling[0]->ignore_eos && !batch->sampling[0]->block_char_china &&
+        !batch->sampling[0]->block_char_other && !batch->n_rows && !batch->n_hidden && !full)
+        return draft_step(x, batch);
     if (logits && dec_pass(x, batch))
     {
         // the runner's decode path: rows reserved above, one CUDA graph per step size (runner)
@@ -3790,6 +3978,15 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
         for (uint32_t s = 0; s < S && draw && st == QML_OK; s++)
             if (out[s] != -2)
                 batch->tokens_out[s] = out[s];
+        // --draft-model: the pass's rows as the drafter's context (each sequence's rows in the pass)
+        for (uint32_t s = 0; s < S && x->dft && st == QML_OK; s++)
+        {
+            const qml_batch_seq_t & sq = batch->seqs[s];
+            if (batch->n_tokens <= x->dft_rows)
+                draft_take(x, QML_CAST(uint32_t, sq.slot), sq.owner_hash, sq.pos0, sq.tok_offset - base, sq.n_tokens);
+            else
+                x->dft_end[QML_CAST(size_t, sq.slot)] = -1;
+        }
         const int64_t t1 = now_us();
         if (st != QML_OK)
             qml_log(QML_LOG_WARN, "exec", "prefill pass of %u rows on the runner: %s", batch->n_tokens, qml_last_error_detail());

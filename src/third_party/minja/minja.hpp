@@ -1322,7 +1322,7 @@ static bool in(const Value & value, const Value & container) {
 
 class BinaryOpExpr : public Expression {
 public:
-    enum class Op { StrConcat, Add, Sub, Mul, MulMul, Div, DivDiv, Mod, Eq, Ne, Lt, Gt, Le, Ge, And, Or, In, NotIn, Is, IsNot };
+    enum class Op { StrConcat, Add, Sub, Mul, MulMul, Div, DivDiv, Mod, Eq, Ne, Lt, Gt, Le, Ge, And, Or, In, NotIn, Is, IsNot, SameAs, NotSameAs };
 private:
     std::shared_ptr<Expression> left;
     std::shared_ptr<Expression> right;
@@ -1336,6 +1336,18 @@ public:
         auto l = left->evaluate(context);
 
         auto do_eval = [&](const Value & l) -> Value {
+          // the "sameas" test (Jinja: "x is sameas y", identity; here the same kind and value: none, true / false, numbers,
+          // strings), used by templates such as Muse Glimmer's ("d is sameas false")
+          if (op == Op::SameAs || op == Op::NotSameAs) {
+            auto r = right->evaluate(context);
+            bool same;
+            if (l.is_null() || r.is_null()) same = l.is_null() && r.is_null();
+            else if (l.is_boolean() || r.is_boolean()) same = l.is_boolean() && r.is_boolean() && l.to_bool() == r.to_bool();
+            else if (l.is_number() && r.is_number()) same = l == r;
+            else if (l.is_string() && r.is_string()) same = l.get<std::string>() == r.get<std::string>();
+            else same = false;
+            return Value(op == Op::SameAs ? same : !same);
+          }
           if (op == Op::Is || op == Op::IsNot) {
             auto t = dynamic_cast<VariableExpr*>(right.get());
             if (!t) throw std::runtime_error("Right side of 'is' operator must be a variable");
@@ -1984,6 +1996,13 @@ private:
 
               auto identifier = parseIdentifier();
               if (!identifier) throw std::runtime_error("Expected identifier after 'is' keyword");
+              if (identifier->get_name() == "sameas") {
+                auto arg = parseStringConcat();
+                if (!arg) throw std::runtime_error("Expected value after 'sameas'");
+                return std::make_shared<BinaryOpExpr>(
+                    left->location, std::move(left), std::move(arg),
+                    negated ? BinaryOpExpr::Op::NotSameAs : BinaryOpExpr::Op::SameAs);
+              }
 
               return std::make_shared<BinaryOpExpr>(
                   left->location,
@@ -2802,6 +2821,22 @@ inline std::shared_ptr<Context> Context::builtins() {
     auto str = text.get<std::string>();
     for (size_t i = 0; i < str.size(); i++) str[i] = (char) (i ? ::tolower((unsigned char) str[i]) : ::toupper((unsigned char) str[i]));
     return Value(str);
+  }));
+  // qml: Jinja2's replace filter (every occurrence of old by new, or the first count ones; Muse Glimmer's template)
+  globals.set("replace", simple_function("replace", { "text", "old", "new", "count" }, [](const std::shared_ptr<Context> &, Value & args) {
+    auto text = args.at("text");
+    if (text.is_null()) return text;
+    auto str = text.to_str();
+    const auto from = args.at("old").to_str(), to = args.at("new").to_str();
+    const auto cnt = args.contains("count") && !args.at("count").is_null() ? args.at("count").get<int64_t>() : int64_t(-1);
+    if (from.empty()) return Value(str);
+    std::string out;
+    size_t at = 0;
+    int64_t done = 0;
+    for (size_t k; (cnt < 0 || done < cnt) && (k = str.find(from, at)) != std::string::npos; done++)
+      out += str.substr(at, k - at) + to, at = k + from.size();
+    out += str.substr(at);
+    return Value(out);
   }));
   globals.set("default", Value::callable([=](const std::shared_ptr<Context> &, ArgumentsValue & args) {
     args.expectArgs("default", {2, 3}, {0, 1});

@@ -566,6 +566,16 @@ QML_API qml_status_t qml_runner_prefill_out(qml_runner_t * d, const int32_t * to
                                  int32_t * tokens_out);
 
 //------------------------------------------------------------
+//Func : qml_runner_set_taps
+//from now on every prefill pass copies the inputs of these layers (the residual rows entering each, after the layer before
+//added its output) to out: row t of the pass at out + t * n * n_embd, part k the input of layers[k] (a DFlash drafter's
+//context rows). n = 0: none
+//  in: d; layers [n] (< n_layer); n; out — device [max_rows][n][n_embd] fp32; max_rows — rows a pass may have
+// out: QML_OK, QML_ERR_INVALID_ARG (a layer out of range, a model with several residual streams)
+//------------------------------------------------------------
+QML_API qml_status_t qml_runner_set_taps(qml_runner_t * d, const uint32_t * layers, uint32_t n, float * out, uint32_t max_rows);
+
+//------------------------------------------------------------
 //Func : qml_runner_set_split_wide
 //decode attention in the split-wide definition from now on (before the first step: graphs keep their kernels)
 //  in: d; on

@@ -46,6 +46,8 @@ typedef struct
     float *        out;                // [T][out_ld]
     size_t         out_ld;             // floats
     const float *  xs;                 // [rows][K / 32] the groups' sums (qml_tensor_quant_rows s): the min terms of Q4_K / Q5_K
+    uint32_t       split;              // 1: the sum over K may run in parts added in a fixed order (other bits) where that spreads a
+                                       //    short pass over the GPU better (sm89); 0: as before
 } qml_device_i8_gemm_t;
 
 //------------------------------------------------------------

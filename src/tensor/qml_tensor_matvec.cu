@@ -846,7 +846,9 @@ template <int OP, uint32_t KS, uint32_t NS> __global__ void __launch_bounds__(k_
 
 //------------------------------------------------------------
 //Func : q8r_blocks
-//matvec_q8r_k's grid for a device, as xr_blocks: the blocks that fit on all its SMs at once; only on compute capability 10
+//matvec_q8r_k's grid for a device, as xr_blocks: the blocks that fit on all its SMs at once; on compute capability 10 and 9
+//(H200: Mistral 5 with --image-dtype q8_0, the Q8_0 rows by the generic Q8_0 kernels before, 1 / 4 / 8 users 14.79 / 25.8 / 47.0 ->
+//10.95 / 19.7 / 29.7 ms a step)
 //  in: OP, KS, NS
 // out: blocks (0: the kernel does not run here)
 //------------------------------------------------------------
@@ -861,7 +863,7 @@ template <int OP, uint32_t KS, uint32_t NS> uint32_t q8r_blocks()
             cudaGetLastError();
             return 0u;
         }
-        return major == 10 ? QML_CAST(uint32_t, sms * per) : 0u;
+        return major == 10 || major == 9 ? QML_CAST(uint32_t, sms * per) : 0u;
     });
 }
 
@@ -883,7 +885,7 @@ template <int OP, uint32_t KS, uint32_t NS> bool q8r_rows(const xr_parts_t & c, 
 
 //------------------------------------------------------------
 //Func : q8r_launch
-//fp32 input rows times QML_TENSOR_T_Q8_0R weights by matvec_q8r_k (compute capability 10, K a multiple of 32 up to 16,384,
+//fp32 input rows times QML_TENSOR_T_Q8_0R weights by matvec_q8r_k (compute capability 10 or 9, K a multiple of 32 up to 16,384,
 //ungated, 16-byte aligned): up to three parts with the same input rows, K and norm (op STORE), or one part (op STORE, ADD or RELU2); the input
 //rows in launches of up to 8 (each launch reads the weights again)
 //  in: parts; n; st
@@ -1736,10 +1738,14 @@ template <int T, bool W16, uint32_t CV = 0> void launch_qw(const qml_tensor_mv_t
 //every chunk of up to k_chunk input rows of an int8-input call; rows of blocks that are not 4-byte aligned (Q3_K, Q6_K,
 //Q4_0, Q8_0, MXFP4) staged in shared memory (the aligned span around each row) when the call has one input row: whole
 //rows when 4 warps' rows fit 48 KB, else k_stage_values at a time, double buffered (B200: output layer Q6_K 125 -> 97 us; with 8 rows
-//slower, 11.2 -> 14.5 us for attn_q Q3_K; H200 Qwen3.5-27B Q8_0 ffn_down, K 17408, unstaged 60.6 us)
+//slower, 11.2 -> 14.5 us for attn_q Q3_K; H200 Qwen3.5-27B Q8_0 ffn_down, K 17408, unstaged 60.6 us). Q4_K rows (4-byte aligned) staged too
+//on compute capability 8.x (RTX 4090, Muse Glimmer 1.5 INT4 Q4_K, one row: decode 19.19 -> 17.84 ms a token, the same tokens;
+//H100 / H200 and B200 not measured, unchanged)
 //  in: p; st
 // out: none
 //------------------------------------------------------------
+inline bool is_cc8();
+
 template <int T> void launch_q(const qml_tensor_mv_t & p, cudaStream_t st)
 {
     if (use_mma(p))
@@ -1751,7 +1757,7 @@ template <int T> void launch_q(const qml_tensor_mv_t & p, cudaStream_t st)
     const bool two = is_gated(p.op);
     const size_t sm = QML_CAST(size_t, 4) * (two ? 2 : 1) * stage_bytes(QML_CAST(uint32_t, rowb));
     const bool stage_off = !qml_env_flag(QML_ENV_NK_MV_STAGE, 1);       // 0 (diagnosis): no staging, the same bits
-    const bool w16 = fmt<T>::bb % 4 != 0 && p.S == 1 && !stage_off;
+    const bool w16 = (fmt<T>::bb % 4 != 0 || (T == QML_TENSOR_T_Q4_K && is_cc8())) && p.S == 1 && !stage_off;
     const size_t smc = QML_CAST(size_t, 2) * 4 * (two ? 2 : 1) * stage_bytes(k_stage_values / fmt<T>::bv * fmt<T>::bb);
     if (w16 && sm <= 48 * 1024 && p.K <= k_stage_values)
         launch_qw<T, true>(p, sm, st);
@@ -2928,6 +2934,7 @@ qml_tensor_status_t qml_tensor_matvec3(const qml_tensor_mv_t * parts, uint32_t n
             return QML_TENSOR_E_ARG;
         const uint32_t rowb = p.K / values * bytes;
         const size_t sb = stage_bytes(rowb);
+        // (Q4_K not staged here: RTX 4090 Muse Glimmer Q | gate, K, V staged 18.03 against 17.84 ms a token)
         if (bytes % 4 != 0 && 4 * sb <= 48 * 1024 && p.S == 1 && !stage_off)
             c.staged |= 1u << j, c.stage_stride = std::max<uint32_t>(c.stage_stride, QML_CAST(uint32_t, sb));
         c.part[j] = p;

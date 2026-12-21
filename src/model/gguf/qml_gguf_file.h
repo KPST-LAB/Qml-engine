@@ -79,14 +79,14 @@ bool qml_gguf_type_layout(int type, int64_t * blck, size_t * size);
 // header (v: 2 or 3), alignment (general.alignment, default 32), start of the tensor data, counts
 uint32_t     qml_gguf_get_version(const qml_gguf_t * g);
 size_t       qml_gguf_get_alignment(const qml_gguf_t * g);
-size_t       qml_gguf_get_data_offset(const qml_gguf_t * g);
+QML_API size_t       qml_gguf_get_data_offset(const qml_gguf_t * g);
 int64_t      qml_gguf_get_n_kv(const qml_gguf_t * g);
-int64_t      qml_gguf_get_n_tensors(const qml_gguf_t * g);
+QML_API int64_t      qml_gguf_get_n_tensors(const qml_gguf_t * g);
 
 // metadata by key id (qml_gguf_find_key: -1 when absent); a getter of another type than the key's returns 0 / NULL
 QML_API int64_t      qml_gguf_find_key(const qml_gguf_t * g, const char * key);
 const char * qml_gguf_get_key(const qml_gguf_t * g, int64_t id);
-int          qml_gguf_get_kv_type(const qml_gguf_t * g, int64_t id);
+QML_API int          qml_gguf_get_kv_type(const qml_gguf_t * g, int64_t id);
 uint8_t      qml_gguf_get_val_u8(const qml_gguf_t * g, int64_t id);
 int8_t       qml_gguf_get_val_i8(const qml_gguf_t * g, int64_t id);
 uint16_t     qml_gguf_get_val_u16(const qml_gguf_t * g, int64_t id);
@@ -100,17 +100,17 @@ double       qml_gguf_get_val_f64(const qml_gguf_t * g, int64_t id);
 QML_API bool         qml_gguf_get_val_bool(const qml_gguf_t * g, int64_t id);
 QML_API const char * qml_gguf_get_val_str(const qml_gguf_t * g, int64_t id);
 // arrays: element type, count, the values packed as the format stores them (numbers and bools; NULL for strings), a string
-int          qml_gguf_get_arr_type(const qml_gguf_t * g, int64_t id);
-size_t       qml_gguf_get_arr_n(const qml_gguf_t * g, int64_t id);
-const void * qml_gguf_get_arr_data(const qml_gguf_t * g, int64_t id);
+QML_API int          qml_gguf_get_arr_type(const qml_gguf_t * g, int64_t id);
+QML_API size_t       qml_gguf_get_arr_n(const qml_gguf_t * g, int64_t id);
+QML_API const void * qml_gguf_get_arr_data(const qml_gguf_t * g, int64_t id);
 const char * qml_gguf_get_arr_str(const qml_gguf_t * g, int64_t id, size_t i);
 
 // tensors by index: name, type, ne (QML_GGUF_MAX_DIMS values, 1 past n_dims), offset in the data section, bytes
-const char *    qml_gguf_get_tensor_name(const qml_gguf_t * g, int64_t i);
-int             qml_gguf_get_tensor_type(const qml_gguf_t * g, int64_t i);
-const int64_t * qml_gguf_get_tensor_ne(const qml_gguf_t * g, int64_t i);
+QML_API const char *    qml_gguf_get_tensor_name(const qml_gguf_t * g, int64_t i);
+QML_API int             qml_gguf_get_tensor_type(const qml_gguf_t * g, int64_t i);
+QML_API const int64_t * qml_gguf_get_tensor_ne(const qml_gguf_t * g, int64_t i);
 uint32_t        qml_gguf_get_tensor_n_dims(const qml_gguf_t * g, int64_t i);
-size_t          qml_gguf_get_tensor_offset(const qml_gguf_t * g, int64_t i);
-size_t          qml_gguf_get_tensor_size(const qml_gguf_t * g, int64_t i);
+QML_API size_t          qml_gguf_get_tensor_offset(const qml_gguf_t * g, int64_t i);
+QML_API size_t          qml_gguf_get_tensor_size(const qml_gguf_t * g, int64_t i);
 
 #endif // QML_GGUF_FILE_H

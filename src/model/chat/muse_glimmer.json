@@ -1,0 +1,13 @@
+{
+  "format": "muse_glimmer",
+  "note": "Meta Muse Glimmer: turns, tools and results from the model's own jinja template (derived); the answer is <|start|>assistant to=RECIPIENT<|message|>TEXT turns: to=self the reasoning (ended by <|eom|>), to=user the answer (ended by <|eot|>).",
+  "priority": 30,
+  "match": { "vocab": ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|patch|>"] },
+  "kind": "jinja",
+  "turns": { "style": "derived" },
+  "tools": "template",
+  "calls": "template",
+  "results": "template",
+  "answer": "channel_or_tag",
+  "reasoning": [{ "contains": "assistant to=self<|message|>", "style": "think", "open": " to=self<|message|>", "close": "<|eom|><|start|>assistant to=user<|message|>" }]
+}

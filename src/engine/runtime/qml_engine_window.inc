@@ -163,6 +163,55 @@ qml_status_t tawt_cut_log(qml_engine * e, slot_t & s, req_t * q, std::vector<qml
 }
 
 //------------------------------------------------------------
+//Func : tail_fill
+//the rows a restore left to the request's prefill (s.tail_rows past n_kv) computed now, so tawt_cut finds the KV complete:
+//before, a turn that needed a cut skipped it (tawt_cut cuts only a complete KV or none) and failed with "context full",
+//every time again (B200 Mistral 5 24 h run: n_tokens 3220, KV 3058, ctx 4096, a 20-token question refused with 400; a turn shorter than
+//capture_min_delta is not captured, so a restore after it leaves rows)
+//  in: e — engine; s — slot (0 < n_kv < rows; tail_rows may count rows an answer rewind took off since the restore)
+// out: QML_OK (n_kv == rows, tail_rows 0), exec errors (n_kv where the failed pass began)
+//------------------------------------------------------------
+qml_status_t tail_fill(qml_engine * e, slot_t & s)
+{
+    const int i = QML_CAST(int, &s - e->slots.data());
+    const uint32_t n = QML_CAST(uint32_t, s.rows.size());
+    const qml_hparams_t & rh = e->model->hparams;
+    uint32_t chunk = std::max(e->p.n_batch, e->p.n_batch_prefill);
+    if (rh.swa_ring && rh.swa_ring > rh.n_swa)
+        chunk = std::min(chunk, rh.swa_ring - rh.n_swa);       // a sliding-window ring takes ring - window rows a pass
+    while (s.n_kv < n)
+    {
+        uint32_t k = std::min(chunk, n - s.n_kv);
+        if (!s.images.empty())
+            k = img_cut(s, s.n_kv, k);                         // an image's rows in one pass
+        std::vector<int32_t> toks(k);
+        for (uint32_t j = 0; j < k; j++)
+            toks[j] = s.rows[s.n_kv + j].token_id;
+        qml_batch_seq_t sq;
+        memset(&sq, 0, sizeof sq);
+        sq.owner_hash = s.owner;
+        sq.slot = i;
+        sq.pos0 = QML_CAST(int32_t, s.n_kv);
+        sq.n_tokens = k;
+        sq.is_prefill = 1;
+        sq.pos_delta = s.images.empty() ? 0 : img_delta(s, s.n_kv);
+        sq.think_off = s.kv_think_off ? 1 : 0;
+        std::vector<qml_batch_rows_t> brows;
+        std::deque<std::vector<int32_t>> img_hw;
+        std::vector<std::shared_ptr<std::vector<float>>> img_keep;
+        qml_status_t r = s.images.empty() ? QML_OK : img_pass(e, s, s.n_kv, k, 0, brows, img_hw, img_keep);
+        qml_batch_t b = { toks.data(), &sq, k, 1, brows.data(), QML_CAST(uint32_t, brows.size()), nullptr, 0, nullptr, nullptr };
+        if (r == QML_OK)
+            r = qml_exec_forward(e->x, &b, nullptr);
+        if (r != QML_OK)
+            return r;                                          // the request fails; the rows past n_kv stay for the next one
+        s.n_kv += k;
+    }
+    s.tail_rows = 0;
+    return QML_OK;
+}
+
+//------------------------------------------------------------
 //Func : tawt_cut
 //TAWT, kept-KV form: the history between the
 //system prefix and the kept tail goes to the archive (store renumbers the
@@ -185,6 +234,23 @@ qml_status_t tawt_cut(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_tok
     const uint32_t reserve = reserve_of(e, req_np(e, q->r), W);
     if (W && !first && n && !s.n_kv && s.tail_rows == n && !s.repair && n + rows.size() + reserve > W)
         return tawt_cut_log(e, s, q, rows, W, reserve);      // no KV (a REBUILD restore): the log alone is cut
+    if (W && !first && s.n_kv && s.n_kv < n && !s.repair && n + rows.size() + reserve > W)
+    {
+        // a restore left rows to the request's prefill and the turn needs a cut: those rows first (recurrent states must
+        // stand at n_kv; otherwise the KV is dropped and the log alone is cut, as for a REBUILD)
+        const uint32_t si = QML_CAST(uint32_t, &s - e->slots.data());
+        if (qml_exec_state_bytes(e->x) && qml_exec_state_at(e->x, si, s.owner) != QML_CAST(int32_t, s.n_kv))
+        {
+            s.n_kv = 0;
+            s.tail_rows = n;
+            qml_kv_pool_set_used(e->pool, si, 0);
+            stat(e, ST_STATE_RESET, 1);
+            return tawt_cut_log(e, s, q, rows, W, reserve);
+        }
+        const qml_status_t r = tail_fill(e, s);
+        if (r != QML_OK)
+            return r;
+    }
     if (!W || s.n_kv != n)
         return QML_OK;
     if (n + rows.size() + reserve <= W)

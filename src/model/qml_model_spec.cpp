@@ -86,10 +86,10 @@ const struct { const char * name; double v; } k_enum_values[] = {
 
 // what code a spec may name: rule operations, hooks of the loaders, HF tensor transforms
 const char * const k_ops[] = { "inv_sqrt", "mul", "first_index_plus1", "reduce_by", "array4", "gemma3_query_scale", "longrope_attn_factor" };
-const char * const k_gguf_hooks[] = { "gemma4", "deepseek2", "qwen4exp" };
+const char * const k_gguf_hooks[] = { "gemma4", "deepseek2", "qwen4exp", "muse_glimmer" };
 const char * const k_hf_hooks[] = { "gemma4", "deepseek2", "raon1", "mistral5" };
 const char * const k_xforms[] = { "qwen35_linear_attn", "llama3_rope_freqs", "longrope_factors", "gemma4_rope_freqs", "qwen3next_linear_attn",
-                                   "qwen3vlmoe_experts", "raon1_linear_attn", "ergo" };
+                                   "qwen3vlmoe_experts", "raon1_linear_attn", "ergo", "muse_glimmer" };
 
 // ids with an enum value (the arch field of a model; specs added later have none)
 const struct { const char * id; qml_arch_t a; } k_arch_ids[] = {
