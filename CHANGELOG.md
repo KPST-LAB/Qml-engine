@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 — Mistral 5 Flash Preview, RTX 3080 experts from the model file, Amazon Ergo on two B200
 
 - **Mistral 5 Flash Preview 422B** (`mistral5`, text) on two B200 or two H200: tekken tokenizer, gated delta product layers,
   three-lane residual, latent MoE. Two B200 with `--image-dtype q8_0`: 9.7-9.9 ms/token for one user, 298 tokens/s for 8
