@@ -1,21 +1,81 @@
 # Changelog
 
-## 0.1.2 — Mistral 5 Flash Preview, RTX 3080 experts from the model file, Amazon Ergo on two B200
+## 0.1.2 — Mistral 5 Flash Preview, Amazon Ergo on two B200, RTX 3080, stored KV for Qwen4
 
-- **Mistral 5 Flash Preview 422B** (`mistral5`, text) on two B200 or two H200: tekken tokenizer, gated delta product layers,
-  three-lane residual, latent MoE. Two B200 with `--image-dtype q8_0`: 9.7-9.9 ms/token for one user, 298 tokens/s for 8
-  users with `--batch-invariant off`. Not yet: the sparse-attention indexer, multi-token prediction, image input.
-- **RTX 3080 10 GB with 16 GB of host memory:** Qwen4-35B-A3B Q8_0 and UD-Q4_K_XL start with `--expert-host hybrid`;
-  the experts that fit neither the GPU cache nor the host budget stay in the model file and are copied in as needed.
-  UD-Q4_K_XL one user: 65.5 ms/token English, 40.3 ms/token Korean (SATA SSD). Qwen3-30B-A3B Q4_K_M: 48.4 / 25.7 ms/token.
+### Highlights
+
+- **Mistral 5 Flash Preview 422B** (`mistral5`, text) on two B200 or two H200: tekken tokenizer and chat format,
+  gated delta product layers, three-lane residual, latent MoE with clamped ReLU^2. Two B200 with `--image-dtype q8_0`:
+  9.7-9.9 ms/token for one user, 298 tokens/s for 8 users with `--batch-invariant off`. Two H200: 14.8 ms/token,
+  8 users 47.0 ms a step (needs `--prefill-batch 1024`).
 - **Amazon Ergo 1.1T on two B200:** one user 24.67 -> 23.73 ms/token (42 tokens/s) with the same answers: Q, K and V
   in one launch, the norms and residual blends in one launch, ReLU^2 in the shared expert's up projection.
-  With `--image-dtype q8_0` the dense matrices become Q8_0 at load: 19.6-20.0 ms/token (50 tokens/s); the answers
-  differ from BF16, so it is off by default (B200 only).
-- **Fixes:** `--ctx 16384` with `--expert-host` no longer returns HTTP 500 late in long chats; TAWT cuts the history of
-  a session restored by recomputation instead of failing with "context full"; stored KV restores for Qwen4 (n-gram
-  embedding state) and for `--gpus N`.
-- **GGUF:** the n-gram table in IQ4_NL (the current Qwen4-35B-A3B UD-Q4_K_XL files).
+  `--image-dtype q8_0` now also applies to a BF16 model: the dense matrices become Q8_0 at load, 19.6-20.0 ms/token
+  (50 tokens/s), 4 users 47-50 tokens/s; the answers differ from BF16, so it is off by default (compute capability 10 only).
+- **RTX 3080 10 GB with 16 GB of host memory:** with `--expert-host hybrid` the experts that fit neither the GPU cache
+  nor the host budget stay in the model file and are copied in as needed. Qwen4-35B-A3B UD-Q4_K_XL one user
+  65.5 ms/token English, 40.3 ms/token Korean (SATA SSD); Qwen3-30B-A3B Q4_K_M 48.4 / 25.7 ms/token.
+- **Stored KV for Qwen4:** the stored state now holds the per-layer n-gram embedding histories, so a Qwen4 session
+  continues from its stored KV after a restart instead of being computed again. Stored KV is also captured and restored
+  for a model split over GPUs (`--gpus N`).
+- **GGUF:** the n-gram table in IQ4_NL is read, so the current Hugging Face Qwen4-35B-A3B UD-Q4_K_XL files start.
+- **Jetson AGX Thor:** Q6_K expert down rows staged at their own offsets (17.49 -> 16.6 ms/token, the same bits); the
+  shared expert added inside the hyper-connection mix (40 launches fewer a token); DeepSeek-V4.1-Flash long prompts
+  run their (token, expert) pairs in expert order (4,968-token first token 146.8 -> 133.9 s, the same output).
+- **Web UI skills:** Agent Skills folders (`SKILL.md`) registered per tenant or user; the enabled skills go into the
+  first request of a new chat and into scheduled tasks. Scripts inside a skill are never run.
+- **Documents:** the README shows the measured results of conversation memory (TAWT and RIG) with their conditions;
+  `docs/index.md` is the front page for GitHub Pages.
+
+### Fixes
+
+- `--ctx 16384` with `--expert-host` no longer returns HTTP 500 late in long chats (640 MiB more GPU memory kept free
+  when the context is longer than one prefill pass).
+- TAWT cuts the history of a session restored by recomputation instead of failing with "context full" (HTTP 400).
+- A `session_id` session keeps its own system text when the tools of a request change.
+- Shared kernels widened for Mistral 5 keep the same results for the existing models (checked on B200, H200,
+  RTX A6000, Jetson AGX Thor, RTX 3080); the BF16 matrix-vector kernel carries no Q8_0 code (H200 Qwen4 back to 3.80 ms).
+
+### Tested devices
+
+Each device built this release's code from a fresh folder and ran the checks of 0.1.1: build, unit tests, the same
+fixed requests as the previous build on the same day (identical answers) and their speed, a 14-turn conversation past
+the context (TAWT), 12 users on 4 slots (no answer holds another user's code), session encryption, and access control.
+
+| Device | `QML_SM` | Model | Result |
+|---|---|---|---|
+| 2 x B200 | 100 | Qwen4-35B-A3B BF16, Amazon Ergo 1.1T, Mistral 5 Flash Preview | pass |
+| 2 x H200 | 90 | Qwen4-35B-A3B BF16 (3.80 ms/token, as 0.1.1) | pass |
+| RTX A6000 | 86 | Qwen4-35B-A3B Q8_0 | pass |
+| RTX 4090 | 89 | Qwen4-35B-A3B Q8_0 (experts in host memory), web UI | pass |
+| Jetson AGX Thor | 110 | Qwen4-35B-A3B Q8_0 | pass |
+| RTX 3080 10 GB | 86 | Qwen4-35B-A3B, Qwen3-30B-A3B GGUF (experts read from the model file) | pass |
+| Jetson AGX Orin 32 GB | 87 | Qwen4-35B-A3B UD-Q4_K_XL | pass, except one encryption item (see Known limits) |
+| RTX 4070 Laptop | 89 | — | not run for this release |
+
+### Upgrade notes
+
+- **Stored sessions:** Qwen4 sessions stored by 0.1.1 hold no n-gram histories; they are computed again once from their
+  token log, without error, and stored with the new state from then on. Other stored formats are unchanged.
+- **New behaviour of existing options:** `--image-dtype q8_0` on a BF16 model (compute capability 10; other GPUs keep
+  BF16 with a warning); `--expert-host hybrid` reads experts from the model file when the host budget is full.
+- No API changes. Rebuild per device as in 0.1.1 (`-DQML_SM=86`, `87`, `89`, `90`, `100` or `110`).
+
+### Known limits
+
+- Mistral 5 Flash Preview: no sparse-attention indexer yet (every row is attended to), no multi-token prediction,
+  no image input.
+- Amazon Ergo with `--image-dtype q8_0`: the answers differ from BF16 (on 6 prompts the top token matched at 167 of 173
+  positions before the first difference).
+- Jetson AGX Orin: an encrypted Qwen4 session restored from its stored KV after a restart did not recall an earlier
+  code, while a plain session did; under investigation.
+- A restored session whose stored KV ends before its token log, or whose log fills the context, can get HTTP 400
+  "context full"; fixed after this release.
+
+### Install
+
+See [docs/manual/install.md](docs/manual/install.md). Build with the `QML_SM` of your GPU
+(`86`, `87`, `89`, `90`, `100` or `110`).
 
 ## 0.1.1 — per-device builds, Jetson AGX Thor, NVFP4
 
