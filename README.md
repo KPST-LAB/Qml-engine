@@ -101,7 +101,7 @@ One build per GPU generation (`QML_SM`). Hardware details and options per device
 | RTX 4070 Laptop | 89 | 8 GB | Qwen4-35B-A3B, Qwen3-30B-A3B |
 | Jetson AGX Orin 32 GB | 87 | 32 GB shared | Qwen4-35B-A3B |
 | Jetson AGX Thor | 110 | 128 GB shared | Qwen4-35B-A3B |
-| RTX 3080 | 86 | 10 GB | Qwen4-35B-A3B Q8_0 and UD-Q4_K_XL, Qwen3-30B-A3B Q4_K_M (16 GB host: the experts that fit neither the GPU nor the host are read from the model file) |
+| RTX 3080 | 86 | 10 GB | Qwen4-35B-A3B Q8_0 and UD-Q4_K_XL, Qwen3-30B-A3B Q4_K_M, Nemotron-Labs Cascade-3 30B-A3B (16 GB host: the experts that fit neither the GPU nor the host are read from the model file) |
 
 In progress: A100, V100, TITAN Xp. Inputs: text, images and video into the same session.
 
@@ -131,6 +131,7 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s | |
 | RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q4_K_XL (experts read from the model file) | 65.5 ms English, 40.3 ms Korean (15-25 tok/s) | | |
 | RTX 3080 (16 GB host, SATA SSD) | Qwen3-30B-A3B Q4_K_M (experts read from the model file) | 48.4 ms English, 25.7 ms Korean (21-39 tok/s) | | |
+| RTX 3080 (16 GB host, SATA SSD) | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](docs/manual/convert.md); experts read from the model file) | 59.6-60.9 ms English, 60.0-63.5 ms Korean (16-17 tok/s) | | |
 
 ## 4. Web UI, QMLV-STUDIO and generation
 

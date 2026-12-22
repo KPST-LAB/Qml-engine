@@ -74,6 +74,7 @@ conditions of every row are in [devices.md](manual/devices.md) section 5.
 | RTX 4090 | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 | 3.77 ms (265 tok/s) | |
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | 31 tok/s English, 38 tok/s Korean | |
 | RTX 3080 (16 GB host) | Qwen3-30B-A3B Q4_K_M (experts read from the model file) | 48.4 ms English, 25.7 ms Korean | |
+| RTX 3080 (16 GB host) | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 (experts read from the model file) | 59.6-60.9 ms English, 60.0-63.5 ms Korean | |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | 27.0 ms (37 tok/s) | |
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s |
 

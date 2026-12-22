@@ -166,4 +166,7 @@ llama-quantize --allow-requantize --tensor-type-file tensor_types.txt \
 qml_serve --model Cascade-3-30B-A3B-Q4_0-Q8_0.gguf --store STORE --slots 1 --ctx 4096 --embed-model none
 ```
 
+On a 10 GB GPU add `--batch 256 --prefill-batch 512 --expert-host hybrid`: with the default prefill buffers no GPU memory
+is left for the expert cache and the server does not start.
+
 The script knows Q4_0, Q4_1, Q5_0, Q8_0, F16 and BF16 tensors; it stops at any other type. The new file is 18.3 GB.
