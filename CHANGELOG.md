@@ -5,7 +5,8 @@
 - **NVIDIA Nemotron-H MoE** (`nemotron_h`, GGUF; tested with Nemotron-Labs Cascade-3 30B-A3B): Mamba2 layers, attention
   without RoPE and gate-less ReLU^2 experts with a sigmoid router. RTX 4090, Q4_0: 3.77 ms/token (265 tokens/s) against
   4.07 for llama.cpp on the same file; two plain-text prompts gave the same 128 tokens as llama.cpp.
-  RTX 3080 (10 GB, 16 GB host): 59.6-63.5 ms/token, the experts read from the model file on a SATA SSD.
+  RTX 3080 (10 GB, 16 GB host): 59.6-63.5 ms/token, the experts read from the model file on a SATA SSD. Jetson AGX Thor:
+  14.4-14.6 ms/token, 8 users 122-129 tok/s.
   GGUF only; files with Q4_1 or Q5_0 tensors are converted first ([convert.md](docs/manual/convert.md) section 7). The
   first token takes longer than in llama.cpp (44-56 ms against 36 ms for a prompt of about 30 tokens).
 - **Mistral 5 Flash Preview, multi-token prediction** (`--mtp-tokens 1` with `--gpus 2`): two B200, one user 7.85 -> 5.39
