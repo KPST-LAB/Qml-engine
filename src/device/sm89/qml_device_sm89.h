@@ -49,6 +49,13 @@ int sm89_i8_group_supported(int w_type, uint32_t n_rows, uint32_t K);
 qml_tensor_status_t sm89_i8_group_gemm(const qml_device_i8_group_t * g, cudaStream_t st);
 
 //------------------------------------------------------------
+//Func : sm89_mvq_rows_supported / sm89_mvq_rows
+//the device set's mvq_rows_supported / mvq_rows (device/qml_device.h; qml_device_sm89_mv.cu)
+//------------------------------------------------------------
+int sm89_mvq_rows_supported(const qml_tensor_mv_t * p);
+qml_tensor_status_t sm89_mvq_rows(const qml_tensor_mv_t * p, cudaStream_t st);
+
+//------------------------------------------------------------
 //Func : sm89_attn_dev_supported / sm89_attn_dev_ws_bytes / sm89_attn_dev
 //decode attention of a step with sums in any order (as qml_device_ops_t's attn_dev entries; qml_device_sm89_attn.cu)
 //  in: as qml_device_ops_t

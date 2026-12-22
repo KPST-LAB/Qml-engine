@@ -1,0 +1,17 @@
+{
+  "arch": "nemotron_h",
+  "note": "NVIDIA Nemotron-H MoE (Nemotron 3 Nano 30B-A3B, Nemotron-Labs Cascade-3): blocks of one kind each, every one with its own pre-norm and residual add — Mamba2 (input projection z | x B C | dt, a causal conv with bias and SiLU over x B C, the selective scan with A = -exp(A_log), dt = softplus(dt + dt_bias), D skip, then RMSNorm of y SiLU(z) per group of channels and the output projection), attention (GQA, no RoPE) or MoE (sigmoid router with a selection bias, the selected weights renormalized and times expert_weights_scale, ReLU^2 experts without a gate, a ReLU^2 shared expert). GGUF (llama.cpp nemotron_h_moe): the hook nemotron_h makes a mixer and the MoE block after it one engine layer (the MoE block's attn_norm as ffn_norm); a mixer without an MoE block after it is a layer without FFN.",
+  "match": { "gguf": ["nemotron_h_moe"] },
+  "exec": { "layer": "nemotron", "act": "relu2", "moe": "when_experts", "recurrent": true, "shared_expert": "plain" },
+  "rope": "none",
+  "hooks": { "gguf": "nemotron_h" },
+  "hparams": {
+    "gguf": [
+      { "set": "ssm_d_conv", "key": "{arch}.ssm.conv_kernel", "default": 0 },
+      { "set": "ssm_d_inner", "key": "{arch}.ssm.inner_size", "default": 0 },
+      { "set": "ssm_d_state", "key": "{arch}.ssm.state_size", "default": 0 },
+      { "set": "ssm_dt_rank", "key": "{arch}.ssm.time_step_rank", "default": 0 },
+      { "set": "ssm_n_group", "key": "{arch}.ssm.group_count", "default": 0 }
+    ]
+  }
+}

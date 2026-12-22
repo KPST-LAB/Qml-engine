@@ -179,6 +179,9 @@ const name_entry_t k_names[] =
     { QML_ROLE_LATENT_UP, 1, "latent_up.weight", nullptr },
     { QML_ROLE_LATENT_NORM, 1, "latent_norm.weight", nullptr },
     { QML_ROLE_SHORTCUT_NORM, 1, "shortcut_norm.weight", nullptr },
+    { QML_ROLE_SSM_IN,         1, "ssm_in.weight",              nullptr },
+    { QML_ROLE_SSM_CONV1D_BIAS, 1, "ssm_conv1d.bias",           nullptr },
+    { QML_ROLE_SSM_D,          1, "ssm_d",                      nullptr },
 };
 
 //------------------------------------------------------------

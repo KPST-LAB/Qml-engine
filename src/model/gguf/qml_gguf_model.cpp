@@ -615,6 +615,100 @@ std::vector<split_t> * splits_of(qml_gguf_model_t * g)
 }
 
 //------------------------------------------------------------
+//Func : nemotron_h_layers
+//Nemotron-H GGUF (llama.cpp nemotron_h_moe): each file layer is one block — Mamba2 (no KV heads, no FFN width), attention (KV
+//heads) or MoE (FFN width); a mixer and the MoE block right after it are one engine layer (the MoE block's attn_norm is that
+//layer's ffn_norm)
+//  in: gg; a — key prefix; eng (out) — the engine layer of each file layer; ffn (out) — 1: the file layer is the FFN part;
+//      attn (out) — 1 per engine layer with attention
+// out: engine layers, 0 when the pattern has an MoE block without a mixer before it or no per-layer arrays
+//------------------------------------------------------------
+uint32_t nemotron_h_layers(const qml_gguf_t * gg, const std::string & a, std::vector<int16_t> & eng, std::vector<uint8_t> & ffn,
+                           std::vector<uint8_t> & attn)
+{
+    std::vector<int64_t> hkv, ff;
+    eng.clear(), ffn.clear(), attn.clear();
+    if (!arr_i64(gg, a + ".attention.head_count_kv", hkv) || !arr_i64(gg, a + ".feed_forward_length", ff) || hkv.size() != ff.size())
+        return 0;
+    uint32_t j = 0;
+    bool open = false;                                              // the engine layer j - 1 has a mixer and no FFN part yet
+    for (size_t i = 0; i < hkv.size(); i++)
+    {
+        if (ff[i] > 0)
+        {
+            if (!open)
+                return 0;
+            eng.push_back(QML_CAST(int16_t, j - 1)), ffn.push_back(1), open = false;
+            continue;
+        }
+        attn.push_back(hkv[i] > 0 ? 1 : 0);
+        eng.push_back(QML_CAST(int16_t, j)), ffn.push_back(0), open = true, j++;
+    }
+    return j;
+}
+
+//------------------------------------------------------------
+//Func : nemotron_h_hparams
+//Nemotron-H GGUF: the engine layers (nemotron_h_layers), the attention layers' mask, KV heads (the attention layers' value),
+//the router (sigmoid, the selected weights renormalized as the key says, times expert_weights_scale)
+//  in: gg; a — key prefix; h (in/out)
+// out: QML_OK, QML_ERR_UNSUPPORTED (a pattern the pairing does not take, more than 64 engine layers)
+//------------------------------------------------------------
+qml_status_t nemotron_h_hparams(const qml_gguf_t * gg, const std::string & a, qml_hparams_t * h)
+{
+    std::vector<int16_t> eng;
+    std::vector<uint8_t> ffn, attn;
+    const uint32_t n = nemotron_h_layers(gg, a, eng, ffn, attn);
+    if (!n || n > 64)
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "nemotron_h: layer pattern not taken (%u engine layers)", n);
+    std::vector<int64_t> hkv;
+    arr_i64(gg, a + ".attention.head_count_kv", hkv);
+    h->n_layer = n, h->attn_layer_mask = 0, h->n_head_kv = 0;
+    for (uint32_t l = 0; l < n; l++)
+        if (attn[l])
+            h->attn_layer_mask |= 1ull << l;
+    for (int64_t v : hkv)
+        h->n_head_kv = std::max(h->n_head_kv, QML_CAST(uint32_t, v));
+    for (size_t i = 0; i < hkv.size(); i++)
+        if (hkv[i] > 0 && QML_CAST(uint32_t, hkv[i]) != h->n_head_kv)
+            return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "nemotron_h: KV heads differ between attention layers");
+    h->full_attn_interval = 4;                                       // recurrent layers (attn_layer_mask decides which)
+    h->n_ff = 0;
+    h->expert_gating = QML_GATING_SIGMOID;
+    h->expert_weights_norm = QML_CAST(uint8_t, kv_u32(gg, a + ".expert_weights_norm", 1) ? 1 : 0);
+    h->expert_weights_scale = kv_f32(gg, a + ".expert_weights_scale", 1.0f);
+    h->n_expert_groups = kv_u32(gg, a + ".expert_group_count", 0);
+    h->n_group_used = kv_u32(gg, a + ".expert_group_used_count", 0);
+    return QML_OK;
+}
+
+//------------------------------------------------------------
+//Func : nemotron_h_tensors
+//Nemotron-H GGUF: each block tensor on its engine layer (nemotron_h_layers); an MoE block's attn_norm as the layer's ffn_norm
+//  in: gg; a — key prefix; b (in/out) — the tensor table
+// out: QML_OK, QML_ERR_FORMAT (a block past the pattern)
+//------------------------------------------------------------
+qml_status_t nemotron_h_tensors(const qml_gguf_t * gg, const std::string & a, qml_model_base_t & b)
+{
+    std::vector<int16_t> eng;
+    std::vector<uint8_t> ffn, attn;
+    nemotron_h_layers(gg, a, eng, ffn, attn);
+    for (uint32_t i = 0; i < b.n_tensors; i++)
+    {
+        qml_tensor_desc_t & t = b.tensors[i];
+        int layer = -1, pos = 0;
+        if (sscanf(t.name, "blk.%d.%n", &layer, &pos) != 1 || pos <= 0)
+            continue;
+        if (layer < 0 || QML_CAST(size_t, layer) >= eng.size())
+            return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "nemotron_h: %s past the layer pattern", t.name);
+        t.layer = eng[QML_CAST(size_t, layer)];
+        if (ffn[QML_CAST(size_t, layer)] && t.role == QML_ROLE_ATTN_NORM)
+            t.role = QML_CAST(uint16_t, QML_ROLE_FFN_NORM);
+    }
+    return QML_OK;
+}
+
+//------------------------------------------------------------
 //Func : muse_glimmer_hparams
 //Muse Glimmer GGUF (llama.cpp muse-glimmer): the window pattern is one bool per layer (true = window); swa_pattern = the first
 //full layer, counted from 1 (every 4th); the rotation adjacent pairs (rope norm)
@@ -1245,6 +1339,8 @@ extern "C" qml_status_t qml_gguf_open(const char * path, const qml_model_params_
             hs = qwen4exp_hparams(gg, a, &h);
         else if (hs == QML_OK && sp->gguf_hook == "muse_glimmer")
             hs = muse_glimmer_hparams(gg, a, &h);
+        else if (hs == QML_OK && sp->gguf_hook == "nemotron_h")
+            hs = nemotron_h_hparams(gg, a, &h);
         if (hs != QML_OK)
         {
             g_close(&g->base);
@@ -1437,6 +1533,16 @@ extern "C" qml_status_t qml_gguf_open(const char * path, const qml_model_params_
         {
             g_close(&g->base);
             return qs;
+        }
+    }
+    // nemotron_h: each block on its engine layer (a mixer and the MoE block after it)
+    if (b.spec && b.spec->gguf_hook == "nemotron_h")
+    {
+        const qml_status_t ns = nemotron_h_tensors(gg, a, b);
+        if (ns != QML_OK)
+        {
+            g_close(&g->base);
+            return ns;
         }
     }
     // muse_glimmer: Q | gate, the token table and the output matrix from its side file

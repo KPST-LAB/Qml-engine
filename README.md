@@ -97,7 +97,7 @@ One build per GPU generation (`QML_SM`). Hardware details and options per device
 | 2 x B200 | 100 | 180 GB each | Amazon Ergo 1.1T, Mistral 5 Flash Preview 422B, Qwen4-35B-A3B, DeepSeek-V4.1-Flash, Qwen3-30B-A3B, Llama 3.1 70B |
 | H200 (1 or 2) | 90 | 141 GB each | Qwen4-35B-A3B, DeepSeek-V4.1-Flash, Gemma 4 31B, Qwen3-VL-30B-A3B, gpt-oss-20b, Qwen3-32B, Llama-3.1-8B, Muse Glimmer 1.5 30B; 2 GPUs: Amazon Ergo 1.1T, Mistral 5 Flash Preview 422B; generation models (section 4.3) |
 | RTX A6000 | 86 | 48 GB | Qwen4-35B-A3B; MiniMax-H3, Wan2.2 T2V-A14B |
-| RTX 4090 | 89 | 24 GB | Qwen4-35B-A3B, Muse Glimmer 1.5 30B (Meta INT4 GGUF), Qwen3.5-35B-A3B, Gemma 4 E2B, GLM-4.7-Flash, gpt-oss-20b, Llama, Mistral and smaller Qwen models |
+| RTX 4090 | 89 | 24 GB | Qwen4-35B-A3B, Muse Glimmer 1.5 30B (Meta INT4 GGUF), Nemotron-Labs Cascade-3 30B-A3B, Qwen3.5-35B-A3B, Gemma 4 E2B, GLM-4.7-Flash, gpt-oss-20b, Llama, Mistral and smaller Qwen models |
 | RTX 4070 Laptop | 89 | 8 GB | Qwen4-35B-A3B, Qwen3-30B-A3B |
 | Jetson AGX Orin 32 GB | 87 | 32 GB shared | Qwen4-35B-A3B |
 | Jetson AGX Thor | 110 | 128 GB shared | Qwen4-35B-A3B |
@@ -113,10 +113,10 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | 2 x B200 | Amazon Ergo 1.1T (experts mostly in host memory) | 23.7-23.9 ms (42 tok/s) | 4, different prompts: 42-45 tok/s | |
 | 2 x B200 | Amazon Ergo 1.1T, dense matrices as Q8_0 at load (`--image-dtype q8_0`; answers differ from BF16, off by default) | 19.6-20.0 ms (50 tok/s) | 4, different prompts: 47-50 tok/s | |
 | B200 | Qwen4-35B-A3B BF16 | 3.54 ms (282 tok/s) | 64: 5,727-5,737 tok/s | 5,984 tok/s |
-| 2 x B200 | Mistral 5 Flash Preview 422B, dense matrices as Q8_0 at load (`--image-dtype q8_0`) | 9.7-9.9 ms (101 tok/s) | 8, `--batch-invariant off`: 26.9 ms a step (298 tok/s) | |
+| 2 x B200 | Mistral 5 Flash Preview 422B, dense matrices as Q8_0 at load (`--image-dtype q8_0`), multi-token prediction (`--mtp-tokens 1`), `--batch-invariant off` | 5.37 ms (186 tok/s) | 8: 12.30 ms a token (650 tok/s) | |
 | 2 x B200 | DeepSeek-V4.1-Flash | 5.63 ms; 3.29-3.53 ms with speculative decoding | | 5.50 ms |
 | B200 | Llama 3.1 70B Q4_K_M | 19.43 ms (51.5 tok/s) | | |
-| 2 x H200 | Mistral 5 Flash Preview 422B, `--image-dtype q8_0` | 10.1 ms (99 tok/s) | 8, `--batch-invariant off`: 25.0 ms a step (320 tok/s) | |
+| 2 x H200 | Mistral 5 Flash Preview 422B, `--image-dtype q8_0`, `--batch-invariant off` | 8.49 ms (118 tok/s) | 8: 15.0 ms a step (533 tok/s) | |
 | 2 x H200 | Amazon Ergo 1.1T | 53.4 ms (18.7 tok/s) | 4, one prompt: 25.9 tok/s | |
 | H200 | Qwen4-35B-A3B BF16, multi-token prediction | 2.64 ms (379 tok/s) | 32: 3,630 tok/s | 3,784 tok/s |
 | H200 | DeepSeek-V4.1-Flash (GPU, host memory, SSD) | 12.74 ms; 11.1 ms with CPU expert threads | | |
@@ -124,7 +124,8 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | RTX A6000 | Qwen4-35B-A3B Q8_0 | 8.41 ms (119 tok/s) | 8: 313-316 tok/s | |
 | RTX 4090 | Qwen4-35B-A3B Q8_0 (38 GB on 24 GB) | 9.00 ms (111 tok/s) | 8: 140.6 tok/s | |
 | RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF (the same text as llama.cpp, 18.24 ms) | 17.84 ms (56 tok/s) | | |
-| RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF, DFlash-2 drafter (`--draft-model`, `--mtp-tokens 15`) | 6.52 ms (153 tok/s), mean of 4 prompts | | |
+| RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF, DFlash-2 drafter (`--draft-model`, `--mtp-tokens 15`) | 6.12 ms (163 tok/s), mean of 4 prompts, the same tokens as without the drafter | | |
+| RTX 4090 | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](docs/manual/convert.md); llama.cpp on the same file: 4.07 ms) | 3.77 ms (265 tok/s), 4 prompts | | |
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | 31 tok/s English, 38 tok/s Korean | | |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | 27.0 ms (37 tok/s) | | |
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s | |

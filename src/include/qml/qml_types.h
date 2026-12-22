@@ -408,6 +408,11 @@ typedef enum
     QML_ROLE_LATENT_UP           = 171,   // [latent -> n_embd]
     QML_ROLE_LATENT_NORM         = 172,   // [latent]
     QML_ROLE_SHORTCUT_NORM       = 173,   // [n_embd]
+    // Nemotron-H's Mamba2 layer: the input projection [z (H P) | x B C (H P + 2 G N) | dt (H)] rows, the conv's bias, the
+    // skip factor D per head
+    QML_ROLE_SSM_IN              = 174,
+    QML_ROLE_SSM_CONV1D_BIAS     = 175,
+    QML_ROLE_SSM_D               = 176,
 } qml_tensor_role_t;
 
 //------------------------------------------------------------

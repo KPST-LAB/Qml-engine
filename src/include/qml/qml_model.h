@@ -69,6 +69,9 @@ typedef enum
                         // expert, the residual blended with the branch per channel, every 4th layer global without RoPE
     QML_ARCH_MISTRAL5 = 21, // Mistral 5 (Mistral format: params.json, tekken.json): a 3-stream wide residual, gated delta product
                             // and sparse MQA mixers, latent MoE with MXFP4 experts, clamped ReLU^2 (docs/MODEL-MISTRAL5.md)
+    QML_ARCH_NEMOTRON_H = 22, // NVIDIA Nemotron-H MoE (Nemotron 3 Nano, Cascade-3): Mamba2 / attention without RoPE / MoE blocks
+                              // of their own, ReLU^2 experts without a gate and a shared expert; a mixer and the MoE block after it
+                              // are one engine layer (the GGUF hook nemotron_h)
 } qml_arch_t;
 
 //------------------------------------------------------------
@@ -371,7 +374,9 @@ typedef struct
     uint8_t  vocab_only;     // read metadata + vocabulary, skip tensor table
     uint8_t  use_image;      // prefer a prepared weight image if valid (qml_model_load.h)
     uint8_t  verify_rows;    // validate tensor values while loading (slow)
-    uint8_t  reserved[11];   // size multiple of 8 (nested in qml_engine_params_t)
+    uint8_t  mtp;            // Mistral 5: the MTP layer's weights too (a weight image and KV rows of their own;
+                             // qml_engine_create sets it from mtp_tokens), 0 = without them, as other loaders' models have their own
+    uint8_t  reserved[10];   // size multiple of 8 (nested in qml_engine_params_t)
 } qml_model_params_t;
 QML_PACK_END
 

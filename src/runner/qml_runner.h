@@ -151,6 +151,9 @@ typedef struct
     // (fp32 [Hv][Sv][Sk])
     qml_runner_w_t   wide_read, wide_write, wide_retain;
     qml_runner_w_t   latent_down, latent_up, latent_norm, shortcut_norm;
+    // Nemotron-H Mamba2 (attn kind mamba2): ssm_z, ssm_qkv and ssm_alpha are the z, x B C and dt rows of the input projection; the
+    // conv's bias f32 [ch], the skip factor f32 [Hv]; ssm_norm f32 [Hv P] (per group of channels); ssm_state fp32 [Hv][P][S]
+    qml_runner_w_t   ssm_conv1d_b, ssm_d;
 } qml_runner_layer_t;
 
 //------------------------------------------------------------
@@ -163,6 +166,7 @@ typedef enum
     QML_RUNNER_ATTN_MLA = 1, // latent attention (deepseek2)
     QML_RUNNER_ATTN_GDN = 2, // gated delta net (recurrent: Qwen3.5 / Qwen3-Next / Qwen4 / Raon-1)
     QML_RUNNER_ATTN_GDP = 3, // gated delta product (Mistral 5: keys and values in steps, a block of mix kind wide)
+    QML_RUNNER_ATTN_MAMBA2 = 4, // Mamba2 selective state space (Nemotron-H)
 } qml_runner_attn_kind_t;
 typedef enum
 {
@@ -171,6 +175,7 @@ typedef enum
     QML_RUNNER_FFN_G4    = 2, // Gemma 4: MLP + experts
     QML_RUNNER_FFN_ERGO  = 3, // Amazon Ergo
     QML_RUNNER_FFN_LATENT_MOE = 4, // Mistral 5: routed experts in a latent width with a shared expert (mix kind wide)
+    QML_RUNNER_FFN_RELU2_MOE = 5, // Nemotron-H: ReLU^2 experts without a gate and a gate-less shared expert, or no FFN (the layer's end)
 } qml_runner_ffn_kind_t;
 typedef enum
 {
@@ -387,6 +392,9 @@ typedef struct
     uint32_t                gdp_steps;
     float                   act_clamp;
     float                   gdp_floor;
+    // Nemotron-H (layers of attn kind mamba2): each Mamba2 head's channels (rec.Hv heads, rec.Hk groups of rec.S state channels;
+    // the x part of the conv is rec.Hv * mamba_p channels), 0: none
+    uint32_t                mamba_p;
 } qml_runner_model_t;
 
 //------------------------------------------------------------
@@ -453,6 +461,24 @@ QML_API qml_status_t qml_runner_step(qml_runner_t * d, const qml_runner_seq_t * 
 //------------------------------------------------------------
 QML_API qml_status_t qml_runner_step_tokens(qml_runner_t * d, const qml_runner_seq_t * seqs, uint32_t n_seqs, const float * temperature, const int32_t * top_k,
                                     const float * top_p, const float * min_p, const uint64_t * seed, int32_t * tokens);
+
+//------------------------------------------------------------
+//Func : qml_runner_step_stages
+//qml_serve --gpus with the step overlap: qml_runner_step_tokens over the GPUs' runners in layer order, the sequences in one part
+//a GPU, so that the GPUs compute different parts at the same time. The next step of every sequence is queued before this
+//call's ids are read: its hidden rows go from GPU to GPU and its tokens from the last GPU to the first on the devices, and a
+//call that brings those tokens at the next rows takes its ids. The runners are made with dec_overlap 0 and, with recurrent
+//states, rs_half (one array for all of them); no sliding-window ring, n-gram states or expert cache. The caller backs one KV
+//row past each sequence's row; qml_runner_step_hold on GPU 0's runner as with qml_runner_step_tokens. With MTP layers each
+//sequence brings a draft (an MTP check), the runners are made with dec_overlap 1 (three state parts a slot), a part's next check
+//is queued once this one's ids are on the host, and the caller backs three KV rows past each sequence's row
+//  in: d — [n_gpus] the runners (GPU g's runner on device g); seqs, n_seqs; temperature, top_k, top_p, min_p, seed;
+//      tokens (out) — host [n_seqs], none deferred; with MTP layers [3 n_seqs] (qml_runner_step_tokens) and a draft for each
+// out: as qml_runner_step (device 0 current)
+//------------------------------------------------------------
+QML_API qml_status_t qml_runner_step_stages(qml_runner_t * const * d, uint32_t n_gpus, const qml_runner_seq_t * seqs, uint32_t n_seqs,
+                                    const float * temperature, const int32_t * top_k, const float * top_p, const float * min_p,
+                                    const uint64_t * seed, int32_t * tokens);
 
 //------------------------------------------------------------
 //Func : qml_runner_step_wait
@@ -567,9 +593,9 @@ QML_API qml_status_t qml_runner_prefill_out(qml_runner_t * d, const int32_t * to
 
 //------------------------------------------------------------
 //Func : qml_runner_set_taps
-//from now on every prefill pass copies the inputs of these layers (the residual rows entering each, after the layer before
-//added its output) to out: row t of the pass at out + t * n * n_embd, part k the input of layers[k] (a DFlash drafter's
-//context rows). n = 0: none
+//from now on every prefill pass and decode step copies the inputs of these layers (the residual rows entering each, after
+//the layer before added its output) to out: row t of the pass (sequence t of the step) at out + t * n * n_embd, part k the
+//input of layers[k] (a DFlash drafter's context rows). n = 0: none
 //  in: d; layers [n] (< n_layer); n; out — device [max_rows][n][n_embd] fp32; max_rows — rows a pass may have
 // out: QML_OK, QML_ERR_INVALID_ARG (a layer out of range, a model with several residual streams)
 //------------------------------------------------------------

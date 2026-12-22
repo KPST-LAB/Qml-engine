@@ -287,10 +287,10 @@ qml_status_t tekken_files(const std::string & tk_text, std::string & tok, std::s
 //Hugging Face keys, architectures Mistral5ForCausalLM, and the model's own values under mistral5_* keys (the spec's rules and
 //the executor read them, qml_model_ops_t.get_meta_str): mistral5_mixers one character a block (M gated delta product, *
 //attention), mistral5_ffns (n none, d dense, e mixture of experts)
-//  in: p_text — params.json; cfg (out) — config.json text
+//  in: p_text — params.json; mtp — the MTP layer too (qml_model_params_t.mtp); cfg (out) — config.json text
 // out: QML_OK, QML_E_FORMAT, QML_E_UNSUPPORTED
 //------------------------------------------------------------
-qml_status_t mistral_config(const std::string & p_text, std::string & cfg)
+qml_status_t mistral_config(const std::string & p_text, bool mtp, std::string & cfg)
 {
     qml_json_t p;
     std::string err;
@@ -335,6 +335,14 @@ qml_status_t mistral_config(const std::string & p_text, std::string & cfg)
     cfg += ",\"mistral5_experts\":" + num_s(n(moe, "num_experts", 0)) + ",\"mistral5_experts_used\":" + num_s(n(moe, "num_experts_per_tok", 0));
     cfg += ",\"mistral5_expert_ff\":" + num_s(n(moe, "expert_hidden_dim", 0)) + ",\"mistral5_latent\":" + num_s(n(moe, "expert_latent_dim", 0));
     cfg += ",\"mistral5_routed_scale\":" + num_s(n(moe, "routed_scale", 1)) + ",\"mistral5_clamp\":" + num_s(n(&p, "squared_relu_tanh_clamp_scale", 0));
+    // the MTP layer the runner takes: one, an expert layer without the shortcut read, its input's two parts normed apart (in the
+    // text only when asked for: the text is part of the weight image's name)
+    const qml_json_t * mt = p.get("mtp"), * mm = mt ? mt->get("is_moe") : nullptr, * ms = mt ? mt->get("norm_strategy") : nullptr,
+                     * sc = mt ? mt->get("shortcut_moe") : nullptr;
+    const bool mtp_ok = mm && mm->kind == qml_json_t::BOOL && mm->b && ms && ms->kind == qml_json_t::STR && ms->str == "megatron" &&
+                        !(sc && sc->kind == qml_json_t::BOOL && sc->b) && QML_CAST(int, n(mt, "n_layers", 0)) == 1 && mixers.size() < 64;
+    if (mtp && mtp_ok)
+        cfg += ",\"mistral5_mtp_layers\":1";
     cfg += "}";
     return QML_OK;
 }
@@ -1378,6 +1386,7 @@ qml_status_t mistral5_hf_hparams(const qml_json_t & cfg, qml_hparams_t * h)
     for (uint32_t l = 0; l < h->n_layer; l++)
         if (mx->str[l] == '*')
             h->attn_layer_mask |= 1ull << l;
+    h->mtp_layers = unum(cfg, "mistral5_mtp_layers", 0);
     h->full_attn_interval = 1;                             // recurrent layers present (the mask names the attention ones)
     const uint32_t kh = unum(cfg, "mistral5_gdp_qk_heads", 0), vh = unum(cfg, "mistral5_gdp_v_heads", 0);
     const uint32_t kd = unum(cfg, "mistral5_gdp_qk_dim", 0), vd = unum(cfg, "mistral5_gdp_v_dim", 0);
@@ -1736,7 +1745,7 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                          read_text(std::string(s->dir) + "/tekken.json", tk_t);
     if (mistral)
     {
-        qml_status_t mr = mistral_config(mp_t, cfg_t);
+        qml_status_t mr = mistral_config(mp_t, params && params->mtp, cfg_t);
         if (mr == QML_OK)
             mr = tekken_files(tk_t, tok_t, tc_t);
         if (mr != QML_OK)
@@ -1934,6 +1943,8 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
             if (fs->str[b] != 'n')
                 m5_block_of.push_back(QML_CAST(int, b));          // its FFN
         }
+        if (s->base.hparams.mtp_layers)
+            m5_mixers += '*';                                     // the MTP layer (layer n_layer): attention
     }
     std::vector<qml_json_t> hjs(shards.size());
     for (size_t i = 0; i < shards.size(); i++)
@@ -2170,7 +2181,8 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                     return true;
                 };
                 const auto sigmoid = [](float v) { return 1.0f / (1.0f + std::exp(-v)); };
-                if (nm.compare(0, 4, "mtp_") == 0 || nm.compare(0, 7, "vision_") == 0 || nm.compare(0, 13, "patch_merger.") == 0 ||
+                const bool mtp = nm.compare(0, 4, "mtp_") == 0;
+                if ((mtp && !s->base.hparams.mtp_layers) || nm.compare(0, 7, "vision_") == 0 || nm.compare(0, 13, "patch_merger.") == 0 ||
                     nm.compare(0, 22, "pre_mm_projector_norm.") == 0 || nm.find(".indexer.") != std::string::npos)
                     continue;
                 if (nm == "wide_residual_readout.read_logit")
@@ -2183,13 +2195,17 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                 }
                 int ln = -1, en = -1, pos = 0;
                 char rest[96] = { 0 };
-                if (sscanf(nm.c_str(), "layers.%d.%95s", &ln, rest) == 2 && ln >= 0)
+                const bool mtp_l = mtp && sscanf(nm.c_str(), "mtp_layers.%d.%95s", &ln, rest) == 2 && ln == 0;
+                if (mtp_l || sscanf(nm.c_str(), "layers.%d.%95s", &ln, rest) == 2)
                 {
-                    if (QML_CAST(size_t, ln) >= m5_block_of.size())
+                    if (mtp_l)
+                        ln = 0;
+                    else if (ln < 0 || QML_CAST(size_t, ln) >= m5_block_of.size())
                         return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "%s: sublayer past hybrid_layer_pattern", nm.c_str()));
-                    ln = m5_block_of[QML_CAST(size_t, ln)];
+                    ln = mtp_l ? QML_CAST(int, s->base.hparams.n_layer) : m5_block_of[QML_CAST(size_t, ln)];
                     const std::string r = rest;
-                    m5_block_t & b = m5_blocks[ln];
+                    m5_block_t none;
+                    m5_block_t & b = mtp_l ? none : m5_blocks[ln];
                     static const struct { const char * n; int kind, row; } k_wide[] = {
                         { "attention_connection.reader.read_logit", 0, 0 }, { "ffn_connection.reader.read_logit", 0, 1 },
                         { "shortcut_moe_reader.read_logit", 0, 2 }, { "attention_connection.writer.write_logit", 1, 0 },
@@ -2274,11 +2290,14 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                 }
                 else
                 {
-                    role = nm == "tok_embeddings.weight" ? QML_ROLE_TOKEN_EMBD : nm == "norm.weight" ? QML_ROLE_OUTPUT_NORM
+                    // the MTP layer's fusion [n_embd][embedding | hidden row], the two parts' norms, the norm after the layer
+                    role = nm == "mtp_linear.weight" ? QML_ROLE_MTP_FC_HIDDEN : nm == "mtp_norm_e.weight" ? QML_ROLE_MTP_NORM_EMBD
+                         : nm == "mtp_norm_h.weight" ? QML_ROLE_MTP_NORM_HIDDEN : nm == "mtp_norm.weight" ? QML_ROLE_MTP_NORM_OUT
+                         : nm == "tok_embeddings.weight" ? QML_ROLE_TOKEN_EMBD : nm == "norm.weight" ? QML_ROLE_OUTPUT_NORM
                          : nm == "output.weight" ? QML_ROLE_OUTPUT : QML_ROLE_UNKNOWN;
                     if (role == QML_ROLE_UNKNOWN)
                         return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "%s: not a Mistral 5 tensor", nm.c_str()));
-                    layer = -1;
+                    layer = QML_CAST(int16_t, mtp ? QML_CAST(int, s->base.hparams.n_layer) : -1);
                     m5_mapped = true;
                 }
                 xf = QML_XFORM_NONE;

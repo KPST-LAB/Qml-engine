@@ -663,7 +663,8 @@ template <int T> bool xr3_launch(const qml_tensor_mv_t * parts, uint32_t n, cuda
 //weights with the same input rows, K and norm (matvec_xr3_k's parts; one weight: n 1), by dp4a: thread t takes the 16-value
 //slices t, t + 256, ... of the weight rows and of every input row; each input row (times norm_w when given; the norm's scale
 //after the sums) as int8 codes per 32 values in registers (d = max |x| / 127, codes round(x / d), qml_tensor_quant_rows'
-//codes); k_q8r_rows weight rows a step, the next step's loaded ahead. A row's products and sums depend on neither the other
+//codes); k_q8r_rows weight rows a step, the next step's loaded ahead; a warp's sums of the step's rows and input rows by one
+//tree (warp_sums). A row's products and sums depend on neither the other
 //input rows nor the launch (batch invariance). Not the bits of the BF16 weights' kernels: the weights' and the inputs' codes
 //(B200, one input row, against matvec_xr_k on the BF16 weights the codes came from: 8192 x 8192 23.8 -> 15.7 us, 16384 x
 //8192 43.4 -> 26.2, 262144 x 8192 642 -> 330; output difference 7.5e-3 of the output's rms)
@@ -673,6 +674,8 @@ template <int T> bool xr3_launch(const qml_tensor_mv_t * parts, uint32_t n, cuda
 // out: none
 //------------------------------------------------------------
 constexpr int k_q8r_threads = 256, k_q8r_rows = 2;
+// KS up to 6 (H200, 22,528 x 5,632, against the generic Q8_0 kernel at 1 / 2 / 4 rows: 73 / 92 / 130 -> 36 / 40 / 48 us)
+constexpr uint32_t k_q8r_max_k = 24576;
 template <int OP, uint32_t KS, uint32_t NS> __global__ void __launch_bounds__(k_q8r_threads) matvec_q8r_k(xr_parts_t c, uint32_t s0, uint32_t ns)
 {
     constexpr int NT = k_q8r_threads, NW = NT / 32, RP = k_q8r_rows;
@@ -779,6 +782,7 @@ template <int OP, uint32_t KS, uint32_t NS> __global__ void __launch_bounds__(k_
     {
         if (r0 + gridDim.x * RP < n_out)
             load(r0 + gridDim.x * RP, wn, dn);
+        float acc[RP * NS];                                            // (NS 1: not used)
 #pragma unroll
         for (int r = 0; r < RP; r++)
         {
@@ -793,7 +797,7 @@ template <int OP, uint32_t KS, uint32_t NS> __global__ void __launch_bounds__(k_
 #pragma unroll
             for (uint32_t s = 0; s < NS; s++)
             {
-                float acc = 0.0f;
+                float a = 0.0f;
 #pragma unroll
                 for (uint32_t k = 0; k < KS; k++)
                 {
@@ -801,11 +805,25 @@ template <int OP, uint32_t KS, uint32_t NS> __global__ void __launch_bounds__(k_
                     t = __dp4a(QML_CAST(int, wc[r][k].y), xi[s][k][1], t);
                     t = __dp4a(QML_CAST(int, wc[r][k].z), xi[s][k][2], t);
                     t = __dp4a(QML_CAST(int, wc[r][k].w), xi[s][k][3], t);
-                    acc = __fmaf_rn(__fmul_rn(dw[k], xd[s][k]), QML_CAST(float, t), acc);
+                    a = __fmaf_rn(__fmul_rn(dw[k], xd[s][k]), QML_CAST(float, t), a);
                 }
-                const float v = warp_sum(acc);
-                if (lane == 0)
-                    part[buf][wi][r][s] = v;
+                if constexpr (NS == 1)                                 // two values: a tree each (one tree was 0.2 us slower)
+                {
+                    const float v = warp_sum(a);
+                    if (lane == 0)
+                        part[buf][wi][r][s] = v;
+                }
+                else
+                    acc[r * NS + s] = a;
+            }
+        }
+        if constexpr (NS > 1)
+        {
+            const float v = warp_sums(acc);
+            if (lane % (32 / (RP * QML_CAST(int, NS))) == 0)
+            {
+                const int i = lane / (32 / (RP * QML_CAST(int, NS)));
+                part[buf][wi][i / QML_CAST(int, NS)][i % QML_CAST(int, NS)] = v;
             }
         }
         __syncthreads();                                               // part[buf] of this step (the step two back read already)
@@ -884,10 +902,357 @@ template <int OP, uint32_t KS, uint32_t NS> bool q8r_rows(const xr_parts_t & c, 
 }
 
 //------------------------------------------------------------
+//Func : device_sms
+//  in: none
+// out: the current device's streaming multiprocessors (0: not known)
+//------------------------------------------------------------
+uint32_t device_sms()
+{
+    return qml_tensor_per_device<uint32_t>([] {
+        int dev = 0, sms = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
+            return 0u;
+        return QML_CAST(uint32_t, sms);
+    });
+}
+
+//------------------------------------------------------------
+//Func : matvec_q8m_k
+//matvec_q8r_k's product of up to 8 input rows on int8 tensor cores: the same bits. A tile is 16 weight rows; a task is one of
+//matvec_q8r_k's warps (w: 16 groups of 32 values every 128 groups) for a tile, done by one warp here, which waits for no other
+//warp: pieces of 16 rows x 128 values come into the warp's ring of shared memory by 16-byte copies (a copy instruction takes
+//128 contiguous bytes of four rows; 32 bytes of eight rows, straight into registers, reached 1.7 TB/s on H200), k_q8m_ahead of
+//them in flight across tasks. A group is two mma.sync m16n8k32, each with one 16-value slice's inputs and zeros for the
+//other's: every slice's exact integer sum, then the fp32 products and sums in matvec_q8r_k's order (a lane's slices by k,
+//the lanes by warp_sum's tree, the warps in order). The input rows' codes once a block in shared memory. H200, 8 input rows,
+//5632 x 28160: matvec_q8r_k 106 us, mvb_k (Q8) 89, this 62; 5632 x 7168 35.7 -> 26.3
+//  in: c, s0, ns, OP, KS as matvec_q8r_k (ns <= 8; K a multiple of 512, above 4,096); max_tiles — tiles between two outputs
+// out: none
+//------------------------------------------------------------
+constexpr int k_q8m_threads = 256, k_q8m_ahead = 4;
+constexpr uint32_t k_q8m_tiles = 8;                                    // tiles between two outputs, at most
+struct q8m_task_t
+{
+    const uint8_t * a[4];                                              // weight rows 4 z + lane / 8, from the task's first value
+    uint32_t        w, tile, nk;                                       // nk 0: no task
+};
+//------------------------------------------------------------
+//Func : mma_s8k32
+//mma.sync m16n8k32 s32 = s8 x s8 of one 32-value group
+//  in: d (out) — the bits of 1.5 x 2^23 plus the sum; a0, a1 — the lane's 8 values of its rows g and g + 8; b0, b1 — of its input row
+// out: none
+//------------------------------------------------------------
+__device__ __forceinline__ void mma_s8k32(int (&d)[4], uint2 a0, uint2 a1, uint32_t b0, uint32_t b1)
+{
+    // a's values 0 - 3 / 4 - 7 of the lane's 8 are columns 4 t .. and 4 t + 16 ..: the inputs in the same places. The sum starts
+    // at the bits of 1.5 x 2^23: the result read as fp32, less that, is the sum (below 2^22) exactly
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                 : "r"(a0.x), "r"(a1.x), "r"(a0.y), "r"(a1.y), "r"(b0), "r"(b1), "r"(0x4B400000));
+}
+__host__ __device__ constexpr size_t q8m_ring(uint32_t KS) { return k_q8m_ahead * 2048 + 2 * KS * 512; }   // a warp's bytes: pieces, two tasks' scales
+constexpr size_t q8m_smem(uint32_t K, uint32_t KS, uint32_t tiles)
+{
+    return QML_CAST(size_t, 8) * K + K / 32 * 32 + QML_CAST(size_t, k_q8m_threads / 32) * q8m_ring(KS) + QML_CAST(size_t, tiles) * 4096 + 256;
+}
+template <int OP, uint32_t KS> __global__ void __launch_bounds__(k_q8m_threads, 1) matvec_q8m_k(xr_parts_t c, uint32_t s0, uint32_t ns, uint32_t max_tiles)
+{
+    if constexpr (qml_dk_has_cluster)                                 // (a kind with these instructions; q8m_limit names the devices)
+    {
+    constexpr int NW = k_q8m_threads / 32, P = k_q8m_ahead;
+    extern __shared__ __align__(16) uint8_t smem[];
+    const uint32_t tid = threadIdx.x, lane = tid & 31, wi = tid >> 5, gid = lane >> 2, t4 = lane & 3;
+    const uint32_t n_out = c.end[c.n - 1], e0 = c.end[0], e1 = c.end[1];
+    const qml_tensor_mv_t & p0 = c.p[0];
+    const uint32_t K = p0.K, n_sl = K / 16;
+    const uint64_t nb1 = p0.nb1;
+    uint8_t * xq = smem;                                               // [K / 128][8 rows][128]: 16-byte slice i of a row at i ^ row
+    float * xd = QML_PTR_CAST(float *, smem + QML_CAST(size_t, 8) * K);   // [K / 32][8]
+    uint8_t * rings = QML_PTR_CAST(uint8_t *, xd + K / 32 * 8), * ring = rings + wi * q8m_ring(KS), * sring = ring + P * 2048;
+    float * part = QML_PTR_CAST(float *, rings + NW * q8m_ring(KS));     // [tiles][8 warps][16 rows][8]
+    float * part_ss = part + QML_CAST(size_t, max_tiles) * 1024;       // [8 rows][8 warps]
+    const uint8_t * w0 = QML_PTR_CAST(const uint8_t *, c.p[0].w), * w1 = QML_PTR_CAST(const uint8_t *, c.p[1].w) - QML_CAST(uint64_t, e0) * nb1,
+                  * w2 = QML_PTR_CAST(const uint8_t *, c.p[2].w) - QML_CAST(uint64_t, e1) * nb1;
+    const uint32_t tiles = (n_out + 15) / 16, mine = blockIdx.x < tiles ? (tiles - blockIdx.x + gridDim.x - 1) / gridDim.x : 0;
+    const uint32_t units = K / 512, heavy = units - (KS - 1) * 8;      // warps w < heavy have KS slices a lane, the others KS - 1
+    const auto row_at = [&](uint32_t tile, uint32_t r) {
+        const uint32_t row = min((blockIdx.x + tile * gridDim.x) * 16 + r, n_out - 1);
+        return (row < e0 ? w0 : row < e1 ? w1 : w2) + QML_CAST(uint64_t, row) * nb1;
+    };
+    const auto cp16 = [](void * d, const void * g) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(QML_CAST(uint32_t, __cvta_generic_to_shared(d))), "l"(g));
+    };
+    // task q of nt tiles from b0, its scales on their way to set par
+    const auto task_at = [&](uint32_t b0, uint32_t nt, uint32_t q, uint32_t par) {
+        q8m_task_t t{};
+        if (q >= nt * 8)
+            return t;
+        t.w = q / nt, t.tile = q - t.w * nt, t.nk = t.w < heavy ? KS : KS - 1;
+#pragma unroll
+        for (uint32_t z = 0; z < 4; z++)
+            t.a[z] = row_at(b0 + t.tile, z * 4 + (lane >> 3)) + t.w * 512;
+        const uint8_t * b = row_at(b0 + t.tile, lane >> 1) + K + t.w * 32 + (lane & 1) * 16;
+#pragma unroll
+        for (uint32_t k = 0; k < KS; k++)
+            if (k < t.nk)
+                cp16(sring + (par * KS + k) * 512 + lane * 16, b + k * 256);
+        return t;
+    };
+    // piece s of a task (its 128 values m of 512, slices k) into place u
+    const auto fetch = [&](int u, const q8m_task_t & t, uint32_t s) {
+        if (t.nk)
+        {
+            const uint32_t i = s / t.nk, k = s - i * t.nk, m = (i & 1) << 1 | i >> 1, off = k * 4096 + m * 128 + (lane & 7) * 16;
+#pragma unroll
+            for (uint32_t z = 0; z < 4; z++)
+            {
+                const uint32_t r = z * 4 + (lane >> 3);
+                cp16(ring + u * 2048 + r * 128 + (((lane ^ r) & 7) << 4), t.a[z] + off);
+            }
+        }
+        asm volatile("cp.async.commit_group;" ::);
+    };
+    uint32_t nt = min(mine, max_tiles), par = 0;
+    q8m_task_t cur = task_at(0, nt, wi, 0);
+#pragma unroll
+    for (int u = 0; u < P; u++)
+        fetch(u, cur, QML_CAST(uint32_t, u));
+    qml_tensor_griddep_wait();
+    // the input rows' codes as matvec_q8r_k makes them (its thread vt of each row; a warp's jobs: row, warp of 8), the lines on their way first
+    const bool norm = p0.norm_w != nullptr;
+    const float * xr = p0.x + QML_CAST(uint64_t, s0) * p0.x_rs;
+#pragma unroll 1
+    for (uint32_t job = wi; job < ns * 8; job += NW)
+#pragma unroll
+        for (uint32_t k = 0; k < KS; k++)
+            if ((job & 7) * 32 + lane + k * 256 < n_sl)
+                asm volatile("prefetch.global.L1 [%0];" ::"l"(xr + (job >> 3) * p0.x_rs + ((job & 7) * 32 + lane + k * 256) * 16));
+#pragma unroll 1
+    for (uint32_t job = wi; job < ns * 8; job += NW)
+    {
+        const uint32_t s = job >> 3, vt = (job & 7) * 32 + lane;
+        float ss = 0.0f;
+#pragma unroll 1
+        for (uint32_t k = 0; k < KS; k++)
+        {
+            const uint32_t sl = vt + k * 256, k0 = sl * 16;
+            const bool in = sl < n_sl;
+            float v[16], am = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; j++)
+            {
+                const float4 a = in ? __ldg(QML_PTR_CAST(const float4 *, xr + s * p0.x_rs + k0) + j) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                const float av[4] = { a.x, a.y, a.z, a.w };
+                float gv[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+                if (norm && in)
+                {
+                    const float4 g = __ldg(QML_PTR_CAST(const float4 *, p0.norm_w + k0) + j);
+                    gv[0] = g.x, gv[1] = g.y, gv[2] = g.z, gv[3] = g.w;
+                }
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+                {
+                    ss = __fmaf_rn(av[i], av[i], ss);
+                    v[j * 4 + i] = norm ? __fmul_rn(av[i], gv[i]) : av[i];
+                    am = fmaxf(am, fabsf(v[j * 4 + i]));
+                }
+            }
+            am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+            const float id = am > 0.0f ? __fdiv_rn(127.0f, am) : 0.0f;
+            if (in)
+            {
+                uint32_t q[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                {
+                    uint32_t b[4];                                     // round to nearest: the integer in the low bits of v id + 1.5 x 2^23
+#pragma unroll
+                    for (int i = 0; i < 4; i++)
+                        b[i] = __float_as_uint(__fadd_rn(__fmul_rn(v[j * 4 + i], id), 12582912.0f));
+                    q[j] = __byte_perm(__byte_perm(b[0], b[1], 0x0040), __byte_perm(b[2], b[3], 0x0040), 0x5410);
+                }
+                *QML_PTR_CAST(uint4 *, xq + (sl >> 3) * 1024 + s * 128 + (((sl ^ s) & 7) << 4)) = make_uint4(q[0], q[1], q[2], q[3]);
+                if (!(sl & 1))
+                    xd[(sl >> 1) * 8 + s] = __fdiv_rn(am, 127.0f);
+            }
+        }
+        if (norm)
+        {
+            const float t = warp_sum(ss);
+            if (lane == 0)
+                part_ss[job] = t;
+        }
+    }
+    __syncthreads();
+    float * o0 = c.p[0].out, * o1 = c.p[1].out - e0, * o2 = c.p[2].out - e1;
+    const float * b0 = c.p[0].bias, * b1 = c.p[1].bias ? c.p[1].bias - e0 : nullptr, * b2 = c.p[2].bias ? c.p[2].bias - e1 : nullptr;
+    const uint32_t s_out = tid & 7;                                    // the input row this thread writes
+    float sc = 1.0f;
+    if (norm)
+    {
+        float t = part_ss[s_out * 8];
+#pragma unroll
+        for (int q = 1; q < 8; q++)
+            t = __fadd_rn(t, part_ss[s_out * 8 + q]);
+        sc = rsqrtf(__fadd_rn(__fdiv_rn(t, QML_CAST(float, K)), p0.norm_eps));
+    }
+    const uint32_t me = t4 < 2 ? ~0u : 0u;                             // the lane's bytes are of a group's first slice, or of the second
+    // one task with NK slices a lane; piece s of it is in place s % P, then taken by piece s + P (the next task's past the end)
+    const auto run = [&](auto nk_c, const q8m_task_t & t, const q8m_task_t & nx) {
+        constexpr uint32_t NK = decltype(nk_c)::value;
+        const unsigned short * ds = QML_PTR_CAST(const unsigned short *, sring + par * KS * 512) + gid * 16;
+        float st[2][4][8], a[4][8];
+#pragma unroll
+        for (uint32_t i = 0; i < 4; i++)
+        {
+            const uint32_t m = (i & 1) << 1 | i >> 1;
+#pragma unroll
+            for (uint32_t k = 0; k < NK; k++)
+            {
+                const uint32_t s = i * NK + k, u = s % P, g0 = t.w * 16 + k * 128 + m * 4;   // g0: the piece's first group
+                asm volatile("cp.async.wait_group %0;" ::"n"(P - 1) : "memory");
+                __syncwarp();
+#pragma unroll
+                for (uint32_t cg = 0; cg < 4; cg++)
+                {
+                    const uint32_t sl = cg * 2 + (t4 >> 1), at = (((sl ^ gid) & 7) << 4) + (t4 & 1) * 8;
+                    const uint8_t * wp = ring + u * 2048 + gid * 128 + at;
+                    const uint2 wa = *QML_PTR_CAST(const uint2 *, wp), wb = *QML_PTR_CAST(const uint2 *, wp + 1024);
+                    const uint2 b = *QML_PTR_CAST(const uint2 *, xq + (g0 >> 2) * 1024 + gid * 128 + at);
+                    const float2 x = *QML_PTR_CAST(const float2 *, xd + (g0 + cg) * 8 + t4 * 2);
+                    const unsigned short * h = ds + k * 256 + m * 4 + cg;
+                    const float d0 = __half2float(__ushort_as_half(h[0])), d1 = __half2float(__ushort_as_half(h[128]));
+                    int e[4], o[4];
+                    mma_s8k32(e, wa, wb, b.x & me, b.y & me);
+                    mma_s8k32(o, wa, wb, b.x & ~me, b.y & ~me);
+                    const float f[4] = { __fmul_rn(d0, x.x), __fmul_rn(d0, x.y), __fmul_rn(d1, x.x), __fmul_rn(d1, x.y) };
+#pragma unroll
+                    for (int z = 0; z < 4; z++)
+                    {
+                        a[cg][z] = __fmaf_rn(f[z], __fsub_rn(__int_as_float(e[z]), 12582912.0f), k ? a[cg][z] : 0.0f);
+                        a[cg][z + 4] = __fmaf_rn(f[z], __fsub_rn(__int_as_float(o[z]), 12582912.0f), k ? a[cg][z + 4] : 0.0f);
+                    }
+                }
+                __syncwarp();                                          // the piece read by every lane before the next into its place
+                if (s + P < 4 * NK)
+                    fetch(u, t, s + P);
+                else
+                    fetch(u, nx, s + P - 4 * NK);
+            }
+            // the tree over m (0 + 2) + (1 + 3)
+#pragma unroll
+            for (int cg = 0; cg < 4; cg++)
+#pragma unroll
+                for (int z = 0; z < 8; z++)
+                    if (i == 0)
+                        st[0][cg][z] = a[cg][z];
+                    else if (i == 1)
+                        st[0][cg][z] = __fadd_rn(st[0][cg][z], a[cg][z]);
+                    else if (i == 2)
+                        st[1][cg][z] = a[cg][z];
+                    else
+                        a[cg][z] = __fadd_rn(st[0][cg][z], __fadd_rn(st[1][cg][z], a[cg][z]));
+        }
+        float v[8];
+#pragma unroll
+        for (int z = 0; z < 8; z++)
+            v[z] = __fadd_rn(__fadd_rn(a[0][z], a[2][z]), __fadd_rn(a[1][z], a[3][z]));
+        float * o = part + (QML_CAST(size_t, t.tile) * 8 + t.w) * 128 + gid * 8 + t4 * 2;
+        *QML_PTR_CAST(float2 *, o) = make_float2(__fadd_rn(v[0], v[4]), __fadd_rn(v[1], v[5]));
+        *QML_PTR_CAST(float2 *, o + 64) = make_float2(__fadd_rn(v[2], v[6]), __fadd_rn(v[3], v[7]));
+    };
+#pragma unroll 1
+    for (uint32_t t0 = 0; t0 < mine;)
+    {
+        const uint32_t t1 = t0 + nt, nt1 = min(mine - t1, max_tiles);
+#pragma unroll 1
+        for (uint32_t q = wi; cur.nk; q += NW)
+        {
+            // past this batch's last task: the first of the next batch
+            const bool last = q + NW >= nt * 8;
+            const q8m_task_t nx = !last ? task_at(t0, nt, q + NW, par ^ 1) : t1 < mine ? task_at(t1, nt1, wi, par ^ 1) : q8m_task_t{};
+            if (cur.nk == KS)
+                run(std::integral_constant<uint32_t, KS>{}, cur, nx);
+            else
+                run(std::integral_constant<uint32_t, KS - 1>{}, cur, nx);
+            cur = nx, par ^= 1;
+            if (last)
+                break;
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (uint32_t e = tid; e < nt * 128; e += k_q8m_threads)
+        {
+            const uint32_t tile = e >> 7, r = (e >> 3) & 15, row = (blockIdx.x + (t0 + tile) * gridDim.x) * 16 + r;
+            if (row < n_out && s_out < ns)
+            {
+                const float * pp = part + QML_CAST(size_t, tile) * 1024 + r * 8 + s_out;
+                float o = pp[0];
+#pragma unroll
+                for (int q = 1; q < 8; q++)
+                    o = __fadd_rn(o, pp[q * 128]);
+                if (norm)
+                    o = __fmul_rn(o, sc);
+                const uint32_t j = row < e0 ? 0u : row < e1 ? 1u : 2u;
+                const float * bias = j == 0 ? b0 : j == 1 ? b1 : b2;
+                if (bias)
+                    o = __fadd_rn(o, bias[row]);
+                if constexpr (OP == QML_TENSOR_MV_RELU2)
+                    o = __fmul_rn(o, fmaxf(o, 0.0f));
+                float * d = (j == 0 ? o0 : j == 1 ? o1 : o2) + QML_CAST(uint64_t, s0 + s_out) * p0.out_rs + row;
+                *d = OP == QML_TENSOR_MV_ADD ? __fadd_rn(*d, o) : o;
+            }
+        }
+        __syncthreads();
+        t0 = t1, nt = nt1;
+    }
+    }
+}
+
+//------------------------------------------------------------
+//Func : q8m_limit
+//the shared memory a matvec_q8m_k block may take, its limit set once a device; compute capability 9 only (measured there)
+//  in: OP, KS
+// out: bytes (0: the kernel does not run here)
+//------------------------------------------------------------
+template <int OP, uint32_t KS> uint32_t q8m_limit()
+{
+    return qml_tensor_per_device<uint32_t>([] {
+        int dev = 0, major = 0, lim = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&lim, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || major != 9 ||
+            cudaFuncSetAttribute(matvec_q8m_k<OP, KS>, cudaFuncAttributeMaxDynamicSharedMemorySize, lim) != cudaSuccess)
+        {
+            cudaGetLastError();
+            return 0u;
+        }
+        return QML_CAST(uint32_t, lim);
+    });
+}
+
+//------------------------------------------------------------
+//Func : q8m_tiles
+//whether matvec_q8m_k takes a product, and the tiles between two outputs: 5 .. 8 input rows (fewer: matvec_q8r_k as fast), K a
+//multiple of 512 above 4,096 up to 8,192, two tiles an SM or more (fewer: slower than matvec_q8r_k)
+//  in: OP; n_out — weight rows of the launch; K; ns — input rows
+// out: tiles (0: not taken)
+//------------------------------------------------------------
+template <int OP> uint32_t q8m_tiles(uint32_t n_out, uint32_t K, uint32_t ns)
+{
+    if (ns < 5 || ns > 8 || K % 512 || K <= 4096 || K > 8192)
+        return 0;
+    const uint32_t sms = device_sms(), tiles = (n_out + 15) / 16, lim = q8m_limit<OP, 2>();
+    const size_t fixed = q8m_smem(K, 2, 0);
+    if (!sms || tiles < 2 * sms || lim < fixed + 4096)
+        return 0;
+    return std::min(std::min((tiles + sms - 1) / sms, k_q8m_tiles + 0u), QML_CAST(uint32_t, (lim - fixed) / 4096));
+}
+
+//------------------------------------------------------------
 //Func : q8r_launch
-//fp32 input rows times QML_TENSOR_T_Q8_0R weights by matvec_q8r_k (compute capability 10 or 9, K a multiple of 32 up to 16,384,
+//fp32 input rows times QML_TENSOR_T_Q8_0R weights by matvec_q8r_k (compute capability 10 or 9, K a multiple of 32 up to 24,576,
 //ungated, 16-byte aligned): up to three parts with the same input rows, K and norm (op STORE), or one part (op STORE, ADD or RELU2); the input
-//rows in launches of up to 8 (each launch reads the weights again)
+//rows in launches of up to 8 (each launch reads the weights again), by matvec_q8m_k where q8m_tiles says so (the same bits)
 //  in: parts; n; st
 // out: true when launched
 //------------------------------------------------------------
@@ -903,7 +1268,7 @@ template <int OP> bool q8r_launch(const qml_tensor_mv_t * parts, uint32_t n, cud
     {
         const qml_tensor_mv_t & p = parts[j];
         if (!p.w || !p.x || !p.out || !p.n_out || p.xq || p.w2 || p.w_type != QML_TENSOR_T_Q8_0R || p.op != QML_CAST(uint32_t, OP) || p.out_type != QML_TENSOR_T_F32 ||
-            p.K % 32 || p.K > 16384 || p.K != p0.K || p.S != p0.S || !p.S || p.x != p0.x || p.x_rs != p0.x_rs || p.out_rs != p0.out_rs ||
+            p.K % 32 || p.K > k_q8r_max_k || p.K != p0.K || p.S != p0.S || !p.S || p.x != p0.x || p.x_rs != p0.x_rs || p.out_rs != p0.out_rs ||
             p.norm_w != p0.norm_w || (p.norm_w && p.norm_eps != p0.norm_eps) || p.nb1 != p0.nb1 || p.nb1 < QML_CAST(uint64_t, p.K) / 32 * 34 ||
             !a16(QML_PTR_CAST(uintptr_t, p.w)) || !a16(p.nb1) || !a16(QML_PTR_CAST(uintptr_t, p.x)) || p.x_rs % 4 ||
             (p.norm_w && !a16(QML_PTR_CAST(uintptr_t, p.norm_w))))
@@ -911,8 +1276,9 @@ template <int OP> bool q8r_launch(const qml_tensor_mv_t * parts, uint32_t n, cud
         c.p[j] = p;
         c.end[j] = (j ? c.end[j - 1] : 0u) + p.n_out;
     }
-    const uint32_t ks = (p0.K + 4095) / 4096;                         // KS: 1 .. 4
-    const auto blocks_ok = [&] { return ks == 1 ? q8r_blocks<OP, 1, 1>() : ks == 2 ? q8r_blocks<OP, 2, 1>() : ks == 3 ? q8r_blocks<OP, 3, 1>() : q8r_blocks<OP, 4, 1>(); };
+    const uint32_t ks = (p0.K + 4095) / 4096;                         // KS: 1 .. 4, 6 for 5 and 6
+    const auto blocks_ok = [&] { return ks == 1 ? q8r_blocks<OP, 1, 1>() : ks == 2 ? q8r_blocks<OP, 2, 1>() : ks == 3 ? q8r_blocks<OP, 3, 1>()
+                                          : ks == 4 ? q8r_blocks<OP, 4, 1>() : q8r_blocks<OP, 6, 1>(); };
     if ((n > 1 && OP != QML_TENSOR_MV_STORE) || !blocks_ok())
         return false;
     const auto rows = [&](auto ks_c, uint32_t s0, uint32_t ns) {
@@ -923,8 +1289,15 @@ template <int OP> bool q8r_launch(const qml_tensor_mv_t * parts, uint32_t n, cud
     for (uint32_t s0 = 0; s0 < p0.S;)
     {
         const uint32_t ns = std::min(p0.S - s0, 8u);
+        if (const uint32_t mt = q8m_tiles<OP>(c.end[n - 1], p0.K, ns))
+        {
+            qml_tensor_launch(matvec_q8m_k<OP, 2>, dim3(device_sms()), dim3(k_q8m_threads), q8m_smem(p0.K, 2, mt), st, c, s0, ns, mt);
+            s0 += ns;
+            continue;
+        }
         const bool ok = ks == 1 ? rows(std::integral_constant<uint32_t, 1>{}, s0, ns) : ks == 2 ? rows(std::integral_constant<uint32_t, 2>{}, s0, ns)
-                      : ks == 3 ? rows(std::integral_constant<uint32_t, 3>{}, s0, ns) : rows(std::integral_constant<uint32_t, 4>{}, s0, ns);
+                      : ks == 3 ? rows(std::integral_constant<uint32_t, 3>{}, s0, ns) 
+                      : ks == 4 ? rows(std::integral_constant<uint32_t, 4>{}, s0, ns) : rows(std::integral_constant<uint32_t, 6>{}, s0, ns);
         if (!ok)
             return false;
         s0 += ns;
@@ -1187,6 +1560,17 @@ template <int T, int OP> void launch_ns(const qml_tensor_mv_t & p, uint32_t s0, 
             launch_ns<T, OP>(p, s0 + 4, ns - 4, st);
         return;
     }
+    // fp32 weights of so few rows that four a block leave the device's SMs a block or none (a router: Mistral 5's 512 rows, 128
+    // blocks on H200's 132 SMs): two rows a block (the sums do not depend on the block's rows: the same bits)
+    if constexpr (T == QML_TENSOR_T_F32 && OP == QML_TENSOR_MV_STORE)
+        if (ns > 2 && g4.x <= device_sms())
+        {
+            if (ns <= 4)
+                qml_tensor_launch(matvec_k<T, 4, OP, 2>, dim3(g2), dim3(block), 0, st, p, s0, ns);
+            else
+                qml_tensor_launch(matvec_k<T, 8, OP, 2>, dim3(g2), dim3(block), 0, st, p, s0, ns);
+            return;
+        }
     if (ns == 1 && mv_ahead<T>(p))
         qml_tensor_launch(matvec_k<T, 1, OP, 1, true>, dim3(g1), dim3(block), 0, st, p, s0, ns);
     else if (ns == 1)
@@ -2790,7 +3174,8 @@ qml_tensor_status_t qml_tensor_matvec(const qml_tensor_mv_t * p, cudaStream_t st
     // Q8_0R from mma_min_s rows (the caller's choice: batch invariance off) on the BF16 tensor-core path, the weights' values
     // rounded to bf16 as they load (mvb_k with load_q8w); storing or adding, not gated, no second weight
     const bool q8_mma = p->w_type == QML_TENSOR_T_Q8_0R && p->mma_min_s && p->S >= p->mma_min_s && !p->w2 &&
-                        (p->op == QML_TENSOR_MV_STORE || p->op == QML_TENSOR_MV_ADD) && p->K % 32 == 0;
+                        (p->op == QML_TENSOR_MV_STORE || p->op == QML_TENSOR_MV_ADD) && p->K % 32 == 0 &&
+                        !q8m_tiles<QML_TENSOR_MV_STORE>(p->n_out, p->K, p->S);   // (matvec_q8m_k: faster, and matvec_q8r_k's bits)
     if (p->w_type == QML_TENSOR_T_Q8_0R && !q8_mma)
     {
         // fp32 rows times the decode copy of Q8_0 by dp4a (matvec_q8r_k); refused before any launch where it does not run
@@ -2864,7 +3249,11 @@ qml_tensor_status_t qml_tensor_matvec3(const qml_tensor_mv_t * parts, uint32_t n
         return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
     // fp32 rows of QML_TENSOR_T_Q8_0R weights: one matvec_q8r_k launch over the parts' rows per 8 input rows (from mma_min_s rows
     // the tensor-core path below)
-    if (!parts[0].xq && parts[0].w_type == QML_TENSOR_T_Q8_0R && !(parts[0].mma_min_s && parts[0].S >= parts[0].mma_min_s))
+    uint32_t rows = 0;
+    for (uint32_t j = 0; j < n; j++)
+        rows += parts[j].n_out;
+    if (!parts[0].xq && parts[0].w_type == QML_TENSOR_T_Q8_0R &&
+        (!(parts[0].mma_min_s && parts[0].S >= parts[0].mma_min_s) || q8m_tiles<QML_TENSOR_MV_STORE>(rows, parts[0].K, parts[0].S)))
         return q8r_launch<QML_TENSOR_MV_STORE>(parts, n, st) ? (cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA) : QML_TENSOR_E_ARG;
     if (!parts[0].xq && (parts[0].w_type == QML_TENSOR_T_BF16 || parts[0].w_type == QML_TENSOR_T_Q8_0R) && parts[0].mma_min_s && parts[0].S >= parts[0].mma_min_s)
     {

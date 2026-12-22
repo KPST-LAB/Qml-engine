@@ -133,6 +133,21 @@ const std::string & openapi_json()
     return j;
 }
 
+struct io_t;
+
+//------------------------------------------------------------
+//Type : conn_wait_t — a connection's request without a response yet (conn_closed logs it when the connection closes)
+//------------------------------------------------------------
+struct conn_wait_t
+{
+    io_t *        io = nullptr;
+    bufferevent * bev = nullptr;
+    int64_t       t_us = 0;             // first byte of the request (steady clock us), 0 = no request
+    size_t        n_in = 0;             // its bytes read
+    bool          answered = false;     // the first byte of a response is written
+    std::string   path;                 // set once the request is read completely (handle)
+};
+
 //------------------------------------------------------------
 //Type : io_t — one event loop
 //------------------------------------------------------------
@@ -142,6 +157,8 @@ struct io_t
     event_base *        base = nullptr;
     evhttp *            http = nullptr;
     std::thread         th;
+    std::unordered_map<bufferevent *, conn_wait_t> waits;   // by connection, this loop's thread only; a freed connection's entry is
+                                                            // reused with its address
 };
 
 //------------------------------------------------------------
@@ -2352,14 +2369,50 @@ void extra_parts(const chat_t * c, const chat_t::extra_t & x, std::string & cont
 }
 
 //------------------------------------------------------------
+//Func : conn_wait_log
+//logs a connection that closes with a request and no response, and the side that closed it
+//  in: s — server; conn — connection being closed
+// out: none
+//------------------------------------------------------------
+void conn_wait_log(qml_server * s, evhttp_connection * conn)
+{
+    bufferevent * bev = evhttp_connection_get_bufferevent(conn);
+    const event_base * base = evhttp_connection_get_base(conn);
+    conn_wait_t * w = nullptr;
+    for (io_t * io : s->io)
+        if (io->base == base)
+        {
+            auto it = io->waits.find(bev);
+            w = it != io->waits.end() ? &it->second : nullptr;
+        }
+    if (!w || !w->t_us)
+        return;
+    if (!w->answered)
+    {
+        char b;
+        const ssize_t k = recv(bufferevent_getfd(bev), &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        const bool by_server = k > 0 || (k < 0 && errno == EAGAIN);   // else end of stream or a reset
+        char * peer = nullptr;
+        ev_uint16_t port = 0;
+        evhttp_connection_get_peer(conn, &peer, &port);
+        const int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        qml_log(QML_LOG_WARN, "server", "connection %s:%u closed by the %s without a response: %s, %zu bytes read, %.0f ms after the first byte",
+                peer ? peer : "?", port, by_server ? "server" : "client", w->path.empty() ? "request not read completely" : w->path.c_str(),
+                w->n_in, QML_CAST(double, now - w->t_us) / 1000.0);
+    }
+    w->t_us = 0;
+}
+
+//------------------------------------------------------------
 //Func : conn_closed
-//connection close callback: a running chat on it is cancelled
+//connection close callback: a running chat on it is cancelled; a request without a response is logged
 //  in: conn — connection; arg — server
 // out: none
 //------------------------------------------------------------
 void conn_closed(evhttp_connection * conn, void * arg)
 {
     qml_server * s = QML_PTR_CAST(qml_server *, arg);
+    conn_wait_log(s, conn);
     chat_t * c = nullptr;
     events_t * ev = nullptr;
     {
@@ -2435,6 +2488,79 @@ void conn_closed(evhttp_connection * conn, void * arg)
 #include "server/qml_server_monitor.inc"
 
 //------------------------------------------------------------
+//Func : conn_in
+//bytes read from a connection: the first ones of a request start its conn_wait_t
+//  in: info — bytes added; arg — conn_wait_t
+// out: none
+//------------------------------------------------------------
+void conn_in(evbuffer *, const evbuffer_cb_info * info, void * arg)
+{
+    conn_wait_t * w = QML_PTR_CAST(conn_wait_t *, arg);
+    if (!info->n_added)
+        return;
+    if (!w->t_us)
+    {
+        void * conn = nullptr;                                 // evhttp's callback argument is its connection
+        bufferevent_getcb(w->bev, nullptr, nullptr, nullptr, &conn);
+        if (!conn)
+            return;
+        w->t_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        w->n_in = 0;
+        w->answered = false;
+        w->path.clear();
+        evhttp_connection_set_closecb(QML_PTR_CAST(evhttp_connection *, conn), conn_closed, w->io->srv);
+    }
+    w->n_in += info->n_added;
+}
+
+//------------------------------------------------------------
+//Func : conn_out
+//bytes of a response queued on a connection
+//  in: info — bytes added; arg — conn_wait_t
+// out: none
+//------------------------------------------------------------
+void conn_out(evbuffer *, const evbuffer_cb_info * info, void * arg)
+{
+    if (info->n_added)
+        QML_PTR_CAST(conn_wait_t *, arg)->answered = true;
+}
+
+//------------------------------------------------------------
+//Func : conn_bev
+//makes an accepted connection's bufferevent (as evhttp does itself) with its conn_wait_t
+//  in: base — event loop; arg — io loop
+// out: bufferevent, owned by evhttp
+//------------------------------------------------------------
+bufferevent * conn_bev(event_base * base, void * arg)
+{
+    io_t * io = QML_PTR_CAST(io_t *, arg);
+    bufferevent * bev = bufferevent_socket_new(base, -1, 0);
+    if (!bev)
+        return nullptr;
+    conn_wait_t & w = io->waits[bev];
+    w = conn_wait_t();
+    w.io = io;
+    w.bev = bev;
+    evbuffer_add_cb(bufferevent_get_input(bev), conn_in, &w);
+    evbuffer_add_cb(bufferevent_get_output(bev), conn_out, &w);
+    return bev;
+}
+
+//------------------------------------------------------------
+//Func : conn_answered
+//request completion callback: the response is written, the connection waits for its next request
+//  in: req — request; arg — io loop
+// out: none
+//------------------------------------------------------------
+void conn_answered(evhttp_request * req, void * arg)
+{
+    io_t * io = QML_PTR_CAST(io_t *, arg);
+    auto it = io->waits.find(evhttp_connection_get_bufferevent(evhttp_request_get_connection(req)));
+    if (it != io->waits.end())
+        it->second.t_us = 0;
+}
+
+//------------------------------------------------------------
 //Func : handle
 //request router (generic callback)
 //  in: req — request; arg — io loop
@@ -2448,6 +2574,10 @@ void handle(evhttp_request * req, void * arg)
     char * dec = evhttp_uridecode(path0 ? path0 : "/", 0, nullptr);
     std::string path = dec ? dec : "/";
     free(dec);
+    auto wt = io->waits.find(evhttp_connection_get_bufferevent(evhttp_request_get_connection(req)));
+    if (wt != io->waits.end())
+        wt->second.path = path;
+    evhttp_request_set_on_complete_cb(req, conn_answered, io);
     const evhttp_cmd_type cmd = evhttp_request_get_command(req);
     // every answer: the API version, and for an allowed browser origin the CORS headers; a preflight
     // (OPTIONS) is answered here without authentication
@@ -3230,6 +3360,7 @@ qml_status_t qml_server_create(qml_engine_t * e, const qml_server_params_t * p, 
         evhttp_set_allowed_methods(io->http, EVHTTP_REQ_GET | EVHTTP_REQ_POST | EVHTTP_REQ_PUT | EVHTTP_REQ_DELETE |
                                                  EVHTTP_REQ_HEAD | EVHTTP_REQ_PATCH | EVHTTP_REQ_OPTIONS);   // 405 in handle()
         evhttp_set_gencb(io->http, handle, io);
+        evhttp_set_bevcb(io->http, conn_bev, io);
         evhttp_accept_socket(io->http, dup(s->fd));       // each listener closes its own descriptor
         s->io.push_back(io);
     }

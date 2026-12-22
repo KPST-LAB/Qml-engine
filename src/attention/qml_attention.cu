@@ -1565,8 +1565,9 @@ size_t qml_attention_dev_ws_bytes(const qml_attention_t * p, uint32_t n_seqs, ui
 qml_tensor_status_t qml_attention_run_dev(const qml_attention_t * p, uint32_t n_seqs, const uint32_t * dev, uint32_t max_rows, void * ws, size_t ws_bytes,
                                 cudaStream_t st)
 {
-    // rows may share a slot (an MTP draft's row after its token's): at most two a slot
-    if (!p || !p->q || !p->pool || !p->out || !dev || !n_seqs || n_seqs > MAXS || n_seqs > 2 * p->n_slots || p->n_all != n_seqs || !max_rows)
+    // rows may share a slot at distinct positions (an MTP draft's row after its token's; --draft-model's proposals after it):
+    // every row's K and V stored before this reads them
+    if (!p || !p->q || !p->pool || !p->out || !dev || !n_seqs || n_seqs > MAXS || p->n_all != n_seqs || !max_rows)
         return QML_TENSOR_E_ARG;
     if (!shape_ok(p) || (p->ring && (!p->window || p->ring <= p->window)) || (p->blk && (p->ring || !p->blk_per_slot)))
         return QML_TENSOR_E_ARG;

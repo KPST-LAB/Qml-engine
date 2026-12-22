@@ -13,7 +13,7 @@ table).
 
 | Model file | What to do | Opened by |
 |---|---|---|
-| GGUF (one file, or split `-00001-of-0000N.gguf`) | Nothing: the file is read as it is | `qml_serve --model M.gguf` (the first part of a split file) |
+| GGUF (one file, or split `-00001-of-0000N.gguf`) | Nothing: the file is read as it is (Q4_1 or Q5_0 tensors: section 7) | `qml_serve --model M.gguf` (the first part of a split file) |
 | Hugging Face folder (`*.safetensors`, `config.json`, tokenizer files) | Nothing, or convert ahead with `qml_convert` (section 3) | `qml_serve --model HF_DIR`: the first open writes a weight image (section 2) |
 | Folder made by `qml_convert` (`model.qimg` + non-weight files) | Nothing | `qml_serve --model DIR` |
 | DeepSeek-V4.1-Flash | Build the dense folder, the expert store and the engram table (section 4) | `qml_serve --model DENSE_DIR --expert-store STORE_DIR --engram eng.bin` |
@@ -119,3 +119,51 @@ links). See [multi-gpu.md](multi-gpu.md) and [install.md](install.md).
 | The folder opens | `qml_convert` opens it at the end; `qml_serve --model D/NAME` logs the image it opened |
 | Same answers | ask the source folder and the converted folder the same questions at temperature 0 and compare |
 | Not the same image | a new engine version with other conversion rules writes a new image on the first open of a source folder; converted folders made by earlier versions still open |
+
+## 7. GGUF files with Q4_1 or Q5_0 tensors (Nemotron-Labs Cascade-3)
+
+The engine has no Q4_1 and no Q5_0 kernels. Some GGUF files hold a few such tensors: of the 401 tensors of
+`Nemotron-Labs-Cascade-3-30B-A3B-Q4_0.gguf` (bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF) 2 are Q4_1 and 24 are Q5_0.
+The server does not start with that file:
+
+```
+QML_ERR_UNSUPPORTED ... the runner does not take the model: ReLU^2 expert or shared expert weight type or shape
+```
+
+llama.cpp's `llama-quantize` changes those tensors to Q4_0 and Q8_0 and copies the others. `make_types.py` below writes
+the list it needs (Python standard library only):
+
+```python
+# make_types.py IN.gguf OUT.txt: every quantized tensor keeps its type, except Q4_1 -> q4_0 and Q5_0 -> q8_0
+import struct, sys
+f = open(sys.argv[1], 'rb')
+def u32(): return struct.unpack('<I', f.read(4))[0]
+def u64(): return struct.unpack('<Q', f.read(8))[0]
+def s(): return f.read(u64())
+f.read(4); u32(); nt = u64(); nkv = u64()
+sz = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+def skip(t):
+    if t == 8: s(); return
+    if t == 9:
+        at = u32(); n = u64()
+        for _ in range(n): skip(at)
+        return
+    f.read(sz[t])
+for _ in range(nkv): s(); skip(u32())
+name = {2: 'q4_0', 3: 'q4_0', 6: 'q8_0', 8: 'q8_0', 1: 'f16', 30: 'bf16'}
+out = []
+for _ in range(nt):
+    n = s().decode(); nd = u32(); [u64() for _ in range(nd)]; ty = u32(); u64()
+    if ty != 0:
+        out.append('^' + n.replace('.', r'\.') + '$=' + name[ty])
+open(sys.argv[2], 'w').write('\n'.join(out) + '\n')
+```
+
+```
+python3 make_types.py Nemotron-Labs-Cascade-3-30B-A3B-Q4_0.gguf tensor_types.txt
+llama-quantize --allow-requantize --tensor-type-file tensor_types.txt \
+    Nemotron-Labs-Cascade-3-30B-A3B-Q4_0.gguf Cascade-3-30B-A3B-Q4_0-Q8_0.gguf Q4_0 8
+qml_serve --model Cascade-3-30B-A3B-Q4_0-Q8_0.gguf --store STORE --slots 1 --ctx 4096 --embed-model none
+```
+
+The script knows Q4_0, Q4_1, Q5_0, Q8_0, F16 and BF16 tensors; it stops at any other type. The new file is 18.3 GB.

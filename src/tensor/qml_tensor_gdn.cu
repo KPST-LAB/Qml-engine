@@ -74,7 +74,7 @@ __device__ __forceinline__ void write_state(float * p, size_t i, float v, uint32
 }
 
 constexpr int C = 64;          // chunk tokens
-constexpr int D = 128;         // Sk = Sv of the chunked kernel
+constexpr int D = 128;         // Sk of the chunked kernel, and Sv at most (64: Mistral 5; the records keep D columns)
 constexpr int LD = D + 1;      // shared-memory row stride of [64][128] tiles
 constexpr int LS = D + 4;      // row stride of the scan's staged tiles (16-byte rows for async copies)
 constexpr int CB = 16;         // state columns per tensor-core scan block
@@ -186,7 +186,7 @@ __device__ inline void warp_mma3(float c[4], const float * a, int a_r, int a_k, 
 //------------------------------------------------------------
 __global__ void __launch_bounds__(NT) gdn_prep(const float * q, const float * k, const float * v, const float * g, const float * beta,
                                               uint64_t q_ts, uint64_t k_ts, uint64_t v_ts, uint32_t Hk, uint32_t Hv,
-                                              uint32_t head_map, float scale, const seqtab_t tab, uint32_t cb, float * ws)
+                                              uint32_t head_map, float scale, const seqtab_t tab, uint32_t cb, float * ws, uint32_t Sv)
 {
     extern __shared__ float sm[];
     float * Ks = sm;                       // [C][LD]
@@ -373,9 +373,9 @@ __global__ void __launch_bounds__(NT) gdn_prep(const float * q, const float * k,
     {
         const int i = e / (D / 4), l = (e % (D / 4)) * 4;
         float4 vv = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (QML_CAST(uint32_t, i) < len)
+        if (QML_CAST(uint32_t, i) < len && QML_CAST(uint32_t, l) < Sv)
         {
-            const float * vp = v + (QML_CAST(size_t, tok) + i) * v_ts + QML_CAST(size_t, h) * D + l;
+            const float * vp = v + (QML_CAST(size_t, tok) + i) * v_ts + QML_CAST(size_t, h) * Sv + l;
             vv = make_float4(vp[0], vp[1], vp[2], vp[3]);
         }
         float * vd = Xs + i * LD + l;
@@ -432,7 +432,7 @@ __device__ inline void stage_tile(float * dst, const float * src, int tid)
 // out: none
 //------------------------------------------------------------
 __global__ void __launch_bounds__(NT) gdn_scan(const float * ws, const seqtab_t tab, uint32_t cb, uint32_t ce, uint32_t s_lo, uint32_t Hv,
-                                              const float * state_in, float * state_out, float * out, uint32_t sbf)
+                                              const float * state_in, float * state_out, float * out, uint32_t sbf, uint32_t Sv)
 {
     extern __shared__ __align__(16) float sm[];
     float * Ws = sm;                       // [C][LS]
@@ -443,7 +443,7 @@ __global__ void __launch_bounds__(NT) gdn_scan(const float * ws, const seqtab_t 
     const uint32_t s = s_lo + blockIdx.x, h = blockIdx.y, c0 = blockIdx.z * CB, tid = threadIdx.x;
     const int lane = tid & 31, wp = tid >> 5, g = lane >> 2, t = lane & 3;
     const uint32_t g0 = max(tab.c0[s], cb), g1 = min(tab.c0[s + 1], ce);
-    const size_t sbase = (QML_CAST(size_t, tab.slot[s]) * Hv + h) * D * D;
+    const size_t sbase = (QML_CAST(size_t, tab.slot[s]) * Hv + h) * D * Sv;
     const float * sin = g0 == tab.c0[s] ? state_in : state_out;   // values from sbase (read_state: the pool's value size)
     auto stage_w = [&](uint32_t gc) {
         const float * r = ws + (QML_CAST(size_t, gc - cb) * Hv + h) * REC;
@@ -495,7 +495,7 @@ __global__ void __launch_bounds__(NT) gdn_scan(const float * ws, const seqtab_t 
             {
                 const int r = mt * 16 + g + 8 * hh;
                 if (QML_CAST(uint32_t, r) < len)
-                    *QML_PTR_CAST(float2 *, out + (QML_CAST(size_t, tok + r) * Hv + h) * D + c0 + nt * 8 + 2 * t) = make_float2(acc[2 * hh], acc[2 * hh + 1]);
+                    *QML_PTR_CAST(float2 *, out + (QML_CAST(size_t, tok + r) * Hv + h) * Sv + c0 + nt * 8 + 2 * t) = make_float2(acc[2 * hh], acc[2 * hh + 1]);
             }
         }
         __syncthreads();                                      // queries and exp(G_C) no longer read
@@ -536,7 +536,7 @@ __global__ void __launch_bounds__(NT) gdn_scan(const float * ws, const seqtab_t 
 // out: none
 //------------------------------------------------------------
 __global__ void __launch_bounds__(NT) gdn_scan_simt(float * ws, const seqtab_t tab, uint32_t cb, uint32_t ce, uint32_t s_lo, uint32_t Hv,
-                                              const float * state_in, float * state_out, uint32_t sbf)
+                                              const float * state_in, float * state_out, uint32_t sbf, uint32_t Sv)
 {
     extern __shared__ __align__(16) float sm[];
     float * Ws = sm;                       // [C][LS]
@@ -556,7 +556,7 @@ __global__ void __launch_bounds__(NT) gdn_scan_simt(float * ws, const seqtab_t t
         if (tid == 0)
             __pipeline_memcpy_async(Gc, r + R_GC, 4);
     };
-    const size_t sbase = (QML_CAST(size_t, tab.slot[s]) * Hv + h) * D * D;
+    const size_t sbase = (QML_CAST(size_t, tab.slot[s]) * Hv + h) * D * Sv;
     const float * sin = g0 == tab.c0[s] ? state_in : state_out;   // values from sbase (read_state: the pool's value size)
     stage_w(g0);
     __pipeline_commit();
@@ -649,7 +649,7 @@ __global__ void __launch_bounds__(NT) gdn_scan_simt(float * ws, const seqtab_t t
 //  in: ws — records; tab; cb; Hv; out (out)
 // out: none
 //------------------------------------------------------------
-__global__ void __launch_bounds__(NT) gdn_out(const float * ws, const seqtab_t tab, uint32_t cb, uint32_t Hv, float * out)
+__global__ void __launch_bounds__(NT) gdn_out(const float * ws, const seqtab_t tab, uint32_t cb, uint32_t Hv, float * out, uint32_t Sv)
 {
     extern __shared__ __align__(16) float sm[];
     float * Qs = sm;                       // [C][LD]
@@ -703,7 +703,7 @@ __global__ void __launch_bounds__(NT) gdn_out(const float * ws, const seqtab_t t
     }
     for (int a = 0; a < 4; a++)
         if (QML_CAST(uint32_t, i0 + a) < len)
-            *QML_PTR_CAST(float4 *, out + (QML_CAST(size_t, tok + i0 + a) * Hv + h) * D + hf + cq) = make_float4(acc[a][0], acc[a][1], acc[a][2], acc[a][3]);
+            *QML_PTR_CAST(float4 *, out + (QML_CAST(size_t, tok + i0 + a) * Hv + h) * Sv + hf + cq) = make_float4(acc[a][0], acc[a][1], acc[a][2], acc[a][3]);
 }
 
 constexpr int k_recur_cols = 4;   // state columns a warp of gdn_recur takes (Sk a multiple of 16)
@@ -726,7 +726,8 @@ __device__ __forceinline__ float ldf(__nv_bfloat16 x)
 //------------------------------------------------------------
 //Func : gdn_recur
 //token by token: one block per (sequence, value head, 4 k_recur_cols state columns), k_recur_cols columns per warp (their
-//rows in registers, every column's loads issued before the first is used; a column's arithmetic is that of a warp of its own)
+//rows in registers, every column's loads issued before the first is used; a column's arithmetic is that of a warp of its own);
+//waits first for the previous kernel (qml_tensor_griddep_wait; launched by qml_tensor_launch, PDL)
 //  in: inputs and strides; Hk, Hv, head_map, scale; tab; state_in, state_out; out (out); slot_dev, slot_ds, slot_out_dev
 //      (the slots read and written, or NULL); seq0; g_ch, v_scale; state_mid, tok_next (an MTP check); sbf; slot_mid_dev (the
 //      slots state_mid is written at, or NULL: the slots read)
@@ -740,6 +741,7 @@ __global__ void __launch_bounds__(128) gdn_recur(const TI * q, const TI * k, con
                                                 const uint32_t * slot_out_dev, uint32_t seq0, uint32_t g_ch, const float * v_scale,
                                                 float * state_mid, uint32_t tok_next, uint32_t sbf, const uint32_t * slot_mid_dev, uint32_t Sv)
 {
+    qml_tensor_griddep_wait();
     constexpr int R = S / 32, CW = k_recur_cols;
     const uint32_t sq = blockIdx.x, h = blockIdx.y, lane = threadIdx.x, col0 = (blockIdx.z * 4 + threadIdx.y) * CW;
     const uint32_t kh = head_map ? h / (Hv / Hk) : h % Hk;
@@ -1262,8 +1264,8 @@ qml_tensor_status_t qml_tensor_gdn_check(const qml_tensor_gdn_t * p, const qml_t
     if (QML_PTR_CAST(const float *, p->out) == p->q || QML_PTR_CAST(const float *, p->out) == p->k || QML_PTR_CAST(const float *, p->out) == p->v ||
         QML_PTR_CAST(const float *, p->state_out) == p->q || QML_PTR_CAST(const float *, p->state_out) == p->v || p->state_out == p->out)
         return QML_TENSOR_E_ARG;
-    // key and value head widths 64 or 128; different widths (Mistral 5: keys 128, values 64) on the token-by-token kernel only
-    if (p->Hk == 0 || p->Hv == 0 || p->Hv % p->Hk != 0 || p->head_map > 1 || (p->Sk != p->Sv && (chunked || p->g_ch)))
+    // key and value head widths 64 or 128, keys 128 on the chunked kernel; a decay per key channel: the same width for both
+    if (p->Hk == 0 || p->Hv == 0 || p->Hv % p->Hk != 0 || p->head_map > 1 || (p->Sk != p->Sv && p->g_ch))
         return QML_TENSOR_E_ARG;
     if ((chunked ? p->Sk != D : (p->Sk != 64 && p->Sk != 128)) || (p->Sv != 64 && p->Sv != 128))
         return QML_TENSOR_E_ARG;
@@ -1314,12 +1316,12 @@ qml_tensor_status_t qml_tensor_gdn_recurrent(const qml_tensor_gdn_t * p, const q
                                                      p->head_map, scale, tab, p->state_in, p->state_out, p->out, p->slot_dev,
                                                      p->slot_dev_stride, p->slot_dev ? p->slot_out_dev : nullptr, s0, p->g_ch, p->v_scale, p->state_mid, p->tok_next, p->slot_dev ? p->slot_mid_dev : nullptr);
             else if (p->Sk == 128)
-                gdn_recur<128, TI><<<grid, blk, 0, st>>>(q, k, v, p->g, p->beta, p->q_ts, p->k_ts, p->v_ts, p->Hk, p->Hv,
+                qml_tensor_launch(gdn_recur<128, TI>, grid, blk, 0, st, q, k, v, p->g, p->beta, p->q_ts, p->k_ts, p->v_ts, p->Hk, p->Hv,
                                                      p->head_map, scale, tab, p->state_in, p->state_out, p->out, p->slot_dev,
                                                      p->slot_dev_stride, p->slot_dev ? p->slot_out_dev : nullptr, s0, p->g_ch, p->v_scale, p->state_mid, p->tok_next, p->state_type == QML_TENSOR_T_BF16 ? 1u : 0u,
                                                     p->slot_dev ? p->slot_mid_dev : nullptr, p->Sv);
             else
-                gdn_recur<64, TI><<<grid, blk, 0, st>>>(q, k, v, p->g, p->beta, p->q_ts, p->k_ts, p->v_ts, p->Hk, p->Hv,
+                qml_tensor_launch(gdn_recur<64, TI>, grid, blk, 0, st, q, k, v, p->g, p->beta, p->q_ts, p->k_ts, p->v_ts, p->Hk, p->Hv,
                                                     p->head_map, scale, tab, p->state_in, p->state_out, p->out, p->slot_dev,
                                                     p->slot_dev_stride, p->slot_dev ? p->slot_out_dev : nullptr, s0, p->g_ch, p->v_scale, p->state_mid, p->tok_next, p->state_type == QML_TENSOR_T_BF16 ? 1u : 0u,
                                                     p->slot_dev ? p->slot_mid_dev : nullptr, p->Sv);
@@ -1373,15 +1375,15 @@ qml_tensor_status_t qml_tensor_gdn_chunked(const qml_tensor_gdn_t * p, const qml
             while (tab.c0[s_hi + 1] < ce)
                 s_hi++;
             gdn_prep<<<dim3(ce - cb, p->Hv), NT, PREP_SMEM, st>>>(p->q, p->k, p->v, p->g, p->beta, p->q_ts, p->k_ts, p->v_ts, p->Hk,
-                                                                  p->Hv, p->head_map, scale, tab, cb, rec);
+                                                                  p->Hv, p->head_map, scale, tab, cb, rec, p->Sv);
             if (tc)
-                gdn_scan<<<dim3(s_hi - s_lo + 1, p->Hv, D / CB), NT, SCAN_SMEM, st>>>(rec, tab, cb, ce, s_lo, p->Hv, p->state_in,
-                                                                                      p->state_out, p->out, p->state_type == QML_TENSOR_T_BF16 ? 1u : 0u);
+                gdn_scan<<<dim3(s_hi - s_lo + 1, p->Hv, p->Sv / CB), NT, SCAN_SMEM, st>>>(rec, tab, cb, ce, s_lo, p->Hv, p->state_in,
+                                                                                      p->state_out, p->out, p->state_type == QML_TENSOR_T_BF16 ? 1u : 0u, p->Sv);
             else
             {
-                gdn_scan_simt<<<dim3(s_hi - s_lo + 1, p->Hv, D / CBS), NT, SCAN_SMEM_S, st>>>(rec, tab, cb, ce, s_lo, p->Hv, p->state_in,
-                                                                                             p->state_out, p->state_type == QML_TENSOR_T_BF16 ? 1u : 0u);
-                gdn_out<<<dim3(ce - cb, p->Hv, D / OC), NT, OUT_SMEM, st>>>(rec, tab, cb, p->Hv, p->out);
+                gdn_scan_simt<<<dim3(s_hi - s_lo + 1, p->Hv, p->Sv / CBS), NT, SCAN_SMEM_S, st>>>(rec, tab, cb, ce, s_lo, p->Hv, p->state_in,
+                                                                                             p->state_out, p->state_type == QML_TENSOR_T_BF16 ? 1u : 0u, p->Sv);
+                gdn_out<<<dim3(ce - cb, p->Hv, p->Sv / OC), NT, OUT_SMEM, st>>>(rec, tab, cb, p->Hv, p->out, p->Sv);
             }
             if (cudaGetLastError() != cudaSuccess)
                 return QML_TENSOR_E_CUDA;
@@ -1409,7 +1411,7 @@ qml_tensor_status_t qml_tensor_gdn(const qml_tensor_gdn_t * p, const qml_tensor_
             return QML_TENSOR_E_ARG;
     std::vector<qml_tensor_seq_t> shrt, lng;
     for (uint32_t s = 0; s < n_seqs; s++)
-        (seqs[s].n_tokens < QML_TENSOR_GDN_CHUNK_MIN || p->Sk != D || p->Sv != D ? shrt : lng).push_back(seqs[s]);
+        (seqs[s].n_tokens < QML_TENSOR_GDN_CHUNK_MIN || p->Sk != D ? shrt : lng).push_back(seqs[s]);
     if (!lng.empty())
     {
         const qml_tensor_status_t r = qml_tensor_gdn_chunked(p, lng.data(), QML_CAST(uint32_t, lng.size()), ws, ws_bytes, st);
@@ -1443,7 +1445,7 @@ qml_tensor_status_t qml_tensor_gdn_aligned(const qml_tensor_gdn_t * p, const qml
     if (ok != QML_TENSOR_OK)
         return ok;
     const bool rda = p->g_ch && p->Sk == D && p->Sv == D;     // per-channel decay: whole chunks through rda_prep_k / rda_scan_k
-    const bool chunk_ok = p->Sk == D && p->Sv == D && ((!p->g_ch && !p->v_scale) || rda);
+    const bool chunk_ok = p->Sk == D && ((!p->g_ch && !p->v_scale) || rda);
     // per sequence: head [p0, h), body [h, b) (whole aligned chunks), tail [b, p1)
     std::vector<qml_tensor_seq_t> head, body_first, body_cont, tail_first, tail_cont;
     for (uint32_t i = 0; i < n_seqs; i++)

@@ -26,6 +26,39 @@ __device__ __forceinline__ float warp_sum(float v)
 }
 
 //------------------------------------------------------------
+//Func : warp_sums
+//M values' sums over each group of W lanes (warp_sum's tree each: the same bits) by one tree: from the first level each half of
+//the lanes goes on with half of the values still there, its partner lane giving the other addend, so M values take
+//M - 1 + log2(W / M) exchanges instead of M log2(W)
+//  in: M, W — powers of two, M <= W <= 32; v — [M] this lane's values (overwritten)
+// out: the sum of value (lane % W) / (W / M)
+//------------------------------------------------------------
+template <int W = 32, size_t M> __device__ __forceinline__ float warp_sums(float (&v)[M])
+{
+    const int lane = threadIdx.x & 31;
+    int n = QML_CAST(int, M);
+#pragma unroll
+    for (int o = W / 2; o > 0; o >>= 1)
+    {
+        if (n > 1)
+        {
+            const bool up = (lane & o) != 0;
+            n >>= 1;
+#pragma unroll
+            for (int i = 0; i < QML_CAST(int, M) / 2; i++)
+                if (i < n)
+                {
+                    const float keep = up ? v[i + n] : v[i], give = up ? v[i] : v[i + n];
+                    v[i] = __fadd_rn(keep, __shfl_xor_sync(0xffffffffu, give, o));
+                }
+        }
+        else
+            v[0] = __fadd_rn(v[0], __shfl_xor_sync(0xffffffffu, v[0], o));
+    }
+    return v[0];
+}
+
+//------------------------------------------------------------
 //Func : block_sum
 //sum over a block in a fixed order: each thread's value into shared memory, then a halving tree (blockDim.x a power of two)
 //  in: v — this thread's value; sh — shared scratch of blockDim.x floats

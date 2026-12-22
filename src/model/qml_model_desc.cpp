@@ -173,6 +173,8 @@ extern "C" qml_status_t qml_model_desc_build(const qml_model_base_t * m, qml_dty
                 s.conv_bytes = (h.ssm_d_conv - 1) * ((1 + steps) * h.ssm_n_group * h.ssm_d_state + steps * h.ssm_d_inner) * 4;
                 s.ssm_bytes = h.ssm_d_state * h.ssm_d_inner * 4;
             }
+            if (a == QML_ARCH_NEMOTRON_H)
+                s.ssm_bytes = h.ssm_d_state * h.ssm_d_inner * 4;   // Mamba2: fp32 [heads][head width][state] (the conv as above)
             s.bytes = QML_CAST(uint64_t, s.conv_bytes) + s.ssm_bytes;
             y.state = QML_CAST(int16_t, st.size());
             st.push_back(s);

@@ -22,7 +22,10 @@ constexpr int k_nt = 256;
 //Func : wide_read_k
 //out[r][e] = sum_i f[i] s[r][i][e] (streams in order; f NULL: n is 1 and the factor 1), optionally RMS-normed by w into normed.
 //One block of k_rd threads a row, the read row kept in shared memory (E floats) for the norm; 4 values a thread step where
-//E is a multiple of 4 (each value's sum in the same order either way)
+//E is a multiple of 4 (each value's sum in the same order either way); up to 12,288 such values a thread's groups stay in
+//registers with every load issued first (one block a row took 4.6 us for Mistral 5's 5,632 values on H200: each stream's
+//load and each norm weight waited for in turn). Waits for the previous kernel after its constant loads
+//(qml_tensor_griddep_wait; launched by qml_tensor_launch, PDL), as this file's other kernels do first
 //  in: s; n; E; f; w (NULL: no norm); eps; out (may be NULL), normed (may be NULL)
 // out: none
 //------------------------------------------------------------
@@ -34,10 +37,70 @@ __global__ void __launch_bounds__(k_rd) wide_read_k(const float * s, uint32_t n,
     const uint32_t r = blockIdx.x;
     const float * row = s + QML_CAST(uint64_t, r) * n * E;
     __shared__ float part[k_rd / 32];
+    const bool regs = E % 4 == 0 && E <= k_rd * 4 * 3;
+    // the factors and the norm weights (no kernel of a step writes them) before the wait for the previous kernel
     float fi[8];
     for (uint32_t i = 0; i < n && i < 8; i++)
         fi[i] = f ? f[i] : 1.0f;
+    float4 w4[3];
+#pragma unroll
+    for (uint32_t k = 0; k < 3; k++)
+    {
+        const uint32_t e = threadIdx.x * 4 + k * k_rd * 4;
+        if (regs && e < E && normed)
+            w4[k] = *QML_PTR_CAST(const float4 *, w + e);
+    }
+    qml_tensor_griddep_wait();
     float ss = 0.0f;
+    if (regs)
+    {
+        // a thread's (at most 3) groups of 4 values in registers: every stream's loads and the norm weights issued before the
+        // sums (the same sums in the same order: stream 0 first), the normed values from the registers
+        float4 v4[3];
+#pragma unroll
+        for (uint32_t k = 0; k < 3; k++)
+        {
+            const uint32_t e = threadIdx.x * 4 + k * k_rd * 4;
+            if (e >= E)
+                break;
+            float4 x[8];
+#pragma unroll
+            for (uint32_t i = 0; i < 8; i++)
+                if (i < n)
+                    x[i] = *QML_PTR_CAST(const float4 *, row + QML_CAST(uint64_t, i) * E + e);
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+            for (uint32_t i = 0; i < 8; i++)
+                if (i < n)
+                    v.x = __fmaf_rn(fi[i], x[i].x, v.x), v.y = __fmaf_rn(fi[i], x[i].y, v.y), v.z = __fmaf_rn(fi[i], x[i].z, v.z),
+                    v.w = __fmaf_rn(fi[i], x[i].w, v.w);
+            if (out)
+                *QML_PTR_CAST(float4 *, out + QML_CAST(uint64_t, r) * E + e) = v;
+            v4[k] = v;
+            ss = __fmaf_rn(v.x, v.x, ss), ss = __fmaf_rn(v.y, v.y, ss), ss = __fmaf_rn(v.z, v.z, ss), ss = __fmaf_rn(v.w, v.w, ss);
+        }
+        if (!normed)
+            return;
+        ss = warp_sum(ss);
+        if ((threadIdx.x & 31) == 0)
+            part[threadIdx.x >> 5] = ss;
+        __syncthreads();
+        float t = 0.0f;
+        for (int q = 0; q < k_rd / 32; q++)
+            t += part[q];
+        const float sc = rsqrtf(t / QML_CAST(float, E) + eps);
+#pragma unroll
+        for (uint32_t k = 0; k < 3; k++)
+        {
+            const uint32_t e = threadIdx.x * 4 + k * k_rd * 4;
+            if (e >= E)
+                break;
+            const float4 v = v4[k], wv = w4[k];
+            *QML_PTR_CAST(float4 *, normed + QML_CAST(uint64_t, r) * E + e) =
+                make_float4(v.x * sc * wv.x, v.y * sc * wv.y, v.z * sc * wv.z, v.w * sc * wv.w);
+        }
+        return;
+    }
     if (E % 4 == 0)
     {
         for (uint32_t e = threadIdx.x * 4; e < E; e += k_rd * 4)
@@ -84,12 +147,18 @@ __global__ void __launch_bounds__(k_rd) wide_read_k(const float * s, uint32_t n,
 //------------------------------------------------------------
 //Func : wide_write_k
 //s[r][i][e] = s[r][i][e] retain[i] + write[i] (u[r][e] (+ u2_scale u2[r][e])); h (not NULL): every stream set to h[r][e] instead
-//  in: s; n; E; rows; retain, write; u, u2 (may be NULL), u2_scale; h (may be NULL)
+//  in: s; n (at most 8); E; rows; retain, write; u, u2 (may be NULL), u2_scale; h (may be NULL)
 // out: none
 //------------------------------------------------------------
 __global__ void __launch_bounds__(k_nt) wide_write_k(float * s, uint32_t n, uint32_t E, uint64_t total, const float * retain, const float * write,
                                                      const float * u, const float * u2, float u2_scale, const float * h)
 {
+    float rt[8], wr[8];                                               // constants: before the wait
+#pragma unroll
+    for (uint32_t i = 0; i < 8; i++)
+        if (!h && i < n)
+            rt[i] = retain[i], wr[i] = write[i];
+    qml_tensor_griddep_wait();
     for (uint64_t k = QML_CAST(uint64_t, blockIdx.x) * k_nt + threadIdx.x; k < total; k += QML_CAST(uint64_t, gridDim.x) * k_nt)
     {
         const uint64_t r = k / E, e = k % E;
@@ -100,41 +169,55 @@ __global__ void __launch_bounds__(k_nt) wide_write_k(float * s, uint32_t n, uint
                 row[QML_CAST(uint64_t, i) * E + e] = h[k];
             continue;
         }
+        float x[8];                                                   // every stream's load issued before the first store
+#pragma unroll
+        for (uint32_t i = 0; i < 8; i++)
+            if (i < n)
+                x[i] = row[QML_CAST(uint64_t, i) * E + e];
         const float up = u2 ? __fmaf_rn(u2_scale, u2[k], u[k]) : u[k];
-        for (uint32_t i = 0; i < n; i++)
-            row[QML_CAST(uint64_t, i) * E + e] = __fmaf_rn(up, write[i], __fmul_rn(row[QML_CAST(uint64_t, i) * E + e], retain[i]));
+#pragma unroll
+        for (uint32_t i = 0; i < 8; i++)
+            if (i < n)
+                row[QML_CAST(uint64_t, i) * E + e] = __fmaf_rn(up, wr[i], __fmul_rn(x[i], rt[i]));
     }
 }
 
 //------------------------------------------------------------
 //Func : gdp_expand_k
 //one token's gated delta product as `steps` gated delta net rows: row t steps + j has the j-th key / value / beta; q only on
-//the last step (zeros before), the decay only on the first (log decay 0 after): g = max(a_neg softplus(alpha + dt), floor)
-//  in: x — [S][q | k | v channels] at stride x_ts (q [Hk][Sk], k [Hk][steps][Sk], v [Hv][steps][Sv]); S; Hk, Sk, Hv, Sv, steps;
+//the last step (zeros before), the decay only on the first (log decay 0 after): g = max(a_neg softplus(alpha + dt), floor).
+//Blocks (row, y): block y the channels y k_nt, (y + gridDim.y) k_nt, ..; y 0 the gates too (one block a row took 11.7 us for
+//Mistral 5's three steps of a token on H200)
+//  in: qk — [2][S][HB][Sk], HB = Hk (1 + steps) / 2: a token's heads q [Hk] | k [Hk][steps], its first HB and its last HB; v —
+//      [S][Hv][steps][Sv] at stride v_ts; S; Hk, Sk, Hv, Sv, steps;
 //      alpha [S][Hv], beta_in [S][Hv][steps] at their strides; a_neg, dt — [Hv]; floor; q3, k3, v3, g3, b3 (out)
 // out: none
 //------------------------------------------------------------
-__global__ void __launch_bounds__(k_nt) gdp_expand_k(const float * x, uint64_t x_ts, uint32_t S, uint32_t Hk, uint32_t Sk, uint32_t Hv, uint32_t Sv,
+__global__ void __launch_bounds__(k_nt) gdp_expand_k(const float * qk, const float * v, uint64_t v_ts, uint32_t S, uint32_t Hk, uint32_t Sk, uint32_t Hv, uint32_t Sv,
                                                      uint32_t steps, const float * alpha, uint64_t a_ts, const float * beta_in, uint64_t b_ts,
                                                      const float * a_neg, const float * dt, float floor, float * q3, float * k3, float * v3,
                                                      float * g3, float * b3)
 {
     const uint32_t t = blockIdx.x / steps, j = blockIdx.x % steps;
-    const float * row = x + QML_CAST(uint64_t, t) * x_ts;
+    const float * row = v + QML_CAST(uint64_t, t) * v_ts;
     const uint64_t out_row = QML_CAST(uint64_t, t) * steps + j;
-    const uint32_t QD = Hk * Sk, KD = Hk * steps * Sk;
-    for (uint32_t c = threadIdx.x; c < Hk * Sk; c += k_nt)
+    const uint32_t QD = Hk * Sk, HB = Hk * (1 + steps) / 2;
+    const uint32_t c0 = blockIdx.y * k_nt + threadIdx.x, cs = gridDim.y * k_nt;
+    const auto head = [&](uint32_t h) { return qk + ((QML_CAST(uint64_t, h / HB) * S + t) * HB + h % HB) * Sk; };
+    qml_tensor_griddep_wait();
+    for (uint32_t c = c0; c < Hk * Sk; c += cs)
     {
         const uint32_t h = c / Sk, i = c % Sk;
-        q3[out_row * QD + c] = j + 1 == steps ? row[c] : 0.0f;
-        k3[out_row * QD + c] = row[QD + (QML_CAST(uint64_t, h) * steps + j) * Sk + i];
+        const float qv = j + 1 == steps ? head(h)[i] : 0.0f, kv = head(Hk + h * steps + j)[i];
+        q3[out_row * QD + c] = qv;
+        k3[out_row * QD + c] = kv;
     }
-    for (uint32_t c = threadIdx.x; c < Hv * Sv; c += k_nt)
+    for (uint32_t c = c0; c < Hv * Sv; c += cs)
     {
         const uint32_t h = c / Sv, i = c % Sv;
-        v3[out_row * Hv * Sv + c] = row[QD + KD + (QML_CAST(uint64_t, h) * steps + j) * Sv + i];
+        v3[out_row * Hv * Sv + c] = row[(QML_CAST(uint64_t, h) * steps + j) * Sv + i];
     }
-    for (uint32_t h = threadIdx.x; h < Hv; h += k_nt)
+    for (uint32_t h = threadIdx.x; blockIdx.y == 0 && h < Hv; h += k_nt)
     {
         float g = 0.0f;
         if (j == 0)
@@ -163,6 +246,7 @@ __global__ void __launch_bounds__(64) gdp_gather_k(const float * o3, uint32_t st
     const float * o = o3 + ((QML_CAST(uint64_t, t) * steps + steps - 1) * Hv + h) * Sv;
     float * y = out + QML_CAST(uint64_t, t) * Hv * Sv + QML_CAST(uint64_t, h) * Sv;
     __shared__ float part[2];
+    qml_tensor_griddep_wait();
     float ss = 0.0f;
     for (uint32_t i = threadIdx.x; i < Sv; i += 64)
     {
@@ -188,6 +272,7 @@ __global__ void __launch_bounds__(64) gdp_gather_k(const float * o3, uint32_t st
 //------------------------------------------------------------
 __global__ void __launch_bounds__(k_nt) relu2_clamp_k(float * x, uint64_t n, float c)
 {
+    qml_tensor_griddep_wait();
     for (uint64_t k = QML_CAST(uint64_t, blockIdx.x) * k_nt + threadIdx.x; k < n; k += QML_CAST(uint64_t, gridDim.x) * k_nt)
     {
         const float v = fmaxf(c * tanhf(x[k] / c), 0.0f);
@@ -217,7 +302,7 @@ qml_tensor_status_t qml_tensor_wide_read(const float * s, uint32_t n, uint32_t E
     const size_t sh = normed ? QML_CAST(size_t, E) * 4 : 0;
     if (sh > 48 * 1024 && cudaFuncSetAttribute(wide_read_k, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, sh)) != cudaSuccess)
         return QML_TENSOR_E_CUDA;
-    wide_read_k<<<rows, k_rd, sh, st>>>(s, n, E, f, w, eps, out, normed);
+    qml_tensor_launch(wide_read_k, dim3(rows), dim3(k_rd), sh, st, s, n, E, f, w, eps, out, normed);
     return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
 }
 
@@ -227,23 +312,24 @@ qml_tensor_status_t qml_tensor_wide_read(const float * s, uint32_t n, uint32_t E
 qml_tensor_status_t qml_tensor_wide_write(float * s, uint32_t n, uint32_t E, uint32_t rows, const float * retain, const float * write, const float * u,
                                           const float * u2, float u2_scale, const float * h, cudaStream_t st)
 {
-    if (!s || !n || !E || !rows || (!h && (!retain || !write || !u)))
+    if (!s || !n || n > 8 || !E || !rows || (!h && (!retain || !write || !u)))
         return QML_TENSOR_E_ARG;
     const uint64_t total = QML_CAST(uint64_t, rows) * E;
-    wide_write_k<<<grid_of(total), k_nt, 0, st>>>(s, n, E, total, retain, write, u, u2, u2_scale, h);
+    qml_tensor_launch(wide_write_k, dim3(grid_of(total)), dim3(k_nt), 0, st, s, n, E, total, retain, write, u, u2, u2_scale, h);
     return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
 }
 
 //------------------------------------------------------------
 //Func : qml_tensor_gdp_expand
 //------------------------------------------------------------
-qml_tensor_status_t qml_tensor_gdp_expand(const float * x, uint64_t x_ts, uint32_t S, uint32_t Hk, uint32_t Sk, uint32_t Hv, uint32_t Sv, uint32_t steps,
+qml_tensor_status_t qml_tensor_gdp_expand(const float * qk, const float * v, uint64_t v_ts, uint32_t S, uint32_t Hk, uint32_t Sk, uint32_t Hv, uint32_t Sv, uint32_t steps,
                                           const float * alpha, uint64_t a_ts, const float * beta_in, uint64_t b_ts, const float * a_neg,
                                           const float * dt, float floor, float * q3, float * k3, float * v3, float * g3, float * b3, cudaStream_t st)
 {
-    if (!x || !S || !Hk || !Sk || !Hv || !Sv || !steps || !alpha || !beta_in || !a_neg || !dt || !q3 || !k3 || !v3 || !g3 || !b3 || Hk != Hv)
+    if (!qk || !v || !S || !Hk || !Sk || !Hv || !Sv || !steps || Hk * (1 + steps) % 2 || !alpha || !beta_in || !a_neg || !dt || !q3 || !k3 || !v3 || !g3 || !b3 || Hk != Hv)
         return QML_TENSOR_E_ARG;
-    gdp_expand_k<<<S * steps, k_nt, 0, st>>>(x, x_ts, S, Hk, Sk, Hv, Sv, steps, alpha, a_ts, beta_in, b_ts, a_neg, dt, floor, q3, k3, v3, g3, b3);
+    const uint32_t ch = std::max(Hk * Sk, Hv * Sv), y = std::min<uint32_t>((ch + k_nt - 1) / k_nt, 32);
+    qml_tensor_launch(gdp_expand_k, dim3(S * steps, y), dim3(k_nt), 0, st, qk, v, v_ts, S, Hk, Sk, Hv, Sv, steps, alpha, a_ts, beta_in, b_ts, a_neg, dt, floor, q3, k3, v3, g3, b3);
     return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
 }
 
@@ -255,7 +341,7 @@ qml_tensor_status_t qml_tensor_gdp_gather(const float * o3, uint32_t S, uint32_t
 {
     if (!o3 || !S || !steps || !Hv || !Sv || Sv > 1024 || !z || !w || !out)
         return QML_TENSOR_E_ARG;
-    gdp_gather_k<<<S * Hv, 64, 0, st>>>(o3, steps, Hv, Sv, z, z_ts, w, eps, out);
+    qml_tensor_launch(gdp_gather_k, dim3(S * Hv), dim3(64), 0, st, o3, steps, Hv, Sv, z, z_ts, w, eps, out);
     return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
 }
 
@@ -266,6 +352,6 @@ qml_tensor_status_t qml_tensor_relu2_clamp(float * x, uint64_t n, float c, cudaS
 {
     if (!x || !n || !(c > 0.0f))
         return QML_TENSOR_E_ARG;
-    relu2_clamp_k<<<grid_of(n), k_nt, 0, st>>>(x, n, c);
+    qml_tensor_launch(relu2_clamp_k, dim3(grid_of(n)), dim3(k_nt), 0, st, x, n, c);
     return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
 }

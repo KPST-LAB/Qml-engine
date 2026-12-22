@@ -7087,7 +7087,8 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
         delete e;
         return QML_ERR_NO_MEMORY;
     }
-    qml_status_t r = qml_model_open(p->model_path, &p->model, &e->model);
+    e->p.model.mtp = p->mtp_tokens ? 1 : 0;
+    qml_status_t r = qml_model_open(p->model_path, &e->p.model, &e->model);
     if (r == QML_OK && p->chat_template_path && *p->chat_template_path)
         r = use_template(e->model, p->chat_template_path);
     if (r == QML_OK)

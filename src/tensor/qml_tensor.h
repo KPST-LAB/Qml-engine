@@ -65,8 +65,8 @@ typedef struct
 typedef struct
 {
     uint32_t      Hk, Hv;       // key heads, value heads (Hv a multiple of Hk)
-    uint32_t      Sk, Sv;       // head dims (64 or 128; Sk = Sv except on qml_tensor_gdn_recurrent: Mistral 5 keys 128, values 64;
-                                //   the chunked kernel needs 128 for both)
+    uint32_t      Sk, Sv;       // head dims (64 or 128; Sk = Sv but for Mistral 5: keys 128, values 64; the chunked kernel needs
+                                //   Sk 128)
     uint32_t      head_map;     // key head of value head h: 0 = h % Hk (Qwen3.5), 1 = h / (Hv / Hk) (Qwen3-Next)
     uint32_t      n_slots;      // slots in the state pools
     uint32_t      n_all;        // token rows in the pass
@@ -141,6 +141,27 @@ typedef struct
     // aligned rows; else QML_TENSOR_E_ARG before any launch)
     int           out_type;
 } qml_tensor_conv_t;
+
+//------------------------------------------------------------
+//Type : qml_tensor_ssm_t — one Mamba2 selective state space call (Nemotron-H, tensor/qml_tensor_ssm.cu)
+//------------------------------------------------------------
+typedef struct
+{
+    uint32_t      H, P;         // heads, channels per head (64)
+    uint32_t      N, G;         // state channels per group (128), groups (H a multiple of G; head h reads group h / (H / G))
+    uint32_t      n_slots;      // slots in the state pool
+    uint32_t      n_all;        // token rows in the pass
+    const float * xbc; uint64_t xbc_ts;   // the conv's output before its bias and SiLU: [n_all][H P | G N (B) | G N (C)]
+    const float * conv_b;                 // the conv's bias [H P + 2 G N], or NULL
+    const float * dt; uint64_t dt_ts;     // [n_all] rows of H values dt_ts apart (before dt_bias and softplus)
+    const float * dt_bias, * A, * D;      // [H] each (A = -exp(A_log))
+    const float * state_in;               // fp32 [n_slots][H][P][N], read at the start of each sequence
+    float *       state_out;              // the same layout, written at the end (may be state_in)
+    float *       out; uint64_t out_ts;   // [n_all][H P]: y = S C + D x (before the gated norm)
+    const uint32_t * slot_dev;            // device: the slot of sequence s at slot_dev[s * slot_dev_stride] (a captured step), or NULL
+    const uint32_t * slot_out_dev;        // with slot_dev: the slot written at slot_out_dev[s * slot_dev_stride], or NULL: slot_dev's
+    uint32_t      slot_dev_stride;
+} qml_tensor_ssm_t;
 
 //------------------------------------------------------------
 //Type : qml_tensor_seq_pos_t — a sequence of a pass with the KV position of its first token
@@ -328,7 +349,7 @@ QML_API qml_tensor_status_t qml_tensor_gdn_recurrent(const qml_tensor_gdn_t * p,
 //------------------------------------------------------------
 //Func : qml_tensor_gdn_chunked
 //64-token chunks (prefill): per chunk the in-chunk part in parallel, then one scan per sequence over its chunks
-//  in: p — layer call (Sk = Sv = 128); seqs, n_seqs — sequences; ws, ws_bytes — device workspace
+//  in: p — layer call (Sk 128); seqs, n_seqs — sequences; ws, ws_bytes — device workspace
 //      (qml_tensor_gdn_ws_bytes, any window size >= 1 chunk); st — stream
 // out: status; p->out rows of the sequences and their state_out slots written
 //------------------------------------------------------------
@@ -362,6 +383,25 @@ QML_API qml_tensor_status_t qml_tensor_gdn_aligned(const qml_tensor_gdn_t * p, c
 // out: status; p->out rows of the sequences and their state_out slots written
 //------------------------------------------------------------
 QML_API qml_tensor_status_t qml_tensor_conv(const qml_tensor_conv_t * p, const qml_tensor_seq_t * seqs, uint32_t n_seqs, cudaStream_t st);
+
+//------------------------------------------------------------
+//Func : qml_tensor_ssm_scan
+//the Mamba2 recurrence token by token of each sequence (the same sums for one token or many: a decode step and a prefill pass
+//give the same bits)
+//  in: p — call; seqs, n_seqs — sequences; st — stream
+// out: status (QML_TENSOR_E_ARG: P 64 and N 128 only); p->out rows of the sequences and their state_out slots written
+//------------------------------------------------------------
+QML_API qml_tensor_status_t qml_tensor_ssm_scan(const qml_tensor_ssm_t * p, const qml_tensor_seq_t * seqs, uint32_t n_seqs, cudaStream_t st);
+
+//------------------------------------------------------------
+//Func : qml_tensor_ssm_norm
+//the Mamba2 output norm: per row and group of GS channels, out = RMSNorm(y SiLU(z)) w (the norm after the gate)
+//  in: y, y_ts — [rows][G GS] fp32; z, z_ts — the gate rows; rows; G; GS; w — [G GS] fp32; eps; out, out_ts; out_type —
+//      QML_TENSOR_T_F32 or QML_TENSOR_T_BF16; st
+// out: status
+//------------------------------------------------------------
+QML_API qml_tensor_status_t qml_tensor_ssm_norm(const float * y, uint64_t y_ts, const float * z, uint64_t z_ts, uint32_t rows, uint32_t G, uint32_t GS,
+                                    const float * w, float eps, void * out, uint64_t out_ts, int out_type, cudaStream_t st);
 
 //------------------------------------------------------------
 //Func : qml_tensor_l2norm
@@ -449,12 +489,13 @@ QML_API qml_tensor_status_t qml_tensor_wide_write(float * s, uint32_t n, uint32_
 //Mistral 5's gated delta product as gated delta net rows (qml_tensor_gdn_recurrent): token t's j-th of `steps` keys, values
 //and betas at row t steps + j; q on the last step only, the decay on the first only (g = max(a_neg softplus(alpha + dt), floor),
 //beta = sigmoid(beta_in))
-//  in: x — [S] rows at stride x_ts of q [Hk][Sk] | k [Hk][steps][Sk] | v [Hv][steps][Sv] (after the conv; q / k L2-normed);
-//      S; Hk (= Hv), Sk, Hv, Sv, steps; alpha — [S][Hv] at a_ts; beta_in — [S][Hv][steps] at b_ts; a_neg (-exp(A_log)), dt —
+//  in: qk — the L2-normed heads q [Hk][Sk] | k [Hk][steps][Sk] of a token in two halves, [2][S][Hk (1 + steps) / 2][Sk] (as
+//      qml_tensor_conv writes them, l2_heads Hk (1 + steps) / 2: l2_q, then l2_k); v — [S][Hv][steps][Sv] at stride v_ts;
+//      S; Hk (= Hv; Hk (1 + steps) even), Sk, Hv, Sv, steps; alpha — [S][Hv] at a_ts; beta_in — [S][Hv][steps] at b_ts; a_neg (-exp(A_log)), dt —
 //      [Hv]; floor; q3, k3 — [S steps][Hk][Sk], v3 — [S steps][Hv][Sv], g3, b3 — [S steps][Hv] (out); st
 // out: QML_TENSOR_OK, QML_TENSOR_E_ARG, QML_TENSOR_E_CUDA
 //------------------------------------------------------------
-QML_API qml_tensor_status_t qml_tensor_gdp_expand(const float * x, uint64_t x_ts, uint32_t S, uint32_t Hk, uint32_t Sk, uint32_t Hv, uint32_t Sv,
+QML_API qml_tensor_status_t qml_tensor_gdp_expand(const float * qk, const float * v, uint64_t v_ts, uint32_t S, uint32_t Hk, uint32_t Sk, uint32_t Hv, uint32_t Sv,
                                                   uint32_t steps, const float * alpha, uint64_t a_ts, const float * beta_in, uint64_t b_ts,
                                                   const float * a_neg, const float * dt, float floor, float * q3, float * k3, float * v3, float * g3,
                                                   float * b3, cudaStream_t st);
@@ -1535,7 +1576,8 @@ typedef struct
                                                        //   with act_limit > 0 ReLU^2 of act_limit tanh(u / act_limit) (Mistral 5)
                                                        //   (gate may be up) and the cache holds no gate rows
     // the expert-major path's matmuls as the device set's grouped int8 matmuls (device qml_device_i8_group_t)
-    // where they take the types (SwiGLU, no biases), or NULL: the decode kernels
+    // where they take the types (SwiGLU, no biases; act 4 without exp_out_norm: up and down both, or refused), or NULL: the
+    // decode kernels
     int             (*i8_group_supported)(int w_type, uint32_t n_rows, uint32_t K);
     qml_tensor_status_t (*i8_group_gemm)(const struct qml_device_i8_group_s * g, cudaStream_t st);
     // [S][n_expert] router logits of x computed by the caller (router bias included; norm_w NULL), or NULL: the router kernel

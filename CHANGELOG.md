@@ -2,12 +2,27 @@
 
 ## Unreleased
 
+- **NVIDIA Nemotron-H MoE** (`nemotron_h`, GGUF; tested with Nemotron-Labs Cascade-3 30B-A3B): Mamba2 layers, attention
+  without RoPE and gate-less ReLU^2 experts with a sigmoid router. RTX 4090, Q4_0: 3.77 ms/token (265 tokens/s) against
+  4.07 for llama.cpp on the same file; two plain-text prompts gave the same 128 tokens as llama.cpp.
+  GGUF only; files with Q4_1 or Q5_0 tensors are converted first ([convert.md](docs/manual/convert.md) section 7). The
+  first token takes longer than in llama.cpp (44-56 ms against 36 ms for a prompt of about 30 tokens).
+- **Mistral 5 Flash Preview, multi-token prediction** (`--mtp-tokens 1` with `--gpus 2`): two B200, one user 7.85 -> 5.39
+  ms/token, the same answers as without it. The first start with the option writes a weight image of its own (about 240 GB).
+- **Mistral 5 Flash Preview, both GPUs busy at once** (`--gpus 2 --batch-invariant off`): the next step is queued on one
+  GPU while the other still computes. Two B200, 8 users: 22.1 -> 14.1 ms a step, 12.30 ms a token with `--mtp-tokens 1`
+  (650 tokens/s). Two H200, 8 users: 15.0 ms a step (533 tokens/s).
+- **Mistral 5 Flash Preview, `--image-dtype q8_0`:** four more dense matrices are Q8_0, so answers can differ from 0.1.2
+  with this option.
+- **Server log:** one warning line when a connection closes without a response: the side that closed it, the path or
+  "request not read completely", the bytes read and the time since the first byte.
 - **Meta Muse Glimmer 1.5 30B** (`muse_glimmer`, text): HF safetensors (BF16) and Meta's INT4 GGUF. H200 BF16: the same
   tokens as transformers on 4 prompts. RTX 4090 INT4 GGUF: the same text as llama.cpp, 17.84 ms/token (llama.cpp 18.24).
 - **DFlash-2 drafter** (`--draft-model FILE` with `--mtp-tokens 2` .. `15`): Muse Glimmer's drafter proposes tokens that
-  the model checks in one pass; RTX 4090 6.52 ms/token (153 tokens/s), mean of 4 prompts.
-- **Mistral 5 Flash Preview on two H200:** 14.8 -> 10.1 ms/token for one user, 8 users 47.0 -> 25.0 ms a step, the same
-  bits for one user (the MXFP4 experts' dot products without decoding the signs, expert routing a warp per expert group).
+  the model checks in one step; RTX 4090 6.12 ms/token (163 tokens/s), mean of 4 prompts, with the default
+  `--batch-invariant on` the same tokens as without the drafter.
+- **Mistral 5 Flash Preview on two H200:** 14.8 -> 8.5 ms/token for one user (the MXFP4 experts' dot products without
+  decoding the signs, expert routing a warp per expert group).
 - **`--store-budget-mb N`:** the stored KV of all sessions at most N MiB; the least recently used idle sessions lose their
   KV first and are computed again from their token log at their next turn. Default `0` = no limit.
 - **Fixes:** a restored session whose stored KV ends before its log, or whose log fills the window, no longer gets HTTP 400:

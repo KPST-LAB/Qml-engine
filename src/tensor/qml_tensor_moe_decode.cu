@@ -1860,20 +1860,12 @@ template <int T, bool CPU, uint32_t RH> __global__ void __launch_bounds__(512 / 
                 u[c] = __fadd_rn(u[c], gdotc<T>(wu[c], xv, dx, sx));
         }
     }
-    // the half warp's two row sums by butterflies (every lane holds both), then lane c of the half warp the activation of row
-    // c: both rows at once
-#pragma unroll
-    for (uint32_t c = 0; c < RH; c++)
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1)
-            u[c] = __fadd_rn(u[c], __shfl_xor_sync(0xffffffffu, u[c], o));
-    if (hl < RH)
+    // the half warp's row sums by one tree (warp_sums: the bits of a butterfly each), then row c's activation on lane c 16 / RH
+    // of the half warp
+    const float v = warp_sums<16>(u);
+    if (hl % (16 / RH) == 0)
     {
-        float v = u[0];
-#pragma unroll
-        for (uint32_t c = 1; c < RH; c++)
-            v = hl == c ? u[c] : v;
-        const uint32_t r = gr * 32 + wi * 2 * RH + 2 * hl + hw;
+        const uint32_t r = gr * 32 + wi * 2 * RH + 2 * (hl / (16 / RH)) + hw;
         a_sh[r - gr * 32] = glu<CPU>(p, e, r, 0.0f, v);
     }
     __syncthreads();
@@ -1948,12 +1940,11 @@ template <int T, bool CPU> __device__ __forceinline__ void down_rows_one(const q
                 acc[c] = __fadd_rn(acc[c], gdotc<T>(wd[c], xv, af[q], af[G + q]));
         }
     }
-#pragma unroll
-    for (uint32_t c = 0; c < RW; c++)
+    const float v = warp_sums(acc);                                    // the rows' sums by one tree (the bits of warp_sum each)
+    if (lane % (32 / RW) == 0)
     {
-        const float v = warp_sum(acc[c]);
-        if (lane == 0)
-            w.yb[QML_CAST(uint64_t, pair) * p.E + r0 + c] = p.down_b ? __fadd_rn(v, p.down_b[QML_CAST(uint64_t, e) * p.E + r0 + c]) : v;
+        const uint32_t c = lane / (32 / RW);
+        w.yb[QML_CAST(uint64_t, pair) * p.E + r0 + c] = p.down_b ? __fadd_rn(v, p.down_b[QML_CAST(uint64_t, e) * p.E + r0 + c]) : v;
     }
 }
 template <int T, bool CPU, int PART> __global__ void __launch_bounds__(256) down_rows_k(qml_tensor_moe_dec_t p, ws_t w)
@@ -2223,24 +2214,29 @@ __global__ void __launch_bounds__(k_threads) gather_k(qml_tensor_moe_dec_t p, ws
 //------------------------------------------------------------
 //Func : gluq_k
 //grouped path: row j's SwiGLU of its gate and up sums as int8 groups (as gateup_em_k), in expert-major order (gaq, for the
-//grouped down) and at its pair (aq, for down_em_k)
-//  in: p; w
+//grouped down) and at its pair (aq, for down_em_k); NG: act 4 of the up sums alone (no gate sums, both matmuls grouped: no aq)
+//  in: NG; p; w
 // out: none
 //------------------------------------------------------------
-__global__ void __launch_bounds__(k_threads) gluq_k(qml_tensor_moe_dec_t p, ws_t w)
+template <bool NG> __global__ void __launch_bounds__(k_threads) gluq_k(qml_tensor_moe_dec_t p, ws_t w)
 {
     qml_tensor_griddep_wait();
     const uint32_t j = blockIdx.x, lane = threadIdx.x & 31, G = p.F / 32, pr = QML_CAST(uint32_t, __ldcg(w.ep + j));
     for (uint32_t g = threadIdx.x >> 5; g < G; g += k_warps)
     {
         const uint32_t r = g * 32 + lane;
-        const float a = glu(p, 0, r, __ldcg(w.gg + QML_CAST(uint64_t, j) * p.F + r), __ldcg(w.gu + QML_CAST(uint64_t, j) * p.F + r));
+        const float a = glu(p, 0, r, NG ? 0.0f : __ldcg(w.gg + QML_CAST(uint64_t, j) * p.F + r), __ldcg(w.gu + QML_CAST(uint64_t, j) * p.F + r));
         int8_t q;
         float d, sum;
         quant32(a, QML_CAST(int, lane), q, d, sum);
-        w.gaq[QML_CAST(uint64_t, j) * p.F + r] = q, w.aq[QML_CAST(uint64_t, pr) * p.F + r] = q;
+        w.gaq[QML_CAST(uint64_t, j) * p.F + r] = q;
         if (lane == 0)
-            w.gad[QML_CAST(uint64_t, j) * G + g] = d, w.gas[QML_CAST(uint64_t, j) * G + g] = sum, w.ad[QML_CAST(uint64_t, pr) * G + g] = d, w.as[QML_CAST(uint64_t, pr) * G + g] = sum;
+            w.gad[QML_CAST(uint64_t, j) * G + g] = d, w.gas[QML_CAST(uint64_t, j) * G + g] = sum;
+        if constexpr (NG)
+            continue;
+        w.aq[QML_CAST(uint64_t, pr) * p.F + r] = q;
+        if (lane == 0)
+            w.ad[QML_CAST(uint64_t, pr) * G + g] = d, w.as[QML_CAST(uint64_t, pr) * G + g] = sum;
     }
 }
 
@@ -2341,10 +2337,23 @@ bool align_ok(int type, const void * base, uint64_t nb1, uint64_t nb2)
 }
 
 //------------------------------------------------------------
+//Func : grouped_ng
+//whether a call is act 4 on the grouped int8 matmuls, up and down both (Mistral 5's prefill; Amazon Ergo's exp_out_norm keeps the
+//decode kernels): only their parts of the workspace
+//  in: p
+// out: true when it is
+//------------------------------------------------------------
+bool grouped_ng(const qml_tensor_moe_dec_t & p)
+{
+    return p.act == 4 && p.i8_group_gemm && !p.exp_out_norm;
+}
+
+//------------------------------------------------------------
 //Func : ws_parts
 //workspace layout (each part 256-byte aligned): ticket, sc [S], logits [S][n_expert], ids [S][top_k], wts [S][top_k],
 //act [S][top_k][F], the int8 rows xq / xd / xs and activations aq / ad / as, the expert-major lists nu / eu / eo / ep and
-//the pairs' down outputs yb (and their RMS scales ysc), the cache's copy list and the mask of its experts (cm)
+//the pairs' down outputs yb (and their RMS scales ysc), the cache's copy list and the mask of its experts (cm). grouped_ng:
+//no act, aq / ad / as and gg (Mistral 5, 1,024 rows: 1.2 GB -> 0.5)
 //  in: p; w (out, may be NULL) — the parts at base
 //  in: base — workspace or NULL
 // out: total bytes
@@ -2352,21 +2361,22 @@ bool align_ok(int type, const void * base, uint64_t nb1, uint64_t nb2)
 size_t ws_parts(const qml_tensor_moe_dec_t * p, void * base, ws_t * w)
 {
     const auto al = [](size_t b) { return (b + 255) / 256 * 256; };
+    const size_t U = grouped_ng(*p) ? 0 : QML_CAST(size_t, p->S) * p->top_k;   // pairs of the parts left out
     size_t off[6];
     off[0] = 256;                                                        // after the ticket
     off[1] = off[0] + al(QML_CAST(size_t, p->S) * 4);
     off[2] = off[1] + al(QML_CAST(size_t, p->S) * p->n_expert * 4);
     off[3] = off[2] + al(QML_CAST(size_t, p->S) * p->top_k * 4);
     off[4] = off[3] + al(QML_CAST(size_t, p->S) * p->top_k * 4);
-    off[5] = off[4] + al(QML_CAST(size_t, p->S) * p->top_k * p->F * 4);
+    off[5] = off[4] + al(U * p->F * 4);
     const size_t o_xd = off[5] + al(QML_CAST(size_t, p->S) * p->E), o_xs = o_xd + al(QML_CAST(size_t, p->S) * p->E / 32 * 4);
-    const size_t o_aq = o_xs + al(QML_CAST(size_t, p->S) * p->E / 32 * 4), o_ad = o_aq + al(QML_CAST(size_t, p->S) * p->top_k * p->F);
-    const size_t o_as = o_ad + al(QML_CAST(size_t, p->S) * p->top_k * p->F / 32 * 4);
-    const size_t o_nu = o_as + al(QML_CAST(size_t, p->S) * p->top_k * p->F / 32 * 4), o_eu = o_nu + 256;
+    const size_t o_aq = o_xs + al(QML_CAST(size_t, p->S) * p->E / 32 * 4), o_ad = o_aq + al(U * p->F);
+    const size_t o_as = o_ad + al(U * p->F / 32 * 4);
+    const size_t o_nu = o_as + al(U * p->F / 32 * 4), o_eu = o_nu + 256;
     const size_t n_grp = p->n_expert + QML_CAST(size_t, p->S) * p->top_k / k_grp_rows, o_eo = o_eu + al(n_grp * 4);
     const size_t o_ep = o_eo + al((n_grp + 1) * 4), o_yb = o_ep + al(QML_CAST(size_t, p->S) * p->top_k * 4);
     const size_t np = QML_CAST(size_t, p->S) * p->top_k, o_gq = o_yb + al(np * p->E * 4), o_gd = o_gq + al(np * p->E), o_gs = o_gd + al(np * p->E / 32 * 4);
-    const size_t o_gg = o_gs + al(np * p->E / 32 * 4), o_gu = o_gg + al(np * p->F * 4), o_gaq = o_gu + al(np * p->F * 4);
+    const size_t o_gg = o_gs + al(np * p->E / 32 * 4), o_gu = o_gg + al(U * p->F * 4), o_gaq = o_gu + al(np * p->F * 4);
     const size_t o_gad = o_gaq + al(np * p->F), o_gas = o_gad + al(np * p->F / 32 * 4);
     const size_t o_cl = o_gas + al(np * p->F / 32 * 4), o_cn = o_cl + al(np * 16), o_ysc = o_cn + 256;
     const size_t o_cm = o_ysc + al(np * 4), total = o_cm + al((QML_CAST(size_t, p->n_expert) + 31) / 32 * 4);
@@ -2686,11 +2696,14 @@ qml_tensor_status_t decode_run(const qml_tensor_moe_dec_t * p, cudaStream_t st, 
     // expert-major passes on the device set's grouped int8 matmuls where it takes the types: gate and up from the pairs'
     // gathered rows, their activations, down into the pairs' outputs; a type it does not take keeps the decode kernels
     // (the experts' matrices one after another: the grouped call reads them as one map)
-    const bool em = p && em_of(*p), plain = p && p->i8_group_gemm && !p->exp_gscale && !p->gate_b && !p->up_b && !p->down_b && p->act == 0 && !p->exp_out_norm &&
+    const bool em = p && em_of(*p), plain = p && p->i8_group_gemm && !p->exp_gscale && !p->gate_b && !p->up_b && !p->down_b && (p->act == 0 || p->act == 4) && !p->exp_out_norm &&
                                                                     !p->cache_slot;   // the grouped matmuls read one map of all experts
+    const bool ng = p && grouped_ng(*p);                               // no gate; ws_parts then has the grouped parts only
     const bool g_gu = em && plain && p->i8_group_supported(p->gate_type, p->F, p->E) && p->i8_group_supported(p->up_type, p->F, p->E) &&
                       p->gate_nb2 == QML_CAST(uint64_t, p->F) * p->gate_nb1 && p->up_nb2 == QML_CAST(uint64_t, p->F) * p->up_nb1;
     const bool g_dn = g_gu && p->i8_group_supported(p->down_type, p->E, p->F) && p->down_nb2 == QML_CAST(uint64_t, p->E) * p->down_nb1;
+    if (ng && !g_dn)
+        return QML_TENSOR_E_ARG;
     // past QML_TENSOR_MV_MAX_S tokens: the caller's logits of the rows as given, both grouped matmuls
     const bool long_ok = p && p->S <= k_max_s_long && p->S * p->top_k <= k_pairs_long && p->logits && !p->norm_w && g_dn;
     if (!p || !p->S || (p->S > QML_TENSOR_MV_MAX_S && !long_ok) || (p->logits && p->norm_w) || !p->n_expert || p->n_expert > k_max_expert || !p->top_k || p->top_k > k_max_k ||
@@ -2843,11 +2856,11 @@ qml_tensor_status_t decode_run(const qml_tensor_moe_dec_t * p, cudaStream_t st, 
         qml_tensor_launch(gather_k, dim3(np), dim3(k_threads), 0, st, *p, w);
         g.n_rows = p->F, g.K = p->E, g.xq = w.gq, g.xd = w.gd, g.xs = w.gs, g.out_ld = p->F;
         g.w_type = p->gate_type, g.w = p->gate, g.w_nb1 = p->gate_nb1, g.out = w.gg;
-        qml_tensor_status_t r = p->i8_group_gemm(&g, st);
+        qml_tensor_status_t r = ng ? QML_TENSOR_OK : p->i8_group_gemm(&g, st);
         g.w_type = p->up_type, g.w = p->up, g.w_nb1 = p->up_nb1, g.out = w.gu;
         if (r != QML_TENSOR_OK || (r = p->i8_group_gemm(&g, st)) != QML_TENSOR_OK)
             return r;
-        qml_tensor_launch(gluq_k, dim3(np), dim3(k_threads), 0, st, *p, w);
+        ng ? qml_tensor_launch(gluq_k<true>, dim3(np), dim3(k_threads), 0, st, *p, w) : qml_tensor_launch(gluq_k<false>, dim3(np), dim3(k_threads), 0, st, *p, w);
     }
     else
     {

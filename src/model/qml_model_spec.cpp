@@ -86,7 +86,7 @@ const struct { const char * name; double v; } k_enum_values[] = {
 
 // what code a spec may name: rule operations, hooks of the loaders, HF tensor transforms
 const char * const k_ops[] = { "inv_sqrt", "mul", "first_index_plus1", "reduce_by", "array4", "gemma3_query_scale", "longrope_attn_factor" };
-const char * const k_gguf_hooks[] = { "gemma4", "deepseek2", "qwen4exp", "muse_glimmer" };
+const char * const k_gguf_hooks[] = { "gemma4", "deepseek2", "qwen4exp", "muse_glimmer", "nemotron_h" };
 const char * const k_hf_hooks[] = { "gemma4", "deepseek2", "raon1", "mistral5" };
 const char * const k_xforms[] = { "qwen35_linear_attn", "llama3_rope_freqs", "longrope_factors", "gemma4_rope_freqs", "qwen3next_linear_attn",
                                    "qwen3vlmoe_experts", "raon1_linear_attn", "ergo", "muse_glimmer" };
@@ -98,7 +98,7 @@ const struct { const char * id; qml_arch_t a; } k_arch_ids[] = {
     { "qwen35", QML_ARCH_QWEN35 }, { "qwen35moe", QML_ARCH_QWEN35MOE }, { "qwen3next", QML_ARCH_QWEN3NEXT },
     { "deepseek2", QML_ARCH_DEEPSEEK2 }, { "gemma4", QML_ARCH_GEMMA4 }, { "neo", QML_ARCH_NEO },
     { "raon1", QML_ARCH_RAON1 }, { "raon1moe", QML_ARCH_RAON1MOE }, { "qwen4moe", QML_ARCH_QWEN4MOE },
-    { "deepseek41", QML_ARCH_DEEPSEEK41 }, { "ergo", QML_ARCH_ERGO }, { "mistral5", QML_ARCH_MISTRAL5 },
+    { "deepseek41", QML_ARCH_DEEPSEEK41 }, { "ergo", QML_ARCH_ERGO }, { "mistral5", QML_ARCH_MISTRAL5 }, { "nemotron_h", QML_ARCH_NEMOTRON_H },
 };
 
 //------------------------------------------------------------
@@ -368,7 +368,7 @@ bool merge(reader_t & rd, const raw_t & r, const qml_model_spec_t * base, qml_mo
                     }
             return rd.fail(std::string("exec.") + key + ": unknown value");
         };
-        if (!pick("layer", { { "std", QML_SPEC_LAYER_STD }, { "mla", QML_SPEC_LAYER_MLA }, { "g4", QML_SPEC_LAYER_G4 }, { "ergo", QML_SPEC_LAYER_ERGO }, { "wide", QML_SPEC_LAYER_WIDE } }, &s.exec.layer) ||
+        if (!pick("layer", { { "std", QML_SPEC_LAYER_STD }, { "mla", QML_SPEC_LAYER_MLA }, { "g4", QML_SPEC_LAYER_G4 }, { "ergo", QML_SPEC_LAYER_ERGO }, { "wide", QML_SPEC_LAYER_WIDE }, { "nemotron", QML_SPEC_LAYER_NEMOTRON } }, &s.exec.layer) ||
             !pick("act", { { "silu", QML_SPEC_ACT_SILU }, { "gelu", QML_SPEC_ACT_GELU }, { "oai", QML_SPEC_ACT_OAI }, { "situ", QML_SPEC_ACT_SITU }, { "relu2", QML_SPEC_ACT_RELU2 } }, &s.exec.act) ||
             !pick("moe_act", { { "silu", QML_SPEC_ACT_SILU }, { "gelu", QML_SPEC_ACT_GELU }, { "oai", QML_SPEC_ACT_OAI }, { "situ", QML_SPEC_ACT_SITU }, { "relu2", QML_SPEC_ACT_RELU2 } }, &s.exec.moe_act) ||
             !pick("moe", { { "none", 0 }, { "always", 1 }, { "when_experts", 2 } }, &s.exec.moe) ||

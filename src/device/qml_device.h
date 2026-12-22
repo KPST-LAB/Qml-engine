@@ -138,6 +138,11 @@ typedef struct
     int             mhc_q8r;
     int             moe_down_pipe;
     int             host_shared;
+    // a decode step's int8-input matvec of several input rows (qml_tensor_matvec's call with xq, xd, xs), each row's values
+    // those of the decode path's one-row kernel (the same bits), the weights read once for all rows. mvq_rows_supported says
+    // whether the kind takes the call (0: the caller uses qml_tensor_matvec). NULL entries: the kind has none
+    int             (*mvq_rows_supported)(const qml_tensor_mv_t * p);
+    qml_tensor_status_t (*mvq_rows)(const qml_tensor_mv_t * p, cudaStream_t st);
 } qml_device_ops_t;
 
 //------------------------------------------------------------

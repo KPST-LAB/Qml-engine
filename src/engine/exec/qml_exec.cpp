@@ -263,6 +263,7 @@ struct qml_exec
     uint64_t                   ring_budget = 0;       // qml_exec_create's ring_bytes
     void *                     runner_rs = nullptr;   // recurrent states of every layer and slot
     std::vector<void *>        rs_gpu;                // --gpus, Mistral 5: each recurrent layer's states on its own GPU instead
+    void *                     mtp_tok = nullptr;     // --gpus with MTP: the token table's copy on the last GPU (runner_open)
     void *                     runner_kb = nullptr;   // k_b of an older deepseek2 GGUF (attn_kv_b split at load, split_kv_b)
     void *                     runner_ple = nullptr;  // per-layer embedding of kind QML_PLE_NGRAM: each such layer's multipliers, table
                                                       // sizes and first rows, id history and conv history of every slot (ple_alloc)
@@ -717,7 +718,7 @@ qml_status_t qml_exec_create(const qml_model_base_t * m, qml_backend_t * be, qml
     if ((h.head_dim_k != h.head_dim_v && !ds2) || (h.n_expert != 0) != moe || (moe && (!h.n_expert_used || h.n_expert_used > h.n_expert)) ||
         (h.n_swa && !sp->swa) || ((h.full_attn_interval != 0) != (sp->recurrent != 0)) ||
         (h.full_attn_interval && (!h.ssm_d_conv || !h.ssm_d_state || !h.ssm_dt_rank || !h.ssm_n_group ||
-                                  (h.ssm_d_inner != h.ssm_d_state * h.ssm_dt_rank && sp->layer != QML_SPEC_LAYER_WIDE) ||   // Mistral 5: values 64 wide
+                                  (h.ssm_d_inner != h.ssm_d_state * h.ssm_dt_rank && sp->layer != QML_SPEC_LAYER_WIDE && sp->layer != QML_SPEC_LAYER_NEMOTRON) ||   // Mistral 5: values 64 wide; Nemotron-H: Mamba2 heads
                                   h.ssm_dt_rank % h.ssm_n_group)))
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "MLA / MoE / sliding window / recurrent layers of this architecture");
     qml_exec * x = new qml_exec;
@@ -743,6 +744,7 @@ qml_status_t qml_exec_create(const qml_model_base_t * m, qml_backend_t * be, qml
     x->n_ban_simplified = std::min<uint32_t>(n_ban_simplified, n_china - x->n_ban_first);
     x->ring_budget = ring_bytes;
     x->mtp = mtp_tokens && h.mtp_layers && !h.n_layer_kv_from_start ? 1u : 0u;   // one MTP layer: one token per step
+    x->dft_n = !x->mtp && mtp_tokens > 1 ? mtp_tokens : 0u;   // --draft-model's proposals (its decode step rows: runner_open)
     x->m = m;
     x->be = be;
     x->pool = pool;
@@ -785,7 +787,7 @@ qml_status_t qml_exec_create(const qml_model_base_t * m, qml_backend_t * be, qml
                           : mla || ds2 ? "latent attention (MLA)"
                           : sp->mhc ? "the multi-stream residual"
                           : h.n_embd_per_layer || h.ple_kind == QML_PLE_NGRAM || ple_host ? "per-layer embeddings"
-                          : x->mtp ? "MTP layers (--mtp-tokens)"
+                          : x->mtp && sp->layer != QML_SPEC_LAYER_WIDE ? "MTP layers (--mtp-tokens)"
                           : kv_dtype == QML_DTYPE_I8 ? "int8 KV (--kv-dtype int8)"
                           : n_gpus > h.n_layer ? "more GPUs than layers" : nullptr;
         if (no)
@@ -1018,7 +1020,10 @@ const char * dec_kind_why(const qml_exec * x)
     const bool ergo = x->spec->layer == QML_SPEC_LAYER_ERGO && x->spec->act == QML_SPEC_ACT_RELU2 && x->spec->moe_act == QML_SPEC_ACT_RELU2;
     // Mistral 5: wide blocks with clamped ReLU^2 FFNs (runner wide_block_step)
     const bool wide = x->spec->layer == QML_SPEC_LAYER_WIDE && x->spec->act == QML_SPEC_ACT_RELU2 && x->spec->moe_act == QML_SPEC_ACT_RELU2;
-    const bool relu2 = ergo || wide;
+    // Nemotron-H: Mamba2 or attention without RoPE, ReLU^2 experts without a gate and a gate-less shared expert (runner attn kind
+    // mamba2, FFN kind relu2_moe)
+    const bool nemo = x->spec->layer == QML_SPEC_LAYER_NEMOTRON && x->spec->act == QML_SPEC_ACT_RELU2 && x->spec->moe_act == QML_SPEC_ACT_RELU2;
+    const bool relu2 = ergo || wide || nemo;
     if ((x->spec->layer != QML_SPEC_LAYER_STD && !g4 && !mla && !relu2) || (x->spec->act != QML_SPEC_ACT_SILU && x->spec->act != QML_SPEC_ACT_GELU && !situ && !relu2) ||
         (h.n_expert && x->spec->moe_act != QML_SPEC_ACT_SILU && x->spec->moe_act != QML_SPEC_ACT_OAI && !g4 && !situ && !relu2) ||
         (x->spec->act == QML_SPEC_ACT_GELU && h.n_expert && !g4) ||
@@ -1059,7 +1064,8 @@ bool dec_model_fill(qml_exec * x, std::vector<qml_runner_layer_t> & L, const qml
         m.mtp.out.up = runner_w(x, QML_ROLE_MHC_OUT_UP, ml);
         m.mtp_norm_out = runner_w(x, QML_ROLE_MTP_NORM_OUT, ml);   // a model without the gated multi-stream residual (Qwen3.5 MoE)
         const bool gated = x->spec->mhc == QML_SPEC_MHC_GATED;
-        if (!m.mtp.fc_embd.data || !m.mtp.fc_hidden.data || !m.mtp.norm_embd.data || !m.mtp.norm_hidden.data ||
+        // (Mistral 5: one matrix over both parts, fc_hidden)
+        if ((!m.mtp.fc_embd.data && x->spec->layer != QML_SPEC_LAYER_WIDE) || !m.mtp.fc_hidden.data || !m.mtp.norm_embd.data || !m.mtp.norm_hidden.data ||
             (gated ? !m.mtp.out.norm.data || !m.mtp.out.down.data || !m.mtp.out.up.data : x->spec->mhc != 0 || !m.mtp_norm_out.data))
         {
             snprintf(reason, reason_len, "MTP layer weights (its final read: the gated multi-stream residual's, or mtp_norm without one)");
@@ -1121,7 +1127,7 @@ bool dec_model_fill(qml_exec * x, std::vector<qml_runner_layer_t> & L, const qml
                                                                  qml_gpu_tune(QML_CAST(int, x->be->device_index))->mv_mma_min_s)));
     m.mv_mma_order = qml_env_int(QML_ENV_DEC_INT8_MMA_ORDER, qml_gpu_tune(QML_CAST(int, x->be->device_index))->mv_mma_order) ? 1u : 0u;
     m.dec_bf16_mma = qml_env_int(QML_ENV_DEC_BF16_MMA, qml_gpu_tune(QML_CAST(int, x->be->device_index))->dec_bf16_mma) ? 1u : 0u;
-    m.dec_overlap = x->dec_overlap ? 1u : 0u;                   // runner_open
+    m.dec_overlap = x->dec_overlap && (x->n_gpus == 1 || x->mtp) ? 1u : 0u;                   // runner_open
     m.rs_half = x->rs_half.empty() ? nullptr : x->rs_half.data();
     m.batch_invariant = x->batch_invariant ? 1u : 0u;
     m.max_graphs = x->graph_cache;
@@ -1177,6 +1183,8 @@ bool dec_model_fill(qml_exec * x, std::vector<qml_runner_layer_t> & L, const qml
         m.moe_act = 3;                                         // Raon-1 mini: SiTU-GLU experts (act_beta / act_value_beta set above)
     if (x->spec->layer == QML_SPEC_LAYER_ERGO)
         m.ergo = 1, m.ffn_act = 3, m.moe_act = 4;              // Amazon Ergo: ReLU^2 without a gate, ergo_ffn and the blend
+    if (x->spec->layer == QML_SPEC_LAYER_NEMOTRON)
+        m.ffn_act = 3, m.moe_act = 4, m.mamba_p = h.ssm_dt_rank ? h.ssm_d_inner / h.ssm_dt_rank : 0;   // Nemotron-H: Mamba2 heads, ReLU^2
     if (x->spec->layer == QML_SPEC_LAYER_WIDE)
     {
         // Mistral 5: the wide residual's streams and final read, the delta product's steps, the clamp, the decay's bound
@@ -1252,6 +1260,7 @@ void runner_close(qml_exec * x)
     for (void * p : x->rs_gpu)
         cudaFree(p);
     x->rs_gpu.clear();
+    cudaFree(x->mtp_tok), x->mtp_tok = nullptr;
     qml_kv_pool_destroy(x->ring_pool), x->ring_pool = nullptr, x->runner_ring = nullptr;
     cudaFree(x->runner_kb), x->runner_kb = nullptr;
     cudaFree(x->runner_ple), x->runner_ple = nullptr;
@@ -1743,7 +1752,7 @@ const char * expert_put_all(qml_exec * x, const qml_model_base_t * mb)
 //QML_IMAGE_DTYPE=q8_0 (qml_serve --image-dtype q8_0) on a weight image whose matrices are BF16 (a converted model directory,
 //or an image made without it): the dense matrices the Amazon Ergo runner reads by qml_tensor_matvec with fp32 rows (Q, K, V,
 //attention output, the MLPs' up and down, the output layer; K 4,096 or 8,192), and Mistral 5's (those, the gated delta product's
-//output gate and projection, the latent MoE's projections; K a multiple of 32 up to 16,384) as QML_TENSOR_T_Q8_0R with the values of
+//output gate and projection, the latent MoE's projections; K a multiple of 32 up to 24,576) as QML_TENSOR_T_Q8_0R with the values of
 //Q8_0 (qml_tensor_quant_weight, after the load from a BF16 copy on their GPU): half the bytes read a token and half the
 //device memory, which the expert cache takes. Only where every GPU has compute capability 10 or 9 (matvec_q8r_k). Not the
 //answers of the BF16 weights
@@ -1783,8 +1792,8 @@ void dense_q8_plan(qml_exec * x, const qml_model_base_t * mb, std::vector<uint8_
         const bool dense = r == QML_ROLE_ATTN_Q || r == QML_ROLE_ATTN_K || r == QML_ROLE_ATTN_V || r == QML_ROLE_ATTN_OUT || r == QML_ROLE_FFN_UP ||
                            r == QML_ROLE_FFN_DOWN || r == QML_ROLE_FFN_UP_SHEXP || r == QML_ROLE_FFN_DOWN_SHEXP || r == QML_ROLE_OUTPUT ||
                            (wide && (r == QML_ROLE_ATTN_GATE || r == QML_ROLE_SSM_OUT || r == QML_ROLE_LATENT_DOWN || r == QML_ROLE_LATENT_UP ||
-                                     r == QML_ROLE_SSM_ALPHA || r == QML_ROLE_SSM_BETA));
-        const bool k_ok = wide ? d.ne[0] > 0 && d.ne[0] % 32 == 0 && d.ne[0] <= 16384 : d.ne[0] == 4096 || d.ne[0] == 8192;
+                                     r == QML_ROLE_SSM_ALPHA || r == QML_ROLE_SSM_BETA || r == QML_ROLE_MTP_FC_HIDDEN));
+        const bool k_ok = wide ? d.ne[0] > 0 && d.ne[0] % 32 == 0 && d.ne[0] <= 24576 : d.ne[0] == 4096 || d.ne[0] == 8192;
         // Mistral 5 also from Q8_0 blocks (the image the safetensors loader makes with QML_IMAGE_DTYPE=q8_0): moved, the same values
         const bool q8_src = wide && d.dtype == QML_DTYPE_Q8_0;
         if (!dense || (d.dtype != QML_DTYPE_BF16 && !q8_src) || d.n_dims != 2 || !k_ok || d.ne[1] <= 0 ||
@@ -2372,6 +2381,24 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
             d.ssm_a = runner_w(x, QML_ROLE_SSM_A, li), d.ssm_norm = runner_w(x, QML_ROLE_SSM_NORM, li), d.ssm_out = runner_w(x, QML_ROLE_SSM_OUT, li);
             d.ssm_decay_a = runner_w(x, QML_ROLE_SSM_DECAY_A, li), d.ssm_decay_b = runner_w(x, QML_ROLE_SSM_DECAY_B, li);
             d.ssm_write = runner_w(x, QML_ROLE_SSM_WRITE, li);
+            const qml_runner_w_t in = runner_w(x, QML_ROLE_SSM_IN, li);
+            if (sp.layer == QML_SPEC_LAYER_NEMOTRON)
+            {
+                // Nemotron-H Mamba2: the input projection's rows z (H P), x B C (H P + 2 G N) and dt (H) as three views of it
+                const uint64_t DI = h.ssm_d_inner, CH = DI + 2ull * h.ssm_n_group * h.ssm_d_state, H = h.ssm_dt_rank;
+                if (!in.data || in.ne1 != 2 * DI + 2ull * h.ssm_n_group * h.ssm_d_state + H || in.ne2 > 1)
+                {
+                    why = "layer weights";
+                    break;
+                }
+                auto rows = [&](uint64_t r0, uint64_t n) {
+                    qml_runner_w_t v = in;
+                    v.data = QML_PTR_CAST(const char *, in.data) + r0 * in.nb1, v.ne1 = QML_CAST(uint32_t, n), v.nb2 = in.nb1 * n;
+                    return v;
+                };
+                d.ssm_z = rows(0, DI), d.ssm_qkv = rows(DI, CH), d.ssm_alpha = rows(DI + CH, H);
+                d.ssm_conv1d_b = runner_w(x, QML_ROLE_SSM_CONV1D_BIAS, li), d.ssm_d = runner_w(x, QML_ROLE_SSM_D, li);
+            }
         }
         if (sp.mhc == QML_SPEC_MHC_GATED)
         {
@@ -2461,6 +2488,15 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
             if (!d.gate_exps.data && d.up_exps.data)
                 d.gate_exps = d.up_exps;
         }
+        if (sp.layer == QML_SPEC_LAYER_NEMOTRON)
+        {
+            // Nemotron-H: Mamba2 or attention, then ReLU^2 experts with a gate-less shared expert, or no FFN (the runner checks the
+            // weights: qml_runner_supported)
+            d.attn_kind = QML_CAST(uint8_t, y.rec ? QML_RUNNER_ATTN_MAMBA2 : QML_RUNNER_ATTN_STD);
+            d.ffn_kind = QML_CAST(uint8_t, QML_RUNNER_FFN_RELU2_MOE);
+            if (!d.gate_exps.data && d.up_exps.data)
+                d.gate_exps = d.up_exps;                        // ReLU^2 of up: no gate rows (never read), the workspaces' sizes from it
+        }
         if (sp.layer == QML_SPEC_LAYER_WIDE)
         {
             // Mistral 5: a block of mix kind wide (the runner's wide_block_step): gated delta product or attention, latent MoE or
@@ -2523,7 +2559,7 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
                                    : d.wq.data && (d.wk.data || !y.writes_kv) && (d.wv.data || sp.layer == QML_SPEC_LAYER_G4) && d.wo.data;   // Gemma 4: V = K
         const bool gated = sp.mhc == QML_SPEC_MHC_GATED;      // gated residual (Qwen4): no input norms, the sites' own weights instead
         // Mistral 5: its blocks' weights are checked by the runner (wide_layer_why: blocks without an FFN, q / k / v apart)
-        if (sp.layer != QML_SPEC_LAYER_WIDE && ((!gated && (!d.attn_norm.data || !d.ffn_norm.data)) ||
+        if (sp.layer != QML_SPEC_LAYER_WIDE && sp.layer != QML_SPEC_LAYER_NEMOTRON && ((!gated && (!d.attn_norm.data || !d.ffn_norm.data)) ||
             (gated && (!d.mhc_attn.norm.data || !d.mhc_attn.down.data || !d.mhc_attn.up.data || !d.mhc_attn.inj.data || !d.mhc_ffn.norm.data ||
                        !d.mhc_ffn.down.data || !d.mhc_ffn.up.data || !d.mhc_ffn.inj.data)) || !mix_ok || !ffn_ok || (sp.post_norms && (!d.attn_post_norm.data || !d.ffn_post_norm.data)) ||
             (!y.rec && sp.qk_norm && (!d.q_norm.data || (!d.k_norm.data && y.writes_kv))) ||
@@ -2562,10 +2598,10 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
                 why = "--gpus: the KV pool's mirror on a GPU past 0";
     }
     // step overlap: the GPU table's switch, and on without batch invariance (the next step's graph launch, about 1 ms on the
-    // host, runs while the GPU computes the current step). Not with --gpus: a step queued ahead on each
-    // GPU would need the hand-over queued ahead too
+    // host, runs while the GPU computes the current step). --gpus: qml_runner_step_stages (the hand-over and the
+    // tokens queued ahead too), Mistral 5 only so far; not with experts in host memory
     x->dec_overlap = qml_env_int(QML_ENV_DEC_OVERLAP, qml_gpu_tune(QML_CAST(int, x->be->device_index))->dec_overlap || !x->batch_invariant) != 0;
-    if (x->n_gpus > 1 || x->spec->layer == QML_SPEC_LAYER_WIDE)   // Mistral 5 stage 1: its step reads the router's choice on the host
+    if (x->n_gpus > 1 ? x->spec->layer != QML_SPEC_LAYER_WIDE || x->expert_host : x->spec->layer == QML_SPEC_LAYER_WIDE)
         x->dec_overlap = false;
     // recurrent and n-gram states in two parts of 2 n_slots rows (qml_runner_model_t.rs_half): an MTP check keeps the states
     // after the token row and after the draft row, a step queued ahead (step overlap) writes the part its slot does not read.
@@ -2578,6 +2614,8 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
     {
         // recurrent states (as alloc_states, zero): per layer the conv rows then the delta-net rows of every state row
         uint64_t cb = QML_CAST(uint64_t, conv_size(h)) * 4, sb = QML_CAST(uint64_t, ssm_size(h)) * 2;   // delta-net rows: bf16
+        if (x->spec->layer == QML_SPEC_LAYER_NEMOTRON)
+            sb = QML_CAST(uint64_t, h.ssm_d_state) * h.ssm_d_inner * 4;   // Nemotron-H Mamba2 (as qml_model_desc): fp32 [H][P][N]
         if (x->spec->layer == QML_SPEC_LAYER_WIDE)
         {
             // Mistral 5's gated delta product (as qml_model_desc): the conv over q, the steps keys and values; fp32 [key][value] states
@@ -2610,7 +2648,7 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
                     }
                     x->rs_gpu.push_back(p), base = QML_PTR_CAST(uint8_t *, p), at = 0;
                 }
-                y.rs_f32 = x->spec->layer == QML_SPEC_LAYER_WIDE;
+                y.rs_f32 = x->spec->layer == QML_SPEC_LAYER_WIDE || x->spec->layer == QML_SPEC_LAYER_NEMOTRON;
                 y.runner_rs[0] = base, y.runner_rs[1] = y.runner_rs[0] + cb * n_rows;
                 y.runner_rs_nb[0] = cb, y.runner_rs_nb[1] = sb;
                 L[l].conv_state = QML_CAST(float *, QML_CAST(void *, y.runner_rs[0])), L[l].ssm_state = QML_CAST(float *, QML_CAST(void *, y.runner_rs[1]));
@@ -2938,13 +2976,27 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
                 mg.blk = mg.blk ? x->kv_blks[g] : nullptr;
                 mg.expert_lend_bytes = 0;
             }
+            if (x->mtp && g + 1 == x->n_gpus)
+            {
+                // the MTP layer on the last GPU embeds the tokens drawn there: a copy of the token table on it
+                const size_t nb = QML_CAST(size_t, m.tok_embd.nb1) * m.tok_embd.ne1;
+                if (cudaSetDevice(QML_CAST(int, g)) != cudaSuccess || cudaMalloc(&x->mtp_tok, nb) != cudaSuccess ||
+                    cudaMemcpyPeer(x->mtp_tok, QML_CAST(int, g), m.tok_embd.data, 0, nb) != cudaSuccess)
+                {
+                    cudaGetLastError();
+                    why = "MTP: the token table's copy on the last GPU";
+                    break;
+                }
+                mg.tok_embd.data = x->mtp_tok;
+            }
             if (cudaSetDevice(QML_CAST(int, g)) != cudaSuccess || qml_runner_create(&mg, x->n_slots, &x->stages[g]) != QML_OK)
                 why = "buffers";
         }
         cudaSetDevice(0);
         x->dec = x->stages[0];
     }
-    else if (!why && qml_runner_create(&m, x->n_slots, &x->dec) != QML_OK)
+    // --draft-model with batch_invariant 1: a step checks a sequence's token and proposals as rows of one decode step
+    else if (!why && qml_runner_create(&m, x->batch_invariant && x->dft_n ? std::max(x->n_slots, x->dft_n + 1) : x->n_slots, &x->dec) != QML_OK)
         why = "buffers";
     if (!why && x->expert_ram_slots)
         why = expert_put_all(x, mb);
@@ -3349,15 +3401,18 @@ static qml_status_t ds41_forward(qml_exec_t * x, const qml_batch_t * batch, floa
 //or gives the logits, the calls of the others end after their layers. The last GPU's call waits for its step, and its step
 //waited for every GPU before it, so every GPU is done with the rows when this returns
 //  in: x; ds, S — the step's sequences; tp, tk, tpp, mp, sd — sampling [S], or NULL (logits)
-//  in: tokens (out) — [S] the ids (with sampling); logits (out) — [S][n_vocab] (without)
+//  in: tokens (out) — [S] the ids (with sampling; MTP: [3 S] as qml_runner_step_tokens); logits (out) — [S][n_vocab] (without)
 // out: QML_OK or the first failing call's status (device 0 current again)
 //------------------------------------------------------------
 static qml_status_t stage_step(qml_exec * x, const qml_runner_seq_t * ds, uint32_t S, const float * tp, const int32_t * tk, const float * tpp,
                                const float * mp, const uint64_t * sd, int32_t * tokens, float * logits)
 {
     const size_t nv = x->m->hparams.n_vocab;
-    const uint32_t part = QML_TENSOR_MV_MAX_S;
-    std::vector<int32_t> scratch(std::min(S, part));       // the ids of a GPU before the last (none are drawn there)
+    const uint32_t part = x->mtp ? QML_TENSOR_MV_MAX_S / 2 : QML_TENSOR_MV_MAX_S;   // (an MTP check: two rows a sequence)
+    if (tp && x->dec_overlap && (!x->mtp || ds[0].has_draft))   // (MTP without drafts, beside a prefill pass: one step at a time)
+        return qml_runner_step_stages(x->stages.data(), x->n_gpus, ds, S, tp, tk, tpp, mp, sd, tokens);
+    const uint32_t k = x->mtp ? 3 : 1;                      // MTP: the ids, proposals and draft rows' ids (qml_runner_step_tokens)
+    std::vector<int32_t> scratch(QML_CAST(size_t, std::min(S, part)) * k), got(scratch.size());   // a GPU before the last draws none
     qml_status_t st = QML_OK;
     for (uint32_t s0 = 0; s0 < S && st == QML_OK; s0 += part)
     {
@@ -3376,9 +3431,11 @@ static qml_status_t stage_step(qml_exec * x, const qml_runner_seq_t * ds, uint32
                 const float * rows = qml_runner_hand_out(x->stages[g - 1], 0, &ev);
                 qml_runner_hand_in(x->stages[g], rows, QML_CAST(int32_t, g - 1), ev);
             }
-            st = tp ? qml_runner_step_tokens(x->stages[g], ds + s0, n, tp + s0, tk + s0, tpp + s0, mp + s0, sd + s0, last ? tokens + s0 : scratch.data())
+            st = tp ? qml_runner_step_tokens(x->stages[g], ds + s0, n, tp + s0, tk + s0, tpp + s0, mp + s0, sd + s0, last ? got.data() : scratch.data())
                     : qml_runner_step(x->stages[g], ds + s0, n, logits + s0 * nv);
         }
+        for (uint32_t j = 0; j < k && tp && st == QML_OK; j++)
+            std::copy(got.begin() + j * n, got.begin() + (j + 1) * n, tokens + j * S + s0);
     }
     cudaSetDevice(0);
     return st;
@@ -3512,9 +3569,11 @@ int draft_take(qml_exec * x, uint32_t slot, uint64_t owner, int32_t pos0, uint32
 
 //------------------------------------------------------------
 //Func : draft_step
-//one greedy decode row with the drafter (qml_exec_set_draft): a prefill pass over the row's token and the proposals of the
-//step before (the leading ones given), each row's greedy id from its final-norm row (the drafter's argmax over the output
-//layer), the proposals kept while each equals the id drawn before it, the kept rows' context to the drafter, then its
+//one greedy decode row with the drafter (qml_exec_set_draft): the row's token and the proposals of the step before (the
+//leading ones given) checked — batch_invariant 1: as rows of one decode step of the slot (each row's bits those of decoding
+//it alone, its id drawn as the decode step draws it: the tokens of decoding without the drafter); 0: one prefill pass, each
+//row's greedy id from its final-norm row (the drafter's argmax over the output layer) — the proposals kept while each
+//equals the id drawn before it, the kept rows' context to the drafter, then its
 //proposals after the last id drawn
 //  in: x; batch — one sequence, one row (n_drafts > 1, drafts_out, accepted_out, tokens_out)
 // out: status
@@ -3542,16 +3601,33 @@ qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
             return st;
     }
     const int64_t t0 = now_us();
-    qml_runner_pass_seq_t ps = { slot, QML_CAST(uint32_t, p), n, p + sq.pos_delta, 0, 0, 0, sq.think_off ? 1u : 0u };
-    std::vector<float> hrow(QML_CAST(size_t, n) * E);
-    qml_runner_hidden_t hid = { 0, n, hrow.data() };
-    st = qml_runner_prefill_out(x->dec, toks.data(), &ps, 1, nullptr, nullptr, 0, &hid, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
-    cudaDeviceSynchronize();
-    const int64_t t1 = now_us();
     std::vector<int32_t> ids(n, -1);
     std::string err;
-    if (st == QML_OK && dflash2_argmax(x->dft, hrow.data(), n, ids.data(), err) != 0)
-        st = qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "--draft-model: %s", err.c_str());
+    if (x->batch_invariant)
+    {
+        // batch_invariant 1: the rows as rows of one decode step (each by the decode kernels as alone at its row, its id drawn
+        // as the decode step draws it): the ids those of decoding without the drafter
+        const qml_sampling_params_t & sp = *batch->sampling[0];
+        std::vector<qml_runner_seq_t> ds(n);
+        std::vector<float> tp(n, sp.temperature), tpp(n, sp.top_p), mp(n, sp.min_p);
+        std::vector<int32_t> tk(n, sp.top_k);
+        std::vector<uint64_t> sd(n, sp.seed);
+        for (uint32_t j = 0; j < n; j++)
+            ds[j] = { toks[j], slot, QML_CAST(uint32_t, p) + j, p + sq.pos_delta + QML_CAST(int32_t, j), sq.think_off ? 1u : 0u, 0u, 0 };
+        st = qml_runner_step_tokens(x->dec, ds.data(), n, tp.data(), tk.data(), tpp.data(), mp.data(), sd.data(), ids.data());
+        cudaDeviceSynchronize();
+    }
+    else
+    {
+        qml_runner_pass_seq_t ps = { slot, QML_CAST(uint32_t, p), n, p + sq.pos_delta, 0, 0, 0, sq.think_off ? 1u : 0u };
+        std::vector<float> hrow(QML_CAST(size_t, n) * E);
+        qml_runner_hidden_t hid = { 0, n, hrow.data() };
+        st = qml_runner_prefill_out(x->dec, toks.data(), &ps, 1, nullptr, nullptr, 0, &hid, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        cudaDeviceSynchronize();
+        if (st == QML_OK && dflash2_argmax(x->dft, hrow.data(), n, ids.data(), err) != 0)
+            st = qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "--draft-model: %s", err.c_str());
+    }
+    const int64_t t1 = now_us();
     if (st != QML_OK)
     {
         if (x->ring_r)
@@ -3870,7 +3946,8 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
             {
                 // the ids, the MTP layer's proposals, the draft rows' ids (or -1)
                 std::vector<int32_t> three(3 * QML_CAST(size_t, S));
-                st = qml_runner_step_tokens(x->dec, ds.data(), S, tp.data(), tk.data(), tpp.data(), mp.data(), sd.data(), three.data());
+                st = x->n_gpus > 1 ? stage_step(x, ds.data(), S, tp.data(), tk.data(), tpp.data(), mp.data(), sd.data(), three.data(), nullptr)
+                                   : qml_runner_step_tokens(x->dec, ds.data(), S, tp.data(), tk.data(), tpp.data(), mp.data(), sd.data(), three.data());
                 if (st == QML_OK)
                 {
                     std::copy(three.begin(), three.begin() + S, batch->tokens_out);

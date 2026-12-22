@@ -12,7 +12,7 @@ add_library(qml_tensor_obj OBJECT qml_tensor_gdn.cu qml_tensor_conv.cu qml_tenso
             qml_tensor_moe.cu qml_tensor_moe_small.cu qml_tensor_dense.cu
             qml_tensor_matvec.cu qml_tensor_moe_decode.cu qml_tensor_moe_f16.cu
             qml_tensor_moe_mma.cu qml_tensor_repack.cu qml_tensor_rope.cu
-            qml_tensor_pass.cu qml_tensor_encoder.cu qml_tensor_sample.cu qml_tensor_wide.cu
+            qml_tensor_pass.cu qml_tensor_encoder.cu qml_tensor_sample.cu qml_tensor_wide.cu qml_tensor_ssm.cu
             qml_gpu.cpp qml_gpu_sm89.cpp qml_gpu_sm90.cpp qml_gpu_sm100.cpp)
 target_include_directories(qml_tensor_obj PUBLIC ${PROJECT_SOURCE_DIR})
 target_link_libraries(qml_tensor_obj PUBLIC qml_common_obj CUDA::cudart CUDA::cublasLt)

@@ -6,7 +6,8 @@
 // layers on its generic paths (expert layers on the generic expert kernels, attention on qml_attention_run and the cuDNN
 // plans). Decode attention in any order: qml_device_sm89_attn.cu. Grouped int8 expert matmuls (the expert-major path of
 // qml_tensor_moe_decode and the runner's grouped prefill) and the int8 matmul of one matrix (a short pass's weight
-// matmuls with batch_invariant 0): qml_device_sm89_i8.cu.
+// matmuls with batch_invariant 0): qml_device_sm89_i8.cu. A decode step's int8-input matvec of several rows with the one-row
+// kernel's bits: qml_device_sm89_mv.cu.
 
 #include "device/qml_device.h"
 #include "device/sm89/qml_device_sm89.h"
@@ -21,7 +22,7 @@ const qml_device_ops_t k_set = { "sm89 mma.sync", sm89_moe_create, sm89_moe_dest
                                   nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                                   3,      // mhc_dot_warps: 192 blocks at 260 outputs (RTX 4090 Qwen4 site 6.05 -> 5.20 us)
                                   1,      // mhc_q8r: Q8_0 rows read as they are (RTX 4090 site 6.85 + 6.55 -> 5.20 + 5.14 us)
-                                  0, 0 };
+                                  0, 0, sm89_mvq_rows_supported, sm89_mvq_rows };
 }   // namespace
 
 //------------------------------------------------------------

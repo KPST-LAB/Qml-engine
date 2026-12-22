@@ -15,12 +15,14 @@
 //         slice z writes its partial sums, and sum_k adds the slices in order z = 0 .. S - 1.
 // Every output value's sum runs over K in order (one block at a time, slices in order): the same bits for any chunking or
 // pass size.
-//   i8q_k the same for weights in other GGUF blocks (Q4_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ3_XXS, IQ4_XS): a K step is 256
-//         values (one super-block, eight Q4_0 blocks), the raw bytes of the step's window by TMA; the copy threads decode
+//   i8q_k the same for weights in other GGUF blocks (Q4_0, MXFP4, Q4_K, Q5_K, Q6_K, Q3_K, IQ3_XXS, IQ4_XS): a K step is 256
+//         values (one super-block, eight Q4_0 / MXFP4 blocks), the raw bytes of the step's window by TMA; the copy threads decode
 //         each (row, 32-value group) with the decode path's gdec into int8 codes (the slot as two 128-byte halves) and its
 //         scale a and min b; per group one WGMMA k32 and acc += sum a dx - b xs (xs: the group's input sum). Q6_K / Q3_K
 //         (a scale per 16 values): two WGMMA per group, values 0..15 and 16..31 each with the other half zero. Rows that are
 //         not 16-byte multiples (Q6_K of 512 values: 420 bytes) take no TMA map: warp 8 copies each row's window.
+//         With groups (an expert's few rows) both warpgroups take only the columns the chunk's rows need, in eights (cols_t):
+//         the scaled fp32 adds of the unused columns were half of a call.
 
 #include "qml/qml_platform.h"
 #include "tensor/qml_tensor_launch.cuh"
@@ -317,7 +319,7 @@ struct grp_t
 
 //------------------------------------------------------------
 //Func : kq_sb / kq_pitch / kq_h16 / kq_nv
-//  in: T — Q4_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ3_XXS or IQ4_XS
+//  in: T — Q4_0, MXFP4, Q4_K, Q5_K, Q6_K, Q3_K, IQ3_XXS or IQ4_XS
 // out: bytes of 256 values of a row; the window of a step (the bytes from the step's 16-byte aligned start); whether its
 //      scales are per 16 values (each 32-value group then two MMAs: values 0..15 with 16..31 zero, and the other half);
 //      MMAs per step
@@ -338,6 +340,24 @@ template <int T> __host__ __device__ constexpr int kq_nv()
 {
     return kq_h16<T>() ? 16 : 8;
 }
+
+//------------------------------------------------------------
+//Func : kq_min
+//  in: T
+// out: true when the type's blocks have a min term (gdec's b; 0 for the others)
+//------------------------------------------------------------
+template <int T> __host__ __device__ constexpr bool kq_min()
+{
+    return T != QML_TENSOR_T_MXFP4 && T != QML_TENSOR_T_Q4_0;
+}
+
+//------------------------------------------------------------
+//Type : cols_t — columns of x a warpgroup of i8q_k takes, as a type
+//------------------------------------------------------------
+template <int M> struct cols_t
+{
+    static constexpr int value = M;
+};
 
 //------------------------------------------------------------
 //Func : smem_q
@@ -460,9 +480,12 @@ __global__ void __launch_bounds__(288, smem_q<NP, T>() <= 113 * 1024 ? 2 : 1) i8
     // as i8_k: warpgroup w takes x rows w N .. w N + N - 1 of the chunk; accumulator j: weight row ra (+ 8 for j % 4 >= 2),
     // x row w N + 8 (j / 4) + 2 (lane % 4) + j % 2
     const int w = t >> 7, lane = t & 31, wr = (t >> 5) & 3, ra = wr * 16 + (lane >> 2);
-    float acc[N / 2];
+    // a group of fewer rows than the chunk: both warpgroups take M columns (8, 16, .. N), the fewest that hold its rows
+    const auto cols = [&](auto mc) {
+    constexpr int M = decltype(mc)::value;
+    float acc[M / 2];
 #pragma unroll
-    for (int j = 0; j < N / 2; j++)
+    for (int j = 0; j < M / 2; j++)
         acc[j] = 0.0f;
     for (int ks = 0; ks < nks; ks++)
     {
@@ -500,17 +523,17 @@ __global__ void __launch_bounds__(288, smem_q<NP, T>() <= 113 * 1024 ? 2 : 1) i8
         mbar_arrive(&rfree[s]);
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         asm volatile("bar.sync 1, 256;" ::: "memory");                          // the 64 rows, scales and mins written
-        const float * xds = xd + s * NP * 8 + w * N * 8, * xss = xsum + s * NP * 8 + w * N * 8;
+        const float * xds = xd + s * NP * 8 + w * M * 8, * xss = xsum + s * NP * 8 + w * M * 8;
         const float * was = wa + s * WM * NV, * wbs = wb + s * WM * NV;
-        int d0[N / 2], d1[N < 64 ? N / 2 : 1];
+        int d0[M / 2], d1[M < 64 ? M / 2 : 1];
         // MMA v: group g = v (v / 2 with 16-value scales, set v % 2)
 #define QML_I8Q_MMA(D, V)                                                                                             \
     do                                                                                                                \
     {                                                                                                                 \
         const int g_ = H16 ? (V) >> 1 : (V), set_ = H16 ? (V) & 1 : 0;                                                \
         wg_fence_i8();                                                                                                \
-        wg_mma_i8<N>(D, wdesc_i8(as + set_ * set_b + (g_ >> 2) * ah_b + 32 * (g_ & 3)),                  \
-                     wdesc_i8(xs + s * xb_b + (g_ >> 2) * xh_b + w * N * 128 + 32 * (g_ & 3)));                       \
+        wg_mma_i8<M>(D, wdesc_i8(as + set_ * set_b + (g_ >> 2) * ah_b + 32 * (g_ & 3)),                  \
+                     wdesc_i8(xs + s * xb_b + (g_ >> 2) * xh_b + w * M * 128 + 32 * (g_ & 3)));                       \
         wg_commit_i8();                                                                                               \
     } while (0)
 #define QML_I8Q_ADD(D, V)                                                                                             \
@@ -518,14 +541,14 @@ __global__ void __launch_bounds__(288, smem_q<NP, T>() <= 113 * 1024 ? 2 : 1) i8
     {                                                                                                                 \
         const int g_ = H16 ? (V) >> 1 : (V);                                                                          \
         const float a0_ = was[ra * NV + (V)], a1_ = was[(ra + 8) * NV + (V)], b0_ = wbs[ra * NV + (V)], b1_ = wbs[(ra + 8) * NV + (V)]; \
-        _Pragma("unroll") for (int j = 0; j < N / 2; j++)                                                             \
+        _Pragma("unroll") for (int j = 0; j < M / 2; j++)                                                             \
         {                                                                                                             \
             const int col_ = 8 * (j >> 2) + 2 * (lane & 3) + (j & 1);                                                 \
             const float ta_ = __fmul_rn(__fmul_rn((j & 2) ? a1_ : a0_, xds[col_ * 8 + g_]), QML_CAST(float, D[j]));            \
-            acc[j] = H16 ? __fadd_rn(acc[j], ta_) : __fadd_rn(acc[j], __fsub_rn(ta_, __fmul_rn((j & 2) ? b1_ : b0_, xss[col_ * 8 + g_]))); \
+            acc[j] = H16 || !kq_min<T>() ? __fadd_rn(acc[j], ta_) : __fadd_rn(acc[j], __fsub_rn(ta_, __fmul_rn((j & 2) ? b1_ : b0_, xss[col_ * 8 + g_]))); \
         }                                                                                                             \
     } while (0)
-        if constexpr (N < 64)
+        if constexpr (M < 64)
         {
             // two integer sums: MMA v + 1 runs while MMA v's sums are scaled and added (in order)
             QML_I8Q_MMA(d0, 0);
@@ -564,12 +587,27 @@ __global__ void __launch_bounds__(288, smem_q<NP, T>() <= 113 * 1024 ? 2 : 1) i8
         asm volatile("bar.sync 1, 256;" ::: "memory");                          // slot s read by both warpgroups before the next copy into it
     }
 #pragma unroll
-    for (int j = 0; j < N / 2; j++)
+    for (int j = 0; j < M / 2; j++)
     {
-        const int row = o0 + ra + ((j & 2) ? 8 : 0), c = w * N + 8 * (j >> 2) + 2 * (lane & 3) + (j & 1);
+        const int row = o0 + ra + ((j & 2) ? 8 : 0), c = w * M + 8 * (j >> 2) + 2 * (lane & 3) + (j & 1);
         if (c < tv && row < n_rows)
             out[QML_CAST(size_t, gp.out_row ? __ldcg(gp.out_row + t0 + c) : t0 + c) * out_ld + row] = acc[j];
     }
+    };
+    if constexpr (N <= 32)
+    {
+        const int m = gp.nu ? (tv + 15) / 16 * 8 : N;
+        if (m <= 8)
+            cols(cols_t<8>{});
+        else if (m <= 16 && N > 16)
+            cols(cols_t<(N > 16 ? 16 : N)>{});
+        else if (m <= 24 && N > 24)
+            cols(cols_t<(N > 24 ? 24 : N)>{});
+        else
+            cols(cols_t<N>{});
+    }
+    else
+        cols(cols_t<N>{});
 #else
     __trap();
 #endif
@@ -882,6 +920,8 @@ extern "C" uint32_t sm90_i8_rows(uint32_t T)
 //------------------------------------------------------------
 extern "C" int sm90_i8_group_supported(int w_type, uint32_t n_rows, uint32_t K)
 {
+    if (w_type == QML_TENSOR_T_MXFP4)                                 // its doubled E2M1 values are int8 codes as they are (gdec)
+        return sm90_i8_supported(QML_TENSOR_T_Q4_0, n_rows, K);
     return w_type != QML_TENSOR_T_Q8_0 && sm90_i8_supported(w_type, n_rows, K) ? 1 : 0;
 }
 
@@ -899,6 +939,7 @@ extern "C" qml_tensor_status_t sm90_i8_group_gemm(const qml_device_i8_group_t * 
     switch (g->w_type)
     {
     case QML_TENSOR_T_Q4_0: return i8q_group<QML_TENSOR_T_Q4_0>(g, st);
+    case QML_TENSOR_T_MXFP4: return i8q_group<QML_TENSOR_T_MXFP4>(g, st);
     case QML_TENSOR_T_Q4_K: return i8q_group<QML_TENSOR_T_Q4_K>(g, st);
     case QML_TENSOR_T_Q5_K: return i8q_group<QML_TENSOR_T_Q5_K>(g, st);
     case QML_TENSOR_T_Q6_K: return i8q_group<QML_TENSOR_T_Q6_K>(g, st);
