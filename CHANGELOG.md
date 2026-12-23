@@ -5,8 +5,8 @@
 - **NVIDIA Nemotron-H MoE** (`nemotron_h`, GGUF; tested with Nemotron-Labs Cascade-3 30B-A3B): Mamba2 layers, attention
   without RoPE and gate-less ReLU^2 experts with a sigmoid router. RTX 4090, Q4_0: 3.77 ms/token (265 tokens/s) against
   4.07 for llama.cpp on the same file; two plain-text prompts gave the same 128 tokens as llama.cpp.
-  RTX 3080 (10 GB, 16 GB host): 59.6-63.5 ms/token, the experts read from the model file on a SATA SSD. Jetson AGX Thor:
-  14.4-14.6 ms/token, 8 users 122-129 tok/s.
+  RTX 3080 (10 GB, 16 GB host): 24.8-25.6 ms/token, experts pinned in host memory and read from the model file on a SATA
+  SSD. RTX 4070 Laptop (8 GB): 33.3-39.4 ms/token. Jetson AGX Thor: 14.4-14.6 ms/token, 8 users 122-129 tok/s.
   GGUF only; files with Q4_1 or Q5_0 tensors are converted first ([convert.md](docs/manual/convert.md) section 7). The
   first token takes longer than in llama.cpp (44-56 ms against 36 ms for a prompt of about 30 tokens).
 - **Mistral 5 Flash Preview, multi-token prediction** (`--mtp-tokens 1` with `--gpus 2`): two B200, one user 7.85 -> 5.39
@@ -16,6 +16,36 @@
   (650 tokens/s). Two H200, 8 users: 15.0 ms a step (533 tokens/s).
 - **Mistral 5 Flash Preview, `--image-dtype q8_0`:** four more dense matrices are Q8_0, so answers can differ from 0.1.2
   with this option.
+- **Mistral 5 Flash Preview, contexts past 2,048 tokens:** the model's sparse-attention indexer picks the 2,048 rows each
+  attention layer reads (tested to 16,384 tokens).
+  The first start writes a new weight image, and stored Mistral 5 sessions are computed again from their token log.
+- **Mistral 5 Flash Preview on two B200, long prompts** (compute capability 10): a new kernel for long passes. A list of 600
+  items, first token 13.12 -> 3.04 s with 2,048-token passes, 2.65 s with the default passes. With `--mtp-tokens 1
+  --batch-invariant off`: one user 6.2-6.3 ms/token after 11,548 tokens; 8 users 12.2 ms a token with short prompts, 23.2
+  with 4,227 tokens each, 45.3-45.7 with 11,787. The sums are added in another order, so answers can be worded differently
+  than before.
+- **Mistral 5 Flash Preview, image input:** `--vision` with the model folder (the encoder's weights are in it).
+- **Mistral 5 Flash Preview on two H200:** a 16,019-token prompt's first token 23.1 -> 3.65 s; `--mtp-tokens 1`: one user
+  8.49 -> 5.75 ms/token, 8 users 11.9 ms a token.
+- **`--expert-host hybrid`, experts that stay in the model file** (a GPU and host too small for them): as many as the host
+  budget holds stay pinned in host memory. RTX 3080, Qwen4-35B-A3B Q8_0: 184 -> 138 ms/token English, 118 -> 92 Korean,
+  a 3,621-token prompt's first token 113 -> 84.5 s.
+- **`--expert-host`, long prompts of Nemotron-H models:** each layer's experts are copied to the GPU once a pass. RTX 4070
+  Laptop, 2,662 tokens: 5.5 s to the first token (13.7 s before).
+- **`--batch-invariant on` (default):** on GPUs with cuDNN a prompt's first token could depend on the prompts processed
+  beside it; it no longer does. With this setting answers can be worded differently than
+  before. First token: RTX A6000, 385 tokens 244 -> 183 ms; Jetson AGX Orin, 3,643 tokens
+  6.24 -> 5.36 s; RTX 4090, 16 tokens 0.34 -> 0.36 s; RTX 4070 Laptop, 21 tokens 0.57 -> 0.67 s; long prompts up to 4%
+  slower on other GPUs.
+- **Tools:** a call refused by the budget is answered to the model with the reason; the default `per_session` budget is 256
+  calls (was 64). The web UI's default tool policy also allows a request's own tools and the engine's.
+- **Jetson AGX Thor, a server that stopped answering:** with cuDNN older than 9.21.1 a prompt of 1,024 tokens or more could
+  leave the GPU busy without end (cuDNN 9.20: 11 of 20 starts with a first prompt of 2,389 tokens; 0 of 20 now). Such
+  prompts use the engine's own attention there; the time to the first token is the same.
+- **`--expert-host lend` under WSL2:** with `--slots 3` or more the expert cache could take the memory of the later slots'
+  KV, and the third user's request failed (RTX 4070 Laptop, Cascade-3). The KV memory is now taken at the start; on every
+  system a slot without device memory fails its own request (out of memory) and nothing else.
+- **`--store`:** a missing folder is made.
 - **Server log:** one warning line when a connection closes without a response: the side that closed it, the path or
   "request not read completely", the bytes read and the time since the first byte.
 - **Meta Muse Glimmer 1.5 30B** (`muse_glimmer`, text): HF safetensors (BF16) and Meta's INT4 GGUF. H200 BF16: the same

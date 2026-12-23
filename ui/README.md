@@ -12,7 +12,7 @@ ES-module JavaScript: no build step, no packages (psycopg2 only when the account
 | engine address | `--host 127.0.0.1` | `--host 127.0.0.1` (only the web UI reaches it) |
 | login, keys | none (any API key text) | sign-up / login here, personal keys `qck_...` |
 | users | one | an account each; chats and memory kept per account |
-| tools (RSS weather, news) | every server of `--mcp-config` works without a tool policy | allowed by the tenant tool policy; this server puts a default one (weather, news) where none is stored |
+| tools (RSS weather, news) | every server of `--mcp-config` works without a tool policy | allowed by the tenant tool policy; this server puts a default one (weather, news, the request's own tools, the engine's own tools) where none is stored |
 | OpenAI client | `base_url=http://127.0.0.1:PORT/v1` | `base_url=http://WEB-UI/v1`, `api_key=qck_...` |
 
 One person:

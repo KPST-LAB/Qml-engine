@@ -55,6 +55,10 @@ typedef struct
                                      //   qml_tensor_rope_kv_t.kv_dtype describes them (K part at k_off, V part at v_off): only a device
                                      //   kind's attn_dev where attn_dev_supported takes it; every other entry refuses it. Any other
                                      //   value: f16 rows
+    const uint32_t * sel;            // qml_attention_run_dev, D 256 with 16 query heads a KV head: device [n_seqs][n_sel], ascending
+    uint32_t      n_sel;             //   KV rows token s attends to (qml_tensor_idx_topk): key i of token s is KV row sel[s n_sel + i] and
+                                     //   dev[s][1] its last key; no window or ring; the table 0, 1, 2, .. gives the bits without
+                                     //   one. NULL: every row
 } qml_attention_t;
 
 //------------------------------------------------------------

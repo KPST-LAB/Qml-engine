@@ -634,6 +634,10 @@ qml_status_t qml_kv_config_make(const qml_model_base_t * m, qml_dtype_t dtype_k,
 {
     memset(out, 0, sizeof *out);
     qml_status_t r = qml_qkvf_geometry_from(&m->hparams, dtype_k, dtype_v, &out->geom);
+    // Mistral 5: each layer's indexer key after its V row (qml_kv_layer_t.idx_bytes): idx_head_dim e4m3 values and their scale
+    // f32, padded to 16 bytes. By the architecture: Qwen4 and DeepSeek-V4.1 have an indexer too and keep their rows
+    if (r == QML_OK && m->arch == QML_ARCH_MISTRAL5 && m->hparams.idx_n_head)
+        out->geom.bytes_per_token += QML_CAST(uint64_t, out->geom.n_layer) * ((QML_CAST(uint64_t, m->hparams.idx_head_dim) + 4 + 15) / 16 * 16);
     memcpy(out->model_fp, m->fingerprint, sizeof out->model_fp);
     out->codec = QML_CAST(uint16_t, codec);
     return r;

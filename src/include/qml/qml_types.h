@@ -413,6 +413,11 @@ typedef enum
     QML_ROLE_SSM_IN              = 174,
     QML_ROLE_SSM_CONV1D_BIAS     = 175,
     QML_ROLE_SSM_D               = 176,
+    // Mistral 5's sparse attention indexer, next to QML_ROLE_IDX_Q_B, _IDX_K, _IDX_WEIGHTS and _IDX_K_NORM: its layer norms' other
+    // parts, the key's bias [idx_head_dim], the query input's weight and bias [n_embd]
+    QML_ROLE_IDX_K_NORM_B        = 177,
+    QML_ROLE_IDX_IN_NORM         = 178,
+    QML_ROLE_IDX_IN_NORM_B       = 179,
 } qml_tensor_role_t;
 
 //------------------------------------------------------------

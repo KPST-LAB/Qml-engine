@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <sys/stat.h>
 #include <climits>
 #include <mutex>
 #include <string>
@@ -49,7 +50,8 @@ struct qml_vision
     uint32_t                             video_rows = 0; // a video's frames one by one, each at most this many rows
                                                          // (qml_vision_set_video; 0 = this kind takes no frames so)
     // qml_vision_unload: vt keeps the sizes only, each encode makes run from the file (path) and the next unload frees it
-    std::string                          path;
+    std::string                          path;                 // (dir: a Mistral folder)
+    bool                                 dir = false;
     bool                                 unloaded = false;
     qml_vision_vit *                     run = nullptr;
     std::mutex                           run_mu;
@@ -166,6 +168,97 @@ void resize_bilinear(const uint8_t * src, int w, int h, int ow, int oh, std::vec
 }
 
 //------------------------------------------------------------
+//Func : area_weights
+//OpenCV's INTER_AREA along one axis: shrinking (both axes), each output pixel the mean of the input it covers, edge pixels by
+//their covered part; else linear between two pixels with INTER_AREA's position (the output pixel's part past an input edge)
+//  in: in_n, out_n; mean — the shrinking form; at (out) — first input and count per output; w (out) — the weights in order
+// out: none
+//------------------------------------------------------------
+void area_weights(int in_n, int out_n, bool mean, std::vector<int> & at, std::vector<float> & w)
+{
+    const double sc = QML_CAST(double, in_n) / out_n;
+    at.clear(), w.clear();
+    for (int o = 0; o < out_n; o++)
+    {
+        const size_t w0 = w.size();
+        int a = 0;
+        if (mean)
+        {
+            const double lo = o * sc, hi = std::min(lo + sc, QML_CAST(double, in_n));
+            a = std::min(QML_CAST(int, std::floor(lo + 1e-9)), in_n - 1);
+            for (int i = a; i < in_n && i < hi - 1e-9; i++)
+                w.push_back(QML_CAST(float, (std::min(hi, i + 1.0) - std::max(lo, QML_CAST(double, i))) / (hi - lo)));
+        }
+        else
+        {
+            a = std::min(QML_CAST(int, std::floor(o * sc)), in_n - 1);
+            const double f0 = (o + 1) - (a + 1) / sc, f = f0 <= 0 ? 0.0 : f0 - std::floor(f0);
+            w.push_back(QML_CAST(float, a + 1 < in_n ? 1.0 - f : 1.0));
+            if (a + 1 < in_n)
+                w.push_back(QML_CAST(float, f));
+        }
+        at.push_back(a), at.push_back(QML_CAST(int, w.size() - w0));
+    }
+}
+
+//------------------------------------------------------------
+//Func : resize_area
+//RGB bytes resized as mistral_common does (2.0: cv2.resize of the fp32 image, INTER_AREA): the values stay fp32
+//  in: src, w, h; ow, oh; out (out) — ow x oh x 3 floats (0 .. 255)
+// out: none
+//------------------------------------------------------------
+void resize_area(const uint8_t * src, int w, int h, int ow, int oh, std::vector<float> & out)
+{
+    const bool mean = w >= ow && h >= oh;
+    std::vector<int> ax, ay;
+    std::vector<float> wx, wy;
+    area_weights(w, ow, mean, ax, wx), area_weights(h, oh, mean, ay, wy);
+    const size_t row = QML_CAST(size_t, ow) * 3;
+    out.assign(row * QML_CAST(size_t, oh), 0.0f);
+    std::vector<float> line(row);
+    int have = -1;
+    const float * kw = wy.data();
+    for (int y = 0; y < oh; y++)
+        for (int k = 0; k < ay[QML_CAST(size_t, y) * 2 + 1]; k++, kw++)
+        {
+            const int sy = ay[QML_CAST(size_t, y) * 2] + k;
+            if (sy != have)                                    // input row sy along x (an edge row serves two output rows)
+            {
+                const uint8_t * p = src + QML_CAST(size_t, sy) * QML_CAST(size_t, w) * 3;
+                const float * kx = wx.data();
+                for (int x = 0; x < ow; x++)
+                {
+                    float v[3] = { 0.0f, 0.0f, 0.0f };
+                    const uint8_t * q = p + QML_CAST(size_t, ax[QML_CAST(size_t, x) * 2]) * 3;
+                    for (int i = 0; i < ax[QML_CAST(size_t, x) * 2 + 1]; i++, kx++, q += 3)
+                        v[0] += *kx * q[0], v[1] += *kx * q[1], v[2] += *kx * q[2];
+                    memcpy(&line[QML_CAST(size_t, x) * 3], v, sizeof v);
+                }
+                have = sy;
+            }
+            float * o = &out[QML_CAST(size_t, y) * row];
+            for (size_t i = 0; i < row; i++)
+                o[i] += *kw * line[i];
+        }
+}
+
+//------------------------------------------------------------
+//Func : on_white
+//an image with an alpha channel over white (mistral_common _convert_to_rgb), as RGB
+//  in: px — RGBA rows, rewritten as RGB rows in place; n — pixels
+// out: none
+//------------------------------------------------------------
+void on_white(uint8_t * px, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+    {
+        const uint32_t a = px[4 * i + 3];
+        for (size_t k = 0; k < 3; k++)
+            px[3 * i + k] = QML_CAST(uint8_t, (px[4 * i + k] * a + 255u * (255u - a) + 127u) / 255u);
+    }
+}
+
+//------------------------------------------------------------
 //Func : resize_corner
 //llama.cpp's former img_tool::resize_bilinear (the qwen3vl kind's resize): corner-aligned bilinear, each value truncated to a byte
 //  in: src — w x h x 3; w, h; ow, oh; out (out) — ow x oh x 3
@@ -230,6 +323,15 @@ void vit_size(const qml_vision * v, int w, int h, int * tw, int * th, uint32_t c
     uint32_t lo = 0, hi = 0;
     qml_vision_vit_limits(v->vt, &lo, &hi);
     const int al = QML_CAST(int, qml_vision_vit_align(v->vt));
+    if (const uint32_t side = qml_vision_vit_side_max(v->vt))
+    {
+        // mistral_common ImageEncoder: the longest side down to side_max with the aspect kept, each side up to a multiple of al
+        const double r = std::max(QML_CAST(double, h) / side, QML_CAST(double, w) / side);
+        if (r > 1.0)
+            w = std::max(QML_CAST(int, std::lrint(w / r)), 1), h = std::max(QML_CAST(int, std::lrint(h / r)), 1);
+        *tw = ((w - 1) / al + 1) * al, *th = ((h - 1) / al + 1) * al;
+        return;
+    }
     if (cap)
     {
         // a video frame under the media spec's row limit, as the model's processor sizes it (Gemma 4
@@ -376,6 +478,17 @@ float unit_of(const qml_vision * v, float x)
 //------------------------------------------------------------
 void vit_image(const qml_vision * v, const uint8_t * px, int w, int h, int tw, int th, std::vector<float> & out)
 {
+    if (v->dir)                                                 // a Mistral folder: stretched to the size, no frame
+    {
+        std::vector<float> f;
+        resize_area(px, w, h, tw, th, f);
+        const size_t n = QML_CAST(size_t, tw) * QML_CAST(size_t, th);
+        out.resize(3 * n);
+        for (size_t i = 0; i < n; i++)
+            for (size_t k = 0; k < 3; k++)
+                out[k * n + i] = (f[3 * i + k] / 255.0f - v->mean[k]) / v->std_[k];
+        return;
+    }
     std::vector<uint8_t> rs;
     int nw = tw, nh = th, ox = 0, oy = 0;
     if (w == tw && h == th)
@@ -416,6 +529,26 @@ qml_status_t qml_vision_create(const char * path, qml_backend_t * be, qml_vision
     memset(&mp, 0, sizeof mp);
     qml_vision * v = new qml_vision;
     v->be = be, v->path = path;
+    struct stat sb;
+    if (stat(path, &sb) == 0 && S_ISDIR(sb.st_mode))
+    {
+        // a folder: the vision encoder of a model in mistral_common's format (Mistral 5), the mean / std of its ImageEncoder
+        const float mean[3] = { 0.48145466f, 0.4578275f, 0.40821073f }, sd[3] = { 0.26862954f, 0.26130258f, 0.27577711f };
+        memcpy(v->mean, mean, sizeof mean), memcpy(v->std_, sd, sizeof sd);
+        v->dir = true, v->projector = "pixtral";
+        const qml_status_t sd_st = stat((v->path + "/params.json").c_str(), &sb) != 0
+                                       ? qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "%s: the vision file is a GGUF file or a folder with params.json", path)
+                                   : be->kind != QML_BACKEND_CUDA
+                                       ? qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "vision: pixtral needs a CUDA backend")
+                                       : qml_vision_vit_create_dir(path, "", be->device_index, 0, &v->vt);
+        if (sd_st != QML_OK)
+        {
+            qml_vision_destroy(v);
+            return sd_st;
+        }
+        *out = v;
+        return QML_OK;
+    }
     qml_status_t st = qml_model_open(path, &mp, &v->m);
     if (st != QML_OK)
     {
@@ -905,7 +1038,8 @@ qml_status_t qml_vision_encode(qml_vision_t * v, const uint8_t * data, size_t n,
     std::lock_guard<std::mutex> g(v->run_mu);
     if (v->unloaded && !v->run)
     {
-        const qml_status_t st = qml_vision_vit_create(qml_gguf_cast(v->m)->gguf, v->path.c_str(), v->be->device_index, &v->run);
+        const qml_status_t st = v->dir ? qml_vision_vit_create_dir(v->path.c_str(), "", v->be->device_index, 0, &v->run)
+                                       : qml_vision_vit_create(qml_gguf_cast(v->m)->gguf, v->path.c_str(), v->be->device_index, &v->run);
         if (st != QML_OK)
             return st;
     }
@@ -946,7 +1080,9 @@ static qml_status_t encode_on(qml_vision_t * v, const uint8_t * data, size_t n, 
                 return v->projector == "qwen3vl_merger" ? encode_frames(v, data, f, out) : encode_each(v, data, f, out);
         }
         int w = 0, h = 0, c = 0, tw = 0, th = 0;
-        uint8_t * px = n && n < (size_t) INT32_MAX ? stbi_load_from_memory(data, QML_CAST(int, n), &w, &h, &c, 3) : nullptr;
+        uint8_t * px = n && n < (size_t) INT32_MAX ? stbi_load_from_memory(data, QML_CAST(int, n), &w, &h, &c, v->dir ? 4 : 3) : nullptr;
+        if (px && v->dir)
+            on_white(px, QML_CAST(size_t, w) * QML_CAST(size_t, h));
         if (!px || w <= 0 || h <= 0)
         {
             stbi_image_free(px);

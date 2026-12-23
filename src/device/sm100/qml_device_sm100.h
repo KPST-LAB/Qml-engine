@@ -82,6 +82,15 @@ size_t sm100_attn_ws_bytes(const qml_attention_t * p, const qml_tensor_seq_pos_t
 qml_tensor_status_t sm100_attn(const qml_attention_t * p, const qml_tensor_seq_pos_t * seqs, uint32_t n_seqs, void * ws, size_t ws_bytes, cudaStream_t st);
 
 //------------------------------------------------------------
+//Func : sm100_i8_group_supported / sm100_i8_group_gemm
+//the device set's i8_group_supported / i8_group_gemm (device/qml_device.h; qml_device_sm100_i8.cu): MXFP4 experts
+//  in: as qml_device_ops_t
+// out: as qml_device_ops_t
+//------------------------------------------------------------
+int sm100_i8_group_supported(int w_type, uint32_t n_rows, uint32_t K);
+qml_tensor_status_t sm100_i8_group_gemm(const qml_device_i8_group_t * g, cudaStream_t st);
+
+//------------------------------------------------------------
 //Func : sm100_attn_dev_supported / sm100_attn_dev_ws_bytes / sm100_attn_dev
 //decode attention of a step with sums in any order (as qml_device_ops_t's attn_dev entries; range_k of qml_device_attn.cuh)
 //  in: as qml_device_ops_t

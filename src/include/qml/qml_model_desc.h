@@ -120,7 +120,9 @@ typedef struct
     uint8_t  v_in_k;            // 1 = V is the first head_dim_v values of the K row (MLA)
     uint8_t  in_span;           // 1 = rows per token in the span (segment rows); 0 = a window of (window - 1) F16 rows kept
                                 // as a fixed-size state of the slot (sliding-window ring, stored after the rows)
-    uint8_t  reserved[2];
+    uint8_t  idx_bytes;         // bytes of the layer's indexer key right after its V row (Mistral 5: e4m3 values, their scale f32,
+                                // zeros to a multiple of 16), 0 = none (was reserved, 0)
+    uint8_t  reserved[1];
 } qml_kv_layer_t;
 
 //------------------------------------------------------------

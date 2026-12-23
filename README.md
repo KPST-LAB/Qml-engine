@@ -98,7 +98,7 @@ One build per GPU generation (`QML_SM`). Hardware details and options per device
 | H200 (1 or 2) | 90 | 141 GB each | Qwen4-35B-A3B, DeepSeek-V4.1-Flash, Gemma 4 31B, Qwen3-VL-30B-A3B, gpt-oss-20b, Qwen3-32B, Llama-3.1-8B, Muse Glimmer 1.5 30B; 2 GPUs: Amazon Ergo 1.1T, Mistral 5 Flash Preview 422B; generation models (section 4.3) |
 | RTX A6000 | 86 | 48 GB | Qwen4-35B-A3B; MiniMax-H3, Wan2.2 T2V-A14B |
 | RTX 4090 | 89 | 24 GB | Qwen4-35B-A3B, Muse Glimmer 1.5 30B (Meta INT4 GGUF), Nemotron-Labs Cascade-3 30B-A3B, Qwen3.5-35B-A3B, Gemma 4 E2B, GLM-4.7-Flash, gpt-oss-20b, Llama, Mistral and smaller Qwen models |
-| RTX 4070 Laptop | 89 | 8 GB | Qwen4-35B-A3B, Qwen3-30B-A3B |
+| RTX 4070 Laptop | 89 | 8 GB | Qwen4-35B-A3B, Qwen3-30B-A3B, Nemotron-Labs Cascade-3 30B-A3B |
 | Jetson AGX Orin 32 GB | 87 | 32 GB shared | Qwen4-35B-A3B |
 | Jetson AGX Thor | 110 | 128 GB shared | Qwen4-35B-A3B, Nemotron-Labs Cascade-3 30B-A3B |
 | RTX 3080 | 86 | 10 GB | Qwen4-35B-A3B Q8_0 and UD-Q4_K_XL, Qwen3-30B-A3B Q4_K_M, Nemotron-Labs Cascade-3 30B-A3B (16 GB host: the experts that fit neither the GPU nor the host are read from the model file) |
@@ -116,7 +116,7 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | 2 x B200 | Mistral 5 Flash Preview 422B, dense matrices as Q8_0 at load (`--image-dtype q8_0`), multi-token prediction (`--mtp-tokens 1`), `--batch-invariant off` | 5.37 ms (186 tok/s) | 8: 12.30 ms a token (650 tok/s) | |
 | 2 x B200 | DeepSeek-V4.1-Flash | 5.63 ms; 3.29-3.53 ms with speculative decoding | | 5.50 ms |
 | B200 | Llama 3.1 70B Q4_K_M | 19.43 ms (51.5 tok/s) | | |
-| 2 x H200 | Mistral 5 Flash Preview 422B, `--image-dtype q8_0`, `--batch-invariant off` | 8.49 ms (118 tok/s) | 8: 15.0 ms a step (533 tok/s) | |
+| 2 x H200 | Mistral 5 Flash Preview 422B, `--image-dtype q8_0`, `--batch-invariant off` | 8.49 ms (118 tok/s); 5.75 ms (174 tok/s) with `--mtp-tokens 1` | 8: 15.0 ms a step (533 tok/s); 11.9 ms a token (672 tok/s) with `--mtp-tokens 1` | |
 | 2 x H200 | Amazon Ergo 1.1T | 53.4 ms (18.7 tok/s) | 4, one prompt: 25.9 tok/s | |
 | H200 | Qwen4-35B-A3B BF16, multi-token prediction | 2.64 ms (379 tok/s) | 32: 3,630 tok/s | 3,784 tok/s |
 | H200 | DeepSeek-V4.1-Flash (GPU, host memory, SSD) | 12.74 ms; 11.1 ms with CPU expert threads | | |
@@ -127,12 +127,13 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF, DFlash-2 drafter (`--draft-model`, `--mtp-tokens 15`) | 6.12 ms (163 tok/s), mean of 4 prompts, the same tokens as without the drafter | | |
 | RTX 4090 | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](docs/manual/convert.md); llama.cpp on the same file: 4.07 ms) | 3.77 ms (265 tok/s), 4 prompts | | |
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | 31 tok/s English, 38 tok/s Korean | | |
+| RTX 4070 Laptop | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](docs/manual/convert.md); most experts in host memory) | 38.4-39.4 ms English, 33.3-34.0 ms Korean (25-30 tok/s) | | |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | 27.0 ms (37 tok/s) | | |
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s | |
 | Jetson AGX Thor | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](docs/manual/convert.md)) | 14.4-14.6 ms (69 tok/s) | 8: 122-129 tok/s | |
 | RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q4_K_XL (experts read from the model file) | 65.5 ms English, 40.3 ms Korean (15-25 tok/s) | | |
 | RTX 3080 (16 GB host, SATA SSD) | Qwen3-30B-A3B Q4_K_M (experts read from the model file) | 48.4 ms English, 25.7 ms Korean (21-39 tok/s) | | |
-| RTX 3080 (16 GB host, SATA SSD) | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](docs/manual/convert.md); experts read from the model file) | 59.6-60.9 ms English, 60.0-63.5 ms Korean (16-17 tok/s) | | |
+| RTX 3080 (16 GB host, SATA SSD) | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](docs/manual/convert.md); experts read from the model file) | 24.8-24.9 ms English, 25.6 ms Korean (39-40 tok/s) | | |
 
 ## 4. Web UI, QMLV-STUDIO and generation
 

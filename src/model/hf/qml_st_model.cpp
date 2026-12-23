@@ -343,6 +343,11 @@ qml_status_t mistral_config(const std::string & p_text, bool mtp, std::string & 
                         !(sc && sc->kind == qml_json_t::BOOL && sc->b) && QML_CAST(int, n(mt, "n_layers", 0)) == 1 && mixers.size() < 64;
     if (mtp && mtp_ok)
         cfg += ",\"mistral5_mtp_layers\":1";
+    // the sparse attention's indexer: the KV rows a query reads past mistral5_idx_topk rows of context
+    const qml_json_t * dsa = p.get("dsa");
+    if (dsa && dsa->kind == qml_json_t::OBJ)
+        cfg += ",\"mistral5_idx_heads\":" + num_s(n(dsa, "n_heads", 0)) + ",\"mistral5_idx_dim\":" + num_s(n(dsa, "head_dim", 0)) +
+               ",\"mistral5_idx_topk\":" + num_s(n(dsa, "topk", 0));
     cfg += "}";
     return QML_OK;
 }
@@ -1398,6 +1403,11 @@ qml_status_t mistral5_hf_hparams(const qml_json_t & cfg, qml_hparams_t * h)
     h->rope_freq_scale = 0.0f;                             // no RoPE (nope)
     if (h->n_head_kv == 1 && h->n_head > 16)
         h->n_head_kv = 2;                                  // the KV head read twice (the loader's rows): 16 query heads a KV head
+    h->idx_n_head = unum(cfg, "mistral5_idx_heads", 0), h->idx_head_dim = unum(cfg, "mistral5_idx_dim", 0);
+    h->idx_budget = unum(cfg, "mistral5_idx_topk", 0), h->idx_group = h->idx_n_head ? 1 : 0;   // one key a token
+    if (h->idx_n_head && (h->idx_head_dim != 128 || !h->idx_budget || h->idx_n_head > 16))
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "mistral5_idx_*: %u heads of %u values, %u rows (heads of 128 values, 16 at most)",
+                             h->idx_n_head, h->idx_head_dim, h->idx_budget);
     return QML_OK;
 }
 
@@ -2161,8 +2171,8 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                     }
                 }
             }
-            // Mistral 5: its own names (layers.N.* by block, tok_embeddings, norm, output); the indexer (stage 2), MTP and vision
-            // tensors are not read yet (docs/MODEL-MISTRAL5.md)
+            // Mistral 5: its own names (layers.N.* by block, tok_embeddings, norm, output); the vision tensors are not read yet
+            // (docs/MODEL-MISTRAL5.md)
             bool m5_mapped = false;
             if (m5)
             {
@@ -2183,7 +2193,8 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                 const auto sigmoid = [](float v) { return 1.0f / (1.0f + std::exp(-v)); };
                 const bool mtp = nm.compare(0, 4, "mtp_") == 0;
                 if ((mtp && !s->base.hparams.mtp_layers) || nm.compare(0, 7, "vision_") == 0 || nm.compare(0, 13, "patch_merger.") == 0 ||
-                    nm.compare(0, 22, "pre_mm_projector_norm.") == 0 || nm.find(".indexer.") != std::string::npos)
+                    nm.compare(0, 22, "pre_mm_projector_norm.") == 0 ||
+                    (!s->base.hparams.idx_n_head && nm.find(".indexer.") != std::string::npos))
                     continue;
                 if (nm == "wide_residual_readout.read_logit")
                 {
@@ -2273,6 +2284,12 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                         { "attention.w_beta.weight", QML_ROLE_SSM_BETA, QML_ROLE_UNKNOWN }, { "attention.w_decay.weight", QML_ROLE_SSM_ALPHA, QML_ROLE_UNKNOWN },
                         { "attention.decay.A_log", QML_ROLE_SSM_A, QML_ROLE_UNKNOWN }, { "attention.decay.dt_bias", QML_ROLE_SSM_DT_BIAS, QML_ROLE_UNKNOWN },
                         { "attention.o_norm.weight", QML_ROLE_SSM_NORM, QML_ROLE_UNKNOWN }, { "attention.wo_gate.weight", QML_ROLE_ATTN_GATE, QML_ROLE_UNKNOWN },
+                        { "attention.indexer.wq_b.weight", QML_ROLE_UNKNOWN, QML_ROLE_IDX_Q_B }, { "attention.indexer.wk.weight", QML_ROLE_UNKNOWN, QML_ROLE_IDX_K },
+                        { "attention.indexer.weights_proj.weight", QML_ROLE_UNKNOWN, QML_ROLE_IDX_WEIGHTS },
+                        { "attention.indexer.k_norm.weight", QML_ROLE_UNKNOWN, QML_ROLE_IDX_K_NORM },
+                        { "attention.indexer.k_norm.bias", QML_ROLE_UNKNOWN, QML_ROLE_IDX_K_NORM_B },
+                        { "attention.indexer.q_input_norm.weight", QML_ROLE_UNKNOWN, QML_ROLE_IDX_IN_NORM },
+                        { "attention.indexer.q_input_norm.bias", QML_ROLE_UNKNOWN, QML_ROLE_IDX_IN_NORM_B },
                         { "gate.weight", QML_ROLE_FFN_GATE_INP, QML_ROLE_FFN_GATE_INP }, { "router_biases", QML_ROLE_FFN_EXP_PROBS_B, QML_ROLE_FFN_EXP_PROBS_B },
                         { "routed_expert_down_proj.weight", QML_ROLE_LATENT_DOWN, QML_ROLE_LATENT_DOWN },
                         { "routed_expert_up_proj.weight", QML_ROLE_LATENT_UP, QML_ROLE_LATENT_UP },
@@ -2725,8 +2742,8 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
             qml_dtype_t td = x.nvfp4 ? QML_DTYPE_NVFP4 : x.tensor_scale ? QML_DTYPE_F16 : f32 ? QML_DTYPE_F32 : want != QML_DTYPE_UNKNOWN ? want
                            : x.dtype == QML_DTYPE_F8_E4M3 ? (!x.scale_block ? QML_DTYPE_BF16 : expert >= 0 ? QML_DTYPE_MXFP8 : QML_DTYPE_Q8_0)
                            : x.dtype;
-            if (td == QML_DTYPE_Q8_0 && x.shape[x.n_dims - 1] % 32)
-                td = QML_DTYPE_BF16;                                // rows not a multiple of the block
+            if (td == QML_DTYPE_Q8_0 && (x.shape[x.n_dims - 1] % 32 || (m5 && (role == QML_ROLE_IDX_Q_B || role == QML_ROLE_IDX_K || role == QML_ROLE_IDX_WEIGHTS))))
+                td = QML_DTYPE_BF16;                                // rows not a multiple of the block; Mistral 5's indexer
             d.dtype = QML_CAST(uint16_t, td);
             int64_t rows = 1;
             for (int k = 0; k + 1 < x.n_dims; k++)
@@ -2997,6 +3014,8 @@ bool qml_st_index(const std::string & dir, std::map<std::string, qml_st_entry_t>
     if (!qml_file_read(dir + "/model.safetensors.index.json", t) && access((dir + "/model.safetensors").c_str(), R_OK) != 0 &&
         (qml_file_read(dir + "/diffusion_pytorch_model.safetensors.index.json", t) || access((dir + "/diffusion_pytorch_model.safetensors").c_str(), R_OK) == 0))
         base = "diffusion_pytorch_model";
+    else if (t.empty() && access((dir + "/model.safetensors").c_str(), R_OK) != 0 && qml_file_read(dir + "/consolidated.safetensors.index.json", t))
+        base = "consolidated";                                  // mistral_common's format (Mistral 5)
     if (!t.empty() && qml_json_parse(t.data(), t.size(), &ix, nullptr))
     {
         const qml_json_t * wm = ix.get("weight_map");

@@ -176,7 +176,7 @@ administrator or root; [accounts.md](accounts.md)). A change applies on every se
 | `rules[]` | `effect` (`allow`, `approve`, `deny`) for `role`, `agent`, `provider`, `tool` (each `*` when left out), up to `max_risk` (0 to 3) | none |
 | `server_tools` | Tools on for requests that name none: provider names, tool names or `*` | none |
 | `tools[]` | Per tool: `provider`, `name`, `risk` (0 to 3), `egress`, `sensitive`, `idempotent`, and `args` limits (`kind` `path` or `url` with an `allow` list) | |
-| `budget` | `per_turn` (calls in one answer), `per_session` (calls in a session) | 8, 64 |
+| `budget` | `per_turn` (calls in one model output), `per_session` (calls in one chat session while the server runs; a new chat starts a new count). A refused call is answered to the model with the reason, so it can tell the user | 8, 256 |
 | `default_risk` | Risk of a tool without an entry, 0 to 3 | 1 |
 | `enforce`, `require_token` | Apply the policy; require the capability token in `tool_call_id` | `true`, `true` |
 | `token_ttl_s` | Life of a call's capability token, at least 60 | 3600 |

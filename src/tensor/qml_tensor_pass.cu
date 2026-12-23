@@ -31,6 +31,10 @@ constexpr uint32_t k_route1_max_e = 12288;            // one-token logits: rows 
 constexpr int k_route1_pre = 64;                      // decode logits (route_logits1_k, route_logitsw_k): router columns a lane loads before the wait
 constexpr uint32_t k_routeb_tok = 4;                  // tokens of a route_logitsb_k block (their rows in shared memory)
 constexpr uint32_t k_routeb_max_e = 12288;            // route_logitsb_k: rows up to this long (4 rows: 192 KiB of shared memory)
+// route_logitst_k: experts and tokens of a warp (their sums in registers), warps of a block each way, columns of a stage, stages
+constexpr int k_routet_ge = 16, k_routet_gt = 8, k_routet_we = 2, k_routet_wt = 4, k_routet_cols = 128, k_routet_st = 3;
+constexpr int k_routet_ne = k_routet_ge * k_routet_we, k_routet_nt = k_routet_gt * k_routet_wt, k_routet_threads = k_routet_we * k_routet_wt * 32;
+constexpr int k_routet_smem = (k_routet_ne + k_routet_nt) * k_routet_cols * 4 * k_routet_st;   // (80 KiB: every device takes it)
 
 //------------------------------------------------------------
 //Func : block_sum
@@ -168,6 +172,34 @@ __global__ void __launch_bounds__(k_norm_threads) add_rmsnorm_k(float * h, const
 }
 
 //------------------------------------------------------------
+//Func : tree_half
+//one step of the lanes' sum tree over 2 O values a lane, of which it keeps O: of each two it gives one to the lane O apart and adds
+//what it gets to the other
+//  in: a [2 O] (the first O out); lane
+// out: none
+//------------------------------------------------------------
+template <int O> __device__ __forceinline__ void tree_half(float * a, int lane)
+{
+#pragma unroll
+    for (int i = 0; i < O; i++)
+    {
+        const float x = a[2 * i], y = a[2 * i + 1];
+        a[i] = __fadd_rn(lane & O ? y : x, __shfl_xor_sync(0xffffffffu, lane & O ? x : y, O));
+    }
+}
+
+//------------------------------------------------------------
+//Func : tree_mine
+//which of 32 values a lane holds the sum of after tree_half's steps 16, 8, .. 1 (the lane's bits in reverse)
+//  in: lane
+// out: 0 .. 31
+//------------------------------------------------------------
+__device__ __forceinline__ int tree_mine(int lane)
+{
+    return (lane >> 4 & 1) | (lane >> 2 & 2) | (lane & 4) | (lane << 2 & 8) | (lane << 4 & 16);
+}
+
+//------------------------------------------------------------
 //Func : route_logits_k
 //router logits of k_route_exp experts times k_route_tok tokens per warp (lanes over the row in order, then a shuffle tree):
 //a lane's router value of an expert and its value of a token loaded once per column for all their products, the values
@@ -231,17 +263,106 @@ __global__ void __launch_bounds__(k_logits_threads) route_logits_k(qml_tensor_ro
             for (int t = 0; t < k_route_tok; t++)
                 s[u][t] = __fadd_rn(s[u][t], __fmul_rn(rv[u], xv[t]));
     }
+    // the tree (lanes 16 apart, then 8, .. 1): a lane ends with one of the 32 sums (tree_half)
+    static_assert(k_route_exp * k_route_tok == 32, "a sum per lane");
+    float a[32];
 #pragma unroll
-    for (int u = 0; u < k_route_exp; u++)
+    for (int g = 0; g < 32; g++)
+        a[g] = s[g / k_route_tok][g % k_route_tok];
+    tree_half<16>(a, lane), tree_half<8>(a, lane), tree_half<4>(a, lane), tree_half<2>(a, lane), tree_half<1>(a, lane);
+    const int mine = tree_mine(lane), u = mine / k_route_tok, t = mine % k_route_tok;
+    if (u < QML_CAST(int, ne) && t < QML_CAST(int, nt))
+        p.logits[QML_CAST(uint64_t, t0 + t) * p.n_expert + e0 + u] = a[0];
+}
+
+//------------------------------------------------------------
+//Func : route_logitst_k
+//route_logits_k for long passes: a block takes k_routet_ne experts times k_routet_nt tokens, their rows k_routet_cols columns at
+//a time through a ring of k_routet_st stages in shared memory (cp.async), each warp k_routet_ge experts times k_routet_gt tokens
+//with its sums in registers: a value of a row is read from global memory once per 32 or 48 products (route_logits_k: 4 or 8).
+//Per (expert, token) the same products and the same order of adds (the lane's columns in order, then the tree), so the same bits
+//  in: p (E a multiple of k_routet_cols, x_rs of 4, x and router 16-byte aligned)
+// out: none (p.logits [T][n_expert])
+//------------------------------------------------------------
+__global__ void __launch_bounds__(k_routet_threads, 1) route_logitst_k(qml_tensor_route_t p)
+{
+    extern __shared__ __align__(16) float sm[];
+    constexpr int NE = k_routet_ne, NT = k_routet_nt, C = k_routet_cols, ST = k_routet_st, GE = k_routet_ge, GT = k_routet_gt, st_n = (NE + NT) * C,
+                  per = st_n / 4 / k_routet_threads;
+    static_assert(st_n / 4 % k_routet_threads == 0, "the stage's copies per thread");
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5, wu = w % k_routet_we * GE, wt = w / k_routet_we * GT, nk = QML_CAST(int, p.E) / C;
+    const uint32_t e0 = blockIdx.x * NE, t0 = blockIdx.y * NT, ne = min(QML_CAST(uint32_t, NE), p.n_expert - e0), nt = min(QML_CAST(uint32_t, NT), p.T - t0);
+    // this thread's 16-byte pieces of a stage: row (first the experts', then the tokens'; a row past the tile's last reads its
+    // first, its sums are not stored) and column
+    const float * src[per];
+    float * dst[per];
 #pragma unroll
-        for (int t = 0; t < k_route_tok; t++)
+    for (int n = 0; n < per; n++)
+    {
+        const int j = t + n * k_routet_threads, row = j / (C / 4), c = j % (C / 4) * 4;
+        const uint32_t u = row < NE ? row : row - NE;
+        src[n] = (row < NE ? p.router + QML_CAST(uint64_t, e0 + (u < ne ? u : 0)) * p.E : p.x + QML_CAST(uint64_t, t0 + (u < nt ? u : 0)) * p.x_rs) + c;
+        dst[n] = sm + row * C + c;
+    }
+    auto load = [&](int k) {
+        if (k < nk)
+#pragma unroll
+            for (int n = 0; n < per; n++)
+            {
+                const unsigned d = QML_CAST(unsigned, __cvta_generic_to_shared(dst[n] + k % ST * st_n));
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(src[n] + k * C) : "memory");
+            }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+    float s[GE][GT];
+#pragma unroll
+    for (int u = 0; u < GE; u++)
+#pragma unroll
+        for (int v = 0; v < GT; v++)
+            s[u][v] = 0.f;
+#pragma unroll
+    for (int k = 0; k < ST - 1; k++)
+        load(k);
+    for (int k = 0; k < nk; k++)
+    {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(ST - 2) : "memory");
+        __syncthreads();
+        const float * rs = sm + k % ST * st_n + wu * C + lane, * xs = sm + k % ST * st_n + (NE + wt) * C + lane;
+#pragma unroll
+        for (int q = 0; q < C / 32; q++)
         {
-            float v = s[u][t];
-            for (int o = 16; o > 0; o >>= 1)
-                v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
-            if (lane == 0 && u < QML_CAST(int, ne) && t < QML_CAST(int, nt))
-                p.logits[QML_CAST(uint64_t, t0 + t) * p.n_expert + e0 + u] = v;
+            float rv[GE], xv[GT];
+#pragma unroll
+            for (int u = 0; u < GE; u++)
+                rv[u] = rs[u * C + 32 * q];
+#pragma unroll
+            for (int v = 0; v < GT; v++)
+                xv[v] = xs[v * C + 32 * q];
+#pragma unroll
+            for (int u = 0; u < GE; u++)
+#pragma unroll
+                for (int v = 0; v < GT; v++)
+                    s[u][v] = __fadd_rn(s[u][v], __fmul_rn(rv[u], xv[v]));
         }
+        __syncthreads();                                      // every warp is through with the stage before it is written again
+        load(k + ST - 1);
+    }
+    // the tree (lanes 16 apart, then 8, .. 1) of 32 sums at a time: of each two a lane gives one and keeps the other, so a step
+    // moves and adds half as many as the one before (a + b is b + a) and every lane ends with one of the 32
+    static_assert(GE * GT % 32 == 0, "sums per lane");
+    const int mine = tree_mine(lane);
+#pragma unroll
+    for (int g = 0; g < GE * GT; g += 32)
+    {
+        float a[32];
+#pragma unroll
+        for (int i = 0; i < 32; i++)
+            a[i] = s[(g + i) / GT][(g + i) % GT];
+        tree_half<16>(a, lane), tree_half<8>(a, lane), tree_half<4>(a, lane), tree_half<2>(a, lane), tree_half<1>(a, lane);
+        const int u = wu + (g + mine) / GT, v = wt + (g + mine) % GT;
+        if (u < QML_CAST(int, ne) && v < QML_CAST(int, nt))
+            p.logits[QML_CAST(uint64_t, t0 + v) * p.n_expert + e0 + u] = a[0];
+    }
 }
 
 //------------------------------------------------------------
@@ -1023,6 +1144,26 @@ int route_b_smem()
     }();
     return n;
 }
+
+//------------------------------------------------------------
+//Func : route_t_takes
+//whether route_logitst_k takes a pass: its alignment, and tiles enough for every SM of the current device to have one (fewer:
+//route_logits_k's small blocks spread over the SMs)
+//  in: p
+// out: true when it does
+//------------------------------------------------------------
+bool route_t_takes(const qml_tensor_route_t & p)
+{
+    const uint32_t sms = qml_tensor_per_device<uint32_t>([] {
+        int dev = 0, v = 0;
+        return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                       cudaFuncSetAttribute(route_logitst_k, cudaFuncAttributeMaxDynamicSharedMemorySize, k_routet_smem) == cudaSuccess
+                   ? QML_CAST(uint32_t, v)
+                   : 0u;
+    });
+    return sms && p.E % k_routet_cols == 0 && p.x_rs % 4 == 0 && ((QML_PTR_CAST(uintptr_t, p.x) | QML_PTR_CAST(uintptr_t, p.router)) & 15) == 0 &&
+           (p.n_expert + k_routet_ne - 1) / k_routet_ne * ((p.T + k_routet_nt - 1) / k_routet_nt) >= sms;
+}
 } // namespace
 
 //------------------------------------------------------------
@@ -1051,6 +1192,8 @@ qml_tensor_status_t qml_tensor_route(const qml_tensor_route_t * p, cudaStream_t 
     }
     else if (!p->logits_ready && p->T <= k_routew_max_t)
         qml_tensor_launch(route_logitsw_k, dim3((p->n_expert * p->T + wpb - 1) / wpb), dim3(k_route_threads), 0, st, *p);
+    else if (!p->logits_ready && route_t_takes(*p))
+        route_logitst_k<<<dim3((p->n_expert + k_routet_ne - 1) / k_routet_ne, (p->T + k_routet_nt - 1) / k_routet_nt), k_routet_threads, k_routet_smem, st>>>(*p);
     else if (!p->logits_ready)
         route_logits_k<<<dim3((p->n_expert + k_logits_threads / 32 * k_route_exp - 1) / (k_logits_threads / 32 * k_route_exp),
                               (p->T + k_route_tok - 1) / k_route_tok), k_logits_threads, 0, st>>>(*p);

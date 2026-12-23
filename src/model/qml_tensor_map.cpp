@@ -182,6 +182,9 @@ const name_entry_t k_names[] =
     { QML_ROLE_SSM_IN,         1, "ssm_in.weight",              nullptr },
     { QML_ROLE_SSM_CONV1D_BIAS, 1, "ssm_conv1d.bias",           nullptr },
     { QML_ROLE_SSM_D,          1, "ssm_d",                      nullptr },
+    { QML_ROLE_IDX_K_NORM_B,   1, "idx_k_norm.bias",            nullptr },
+    { QML_ROLE_IDX_IN_NORM,    1, "idx_in_norm.weight",         nullptr },
+    { QML_ROLE_IDX_IN_NORM_B,  1, "idx_in_norm.bias",           nullptr },
 };
 
 //------------------------------------------------------------

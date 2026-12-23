@@ -363,6 +363,22 @@ __global__ void qkv_rope2d_k(const float * __restrict__ x, uint32_t D, uint32_t 
 }
 
 //------------------------------------------------------------
+//Func : merge_rows_k
+//pixtral's patch merger input: the 2 x 2 patch rows of an output row with, for each of the D values, the four patches' values
+//side by side (upper left, upper right, lower left, lower right: torch.nn.functional.unfold of a [D][h][w] grid)
+//  in: x — [nx ny][D] f16 (patches row-major); nx; D; out (out) — [nx ny / 4][4 D] f16
+// out: none (one block per output row)
+//------------------------------------------------------------
+__global__ void merge_rows_k(const __half * __restrict__ x, uint32_t nx, uint32_t D, __half * __restrict__ out)
+{
+    const uint32_t o = blockIdx.x, mx = nx / 2, y = 2 * (o / mx), c = 2 * (o % mx);
+    const __half * a = x + (QML_CAST(size_t, y) * nx + c) * D, * b = a + QML_CAST(size_t, nx) * D;
+    __half * r = out + QML_CAST(size_t, o) * 4 * D;
+    for (uint32_t d = threadIdx.x; d < D; d += blockDim.x)
+        r[4 * d] = a[d], r[4 * d + 1] = a[D + d], r[4 * d + 2] = b[d], r[4 * d + 3] = b[D + d];
+}
+
+//------------------------------------------------------------
 //Func : pool_h_k
 //gemma3: the average of each m x m group of the patch grid (f16 rows, row-major over the side x side grid) as fp32
 //  in: x — [side * side][D] f16; side; m; D; out (out) — [(side / m)^2][D]
@@ -478,6 +494,9 @@ struct qml_vision_vit
     uint32_t                n_wa = 0, win = 0;
     dw_t                    post_w, post_b, mm0, mm0_b, mm2, mm2_b;
     dw_t                    pre_w, brk;           // pixtral: the RMS norm before the blocks, the [IMG_BREAK] row (mm0 / mm2: mm.1 / mm.2)
+    dw_t                    mrg_w, mrg;           // pixtral with a patch merger: the RMS norm after the blocks, the merger [D][4 D]
+    qml_tensor_gemm_plan_t * p_mrg = nullptr;
+    uint32_t                side_max = 0;         // the longest side an image keeps (0: the row limits bound its size)
     // CLIP kinds (internvl, mlp): patch bias, class row and position table ([N + 1][D]: the class row last, as llama.cpp
     // concatenates it after the patches), LayerNorm before the blocks (mlp), blocks used (mlp: all but the last), the
     // projector's LayerNorm (internvl: mm.model.mlp.0 over the 2 x 2 shuffled rows, eps 1e-5)
@@ -1377,30 +1396,36 @@ const char * load_clip(qml_vision_vit * q, const qml_gguf_t * g, reader_t & rd)
 //Func : load_pixtral
 //pixtral (llama.cpp libmtmd models/pixtral.cpp, Pixtral-12B: no patch merger): patches of 16 px without a bias, an RMS norm
 //before the blocks, blocks of RMS norms, Q / K / V and output without biases, 2D RoPE (theta 10000), SwiGLU feed-forward; the
-//projector mm.1, GELU (tanh form), mm.2 with biases; the [IMG_BREAK] row; plans and buffers for 1,024 patches
+//projector mm.1, GELU (tanh form), mm.2 with biases; the [IMG_BREAK] row; plans and buffers for 1,024 patches. With a patch
+//merger (a Mistral folder, qml_vision_vit_create_dir): an RMS norm after the blocks and the merger over 2 x 2 patches before the
+//projector, which has no biases; plans and buffers for the largest image's patches (clip.vision.image_size squared)
 //  in: q; g; rd
 // out: NULL, or what failed
 //------------------------------------------------------------
-const char * load_pixtral(qml_vision_vit * q, const qml_gguf_t * g, reader_t & rd)
+const char * load_pixtral(qml_vision_vit * q, reader_t & rd)
 {
-    auto u32 = [&](const char * k, uint32_t def) {
-        const int64_t i = qml_gguf_find_key(g, k);
-        return i >= 0 ? qml_gguf_get_val_u32(g, i) : def;
-    };
+    auto u32 = [&](const char * k, uint32_t def) { const uint32_t v = rd.u32(k); return v ? v : def; };
     q->D = u32("clip.vision.embedding_length", 0), q->H = u32("clip.vision.attention.head_count", 0), q->F = u32("clip.vision.feed_forward_length", 0);
     q->P = u32("clip.vision.patch_size", 0), q->merge = u32("clip.vision.spatial_merge_size", 1);
     q->min_rows = 8, q->max_rows = 1024;                        // llama.cpp set_limit_image_tokens(8, 1024)
     q->rms = true, q->ffn = 2, q->theta = 10000.0f;
     const uint32_t L = u32("clip.vision.block_count", 0);
-    const int64_t ke = qml_gguf_find_key(g, "clip.vision.attention.layer_norm_epsilon");
-    if (ke >= 0)
-        q->eps = qml_gguf_get_val_f32(g, ke);
-    if (!q->D || !q->H || q->D % q->H || !q->F || !q->P || !L || q->merge != 1 || rd.ix.count("mm.patch_merger.weight"))
+    q->eps = rd.f32("clip.vision.attention.layer_norm_epsilon", q->eps);
+    const bool mrg = rd.st != nullptr;                          // a folder: with the patch merger
+    if (!q->D || !q->H || q->D % q->H || !q->F || !q->P || !L || q->merge != (mrg ? 2u : 1u) || (!mrg && rd.ix.count("mm.patch_merger.weight")))
         return "hyperparameters (a patch merger: Mistral Small 3.1 files are not taken)";
+    if (mrg)
+    {
+        q->side_max = u32("clip.vision.image_size", 0);
+        const uint32_t side = (q->side_max + 2 * q->P - 1) / (2 * q->P);
+        if (!side)
+            return "hyperparameters (image size)";
+        q->min_rows = 1, q->max_rows = side * side;
+    }
     q->dh = q->D / q->H;
     if (q->dh % 4 || q->dh < 64 || q->dh > 128)
         return "head size";
-    q->max_T = q->max_rows;
+    q->max_T = q->max_rows * q->merge * q->merge;
     q->kp = 3 * q->P * q->P, q->kpad = (q->kp + 7) / 8 * 8;
     std::vector<float> f;
     std::vector<int64_t> ne;
@@ -1439,22 +1464,24 @@ const char * load_pixtral(qml_vision_vit * q, const qml_gguf_t * g, reader_t & r
     }
     auto vec = [&](const char * n, dw_t & o, uint32_t len) { return rd.values(n, f, ne) && f.size() == len && vec_of(q, f, o); };
     auto mat = [&](const char * n, dw_t & o) { return mat_file(q, rd, n, f, ne, o); };
-    if (!vec("v.pre_ln.weight", q->pre_w, q->D) || !mat("mm.1.weight", q->mm0) || !vec("mm.1.bias", q->mm0_b, q->mm0.rows) || !mat("mm.2.weight", q->mm2) ||
-        !vec("mm.2.bias", q->mm2_b, q->mm2.rows) || q->mm0.cols != q->D || q->mm2.cols != q->mm0.rows)
+    if (!vec("v.pre_ln.weight", q->pre_w, q->D) || !mat("mm.1.weight", q->mm0) || (!mrg && !vec("mm.1.bias", q->mm0_b, q->mm0.rows)) || !mat("mm.2.weight", q->mm2) ||
+        (!mrg && !vec("mm.2.bias", q->mm2_b, q->mm2.rows)) || q->mm0.cols != q->D || q->mm2.cols != q->mm0.rows)
         return "projector weights";
+    if (mrg && (!vec("mm.input_norm.weight", q->mrg_w, q->D) || !mat("mm.patch_merger.weight", q->mrg) || q->mrg.rows != q->D || q->mrg.cols != 4 * q->D))
+        return "patch merger";
     q->E = q->mm2.rows;
     if (!vec("v.token_embd.img_break", q->brk, q->E))
         return "[IMG_BREAK] row";
-    const uint32_t T = q->max_T, D = q->D, M = q->mm0.rows, GU = 2 * q->F;
+    const uint32_t T = q->max_T, R = q->max_rows, D = q->D, M = q->mm0.rows, GU = 2 * q->F;
     if (qml_tensor_gemm_plan_create_f16(D, q->kpad, T, 0, &q->p_patch) != QML_TENSOR_OK || qml_tensor_gemm_plan_create_f16(3 * D, D, T, 0, &q->p_qkv) != QML_TENSOR_OK ||
         qml_tensor_gemm_plan_create_f16(D, D, T, 0, &q->p_out) != QML_TENSOR_OK || qml_tensor_gemm_plan_create_f16(GU, D, T, 0, &q->p_gu) != QML_TENSOR_OK ||
-        qml_tensor_gemm_plan_create_f16(D, q->F, T, 0, &q->p_down) != QML_TENSOR_OK || qml_tensor_gemm_plan_create_f16(M, D, T, 0, &q->p_mm0) != QML_TENSOR_OK ||
-        qml_tensor_gemm_plan_create_f16(q->E, M, T, 0, &q->p_mm2) != QML_TENSOR_OK)
+        qml_tensor_gemm_plan_create_f16(D, q->F, T, 0, &q->p_down) != QML_TENSOR_OK || qml_tensor_gemm_plan_create_f16(M, D, R, 0, &q->p_mm0) != QML_TENSOR_OK ||
+        qml_tensor_gemm_plan_create_f16(q->E, M, R, 0, &q->p_mm2) != QML_TENSOR_OK || (mrg && qml_tensor_gemm_plan_create_f16(D, 4 * D, R, 0, &q->p_mrg) != QML_TENSOR_OK))
         return "GEMM plans";
-    const size_t wide = std::max<size_t>(std::max<size_t>(3 * D, GU), M);
+    const size_t wide = std::max<size_t>(3 * D, GU);
     void * a[11];
-    const size_t sz[11] = { QML_CAST(size_t, T) * q->kpad * 2, QML_CAST(size_t, T) * D * 4, QML_CAST(size_t, T) * wide * 4, QML_CAST(size_t, T) * D * 2, QML_CAST(size_t, T) * 3 * D * 2,
-                            QML_CAST(size_t, T) * D * 2, QML_CAST(size_t, T) * D * 2, QML_CAST(size_t, T) * std::max(q->F, M) * 2, QML_CAST(size_t, T) * q->E * 4, QML_CAST(size_t, T) * 8, 16 };
+    const size_t sz[11] = { QML_CAST(size_t, T) * q->kpad * 2, QML_CAST(size_t, T) * D * 4, std::max(QML_CAST(size_t, T) * wide, QML_CAST(size_t, R) * M) * 4, QML_CAST(size_t, T) * D * 2, QML_CAST(size_t, T) * 3 * D * 2,
+                            QML_CAST(size_t, T) * D * 2, QML_CAST(size_t, T) * D * 2, std::max(QML_CAST(size_t, T) * q->F, QML_CAST(size_t, R) * M) * 2, QML_CAST(size_t, R) * q->E * 4, QML_CAST(size_t, T) * 8, 16 };
     for (int i = 0; i < 11; i++)
         if (!dev_alloc(q, sz[i], &a[i]))
             return "buffers";
@@ -1463,6 +1490,8 @@ const char * load_pixtral(qml_vision_vit * q, const qml_gguf_t * g, reader_t & r
     const qml_attention_sdpa_params_t sp = { q->H, q->H, q->dh, T, T, 3 * QML_CAST(int64_t, D), QML_CAST(int64_t, q->dh), 1.0f / sqrtf(QML_CAST(float, q->dh)), 0, 0, 1, 0 };
     if (qml_attention_sdpa_create(&sp, &q->sdpa) != QML_TENSOR_OK)
         q->sdpa = nullptr;
+    if (!q->sdpa && q->dh != 64 && q->dh != 72)                 // the qml encoder attention's head sizes
+        return "attention plan";
     return nullptr;
 }
 } // namespace
@@ -1499,7 +1528,7 @@ qml_status_t qml_vision_vit_create(const qml_gguf_t * g, const char * path, int 
     for (int64_t i = 0; i < qml_gguf_get_n_tensors(g); i++)
         rd.ix[qml_gguf_get_tensor_name(g, i)] = i;
     const char * why = rd.fd < 0 ? "open" : cudaStreamCreateWithFlags(&q->st, cudaStreamNonBlocking) != cudaSuccess ? "stream"
-                       : kind == KIND_GEMMA4V ? load(q, g, rd) : kind == KIND_PIXTRAL ? load_pixtral(q, g, rd)
+                       : kind == KIND_GEMMA4V ? load(q, g, rd) : kind == KIND_PIXTRAL ? load_pixtral(q, rd)
                        : kind == KIND_INTERNVL || kind == KIND_MLP ? load_clip(q, g, rd) : kind == KIND_QWEN3VL ? load_qwen3(q, g, rd)
                        : kind == KIND_GEMMA3 || kind == KIND_IDEFICS3 ? load_gemma3(q, g, rd)
                        : load_qwen(q, g, rd);
@@ -1517,6 +1546,84 @@ qml_status_t qml_vision_vit_create(const qml_gguf_t * g, const char * path, int 
 }
 
 //------------------------------------------------------------
+//Func : create_mistral
+//kind pixtral from a Mistral folder (params.json's vision_encoder, the tensors by their Mistral names): the encoder with a patch
+//merger over 2 x 2 patches and a projector without biases; the [IMG_BREAK] row from the token table
+//  in: dir; text — params.json; device; out (out)
+// out: as qml_vision_vit_create_dir
+//------------------------------------------------------------
+static qml_status_t create_mistral(const char * dir, const std::string & text, int device, qml_vision_vit ** out)
+{
+    qml_json_t j;
+    std::string err;
+    const qml_json_t * ve = qml_json_parse(text.data(), text.size(), &j, &err) ? j.get("vision_encoder") : nullptr;
+    const qml_json_t * id = ve ? ve->get("mm_projector_id") : nullptr;
+    const qml_json_t * tg = ve ? ve->get("projector_gelu_tanh_approximate") : nullptr, * pn = ve ? ve->get("add_pre_mm_projector_layer_norm") : nullptr;
+    const qml_json_t * ab = ve ? ve->get("adapter_bias") : nullptr;
+    auto yes = [](const qml_json_t * v) { return v && v->kind == qml_json_t::BOOL && v->b; };
+    if (!id || id->kind != qml_json_t::STR || id->str != "patch_merge" || !yes(tg) || !yes(pn) || yes(ab))
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "vision: %s/params.json has no vision_encoder with a patch merger "
+                             "(patch_merge, a norm before it, GELU tanh, no biases)", dir);
+    std::map<std::string, qml_st_entry_t> ix;
+    if (!qml_st_index(dir, ix))
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "vision: %s: safetensors index", dir);
+    auto num = [&](const qml_json_t * o, const char * k, double dflt) {
+        const qml_json_t * v = o->get(k);
+        return v && v->kind == qml_json_t::NUM ? v->num : dflt;
+    };
+    reader_t rd;
+    rd.st = &ix;
+    rd.keys = { { "clip.vision.embedding_length", num(ve, "hidden_size", 0) }, { "clip.vision.attention.head_count", num(ve, "num_attention_heads", 0) },
+                { "clip.vision.feed_forward_length", num(ve, "intermediate_size", 0) }, { "clip.vision.patch_size", num(ve, "patch_size", 0) },
+                { "clip.vision.block_count", num(ve, "num_hidden_layers", 0) }, { "clip.vision.spatial_merge_size", num(ve, "spatial_merge_size", 1) },
+                { "clip.vision.image_size", num(ve, "max_image_size", num(ve, "image_size", 0)) }, { "clip.vision.attention.layer_norm_epsilon", 1e-5 } };
+    if (QML_FLOAT_NOT_EQ(num(ve, "rope_theta", 0), 10000.0) || QML_FLOAT_NOT_EQ(num(&j, "norm_eps", 1e-5), 1e-5))
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "vision: %s/params.json: rope_theta 10000 and norm_eps 1e-5 only", dir);
+    // the [IMG_BREAK] row of the token table as a tensor of its own
+    const int64_t brk = QML_CAST(int64_t, num(ve, "image_break_token_id", -1));
+    auto te = ix.find("tok_embeddings.weight");
+    if (te != ix.end() && te->second.shape.size() == 2 && brk >= 0 && brk < te->second.shape[0])
+    {
+        qml_st_entry_t row = te->second;
+        row.bytes /= QML_CAST(uint64_t, row.shape[0]), row.off += row.bytes * QML_CAST(uint64_t, brk), row.shape = { row.shape[1] };
+        ix["tok_embeddings.img_break"] = row;
+    }
+    // the mmproj names (llama.cpp's conversion of Pixtral) of the folder's tensors
+    rd.names = { { "v.patch_embd.weight", "vision_encoder.patch_conv.weight" }, { "v.pre_ln.weight", "vision_encoder.ln_pre.weight" },
+                 { "mm.input_norm.weight", "pre_mm_projector_norm.weight" }, { "mm.patch_merger.weight", "patch_merger.merging_layer.weight" },
+                 { "mm.1.weight", "vision_language_adapter.w_in.weight" }, { "mm.2.weight", "vision_language_adapter.w_out.weight" },
+                 { "v.token_embd.img_break", "tok_embeddings.img_break" } };
+    const uint32_t L = QML_CAST(uint32_t, num(ve, "num_hidden_layers", 0));
+    for (uint32_t l = 0; l < L; l++)
+    {
+        const std::string a = "v.blk." + std::to_string(l) + ".", b = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
+        for (const auto & m : { std::make_pair("ln1", "attention_norm"), std::make_pair("ln2", "ffn_norm"), std::make_pair("attn_q", "attention.wq"),
+                                std::make_pair("attn_k", "attention.wk"), std::make_pair("attn_v", "attention.wv"), std::make_pair("attn_out", "attention.wo"),
+                                std::make_pair("ffn_gate", "feed_forward.w1"), std::make_pair("ffn_down", "feed_forward.w2"), std::make_pair("ffn_up", "feed_forward.w3") })
+            rd.names[a + m.first + ".weight"] = b + m.second + ".weight";
+    }
+    for (const auto & m : rd.names)
+        rd.ix[m.first] = 0;
+    if (cudaSetDevice(device) != cudaSuccess)
+    {
+        cudaGetLastError();
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "vision: CUDA device %d", device);
+    }
+    qml_vision_vit * q = new qml_vision_vit;
+    q->device = device, q->kind = KIND_PIXTRAL;
+    const char * why = cudaStreamCreateWithFlags(&q->st, cudaStreamNonBlocking) != cudaSuccess ? "stream" : load_pixtral(q, rd);
+    if (why)
+    {
+        const bool mem = cudaGetLastError() == cudaErrorMemoryAllocation;
+        qml_vision_vit_destroy(q);
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, mem ? QML_E_NO_MEMORY : QML_E_FORMAT), "vision (%s): %s%s%s", dir, why,
+                             rd.missing.empty() ? "" : ": ", rd.missing.c_str());
+    }
+    *out = q;
+    return QML_OK;
+}
+
+//------------------------------------------------------------
 //Func : qml_vision_vit_create_dir
 //  in: dir; prefix; device; max_rows; out (out)
 // out: QML_OK, QML_ERR_UNSUPPORTED, QML_ERR_FORMAT, QML_ERR_NO_MEMORY, QML_ERR_IO
@@ -1524,6 +1631,9 @@ qml_status_t qml_vision_vit_create(const qml_gguf_t * g, const char * path, int 
 qml_status_t qml_vision_vit_create_dir(const char * dir, const char * prefix, int device, uint32_t max_rows, qml_vision_vit ** out)
 {
     *out = nullptr;
+    std::ifstream pf(std::string(dir) + "/params.json");
+    if (pf)                                                     // mistral_common's format: the model's own vision encoder
+        return create_mistral(dir, std::string((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>()), device, out);
     std::ifstream cf(std::string(dir) + "/config.json");
     const std::string cfg((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
     qml_json_t j;
@@ -1622,7 +1732,7 @@ void qml_vision_vit_release(qml_vision_vit * q)
         for (void * p : { QML_PTR_CAST(void *, q->px), QML_PTR_CAST(void *, q->posd), QML_PTR_CAST(void *, q->res), QML_PTR_CAST(void *, q->t), QML_PTR_CAST(void *, q->xh), QML_PTR_CAST(void *, q->qkvh), QML_PTR_CAST(void *, q->ah),
                           QML_PTR_CAST(void *, q->fh), QML_PTR_CAST(void *, q->outd), QML_PTR_CAST(void *, q->seg), QML_PTR_CAST(void *, q->grp), QML_PTR_CAST(void *, q->imgd) })
             cudaFree(p);
-    for (qml_tensor_gemm_plan_t * p : { q->p_patch, q->p_patch2, q->p_qkv, q->p_out, q->p_gu, q->p_down, q->p_proj, q->p_mm0, q->p_mm2, q->p_ds1, q->p_ds2 })
+    for (qml_tensor_gemm_plan_t * p : { q->p_patch, q->p_patch2, q->p_qkv, q->p_out, q->p_gu, q->p_down, q->p_proj, q->p_mm0, q->p_mm2, q->p_mrg, q->p_ds1, q->p_ds2 })
         qml_tensor_gemm_plan_destroy(p);
     qml_attention_sdpa_destroy(q->sdpa);
     for (qml_vision_vit::sdpa_batch_t & b : q->sdpa_batch)
@@ -1631,7 +1741,7 @@ void qml_vision_vit_release(qml_vision_vit * q)
         cudaFree(p);
     q->allocs.clear();
     q->px = q->xh = q->qkvh = q->ah = q->fh = nullptr, q->posd = q->res = q->t = q->outd = q->imgd = nullptr, q->seg = q->grp = nullptr, q->cap = 0;
-    q->p_patch = q->p_patch2 = q->p_qkv = q->p_out = q->p_gu = q->p_down = q->p_proj = q->p_mm0 = q->p_mm2 = q->p_ds1 = q->p_ds2 = nullptr;
+    q->p_patch = q->p_patch2 = q->p_qkv = q->p_out = q->p_gu = q->p_down = q->p_proj = q->p_mm0 = q->p_mm2 = q->p_mrg = q->p_ds1 = q->p_ds2 = nullptr;
     q->sdpa = nullptr;
     for (qml_vision_vit::sdpa_batch_t & b : q->sdpa_batch)
         b.plan = nullptr;
@@ -1655,6 +1765,16 @@ uint32_t qml_vision_vit_n_embd(const qml_vision_vit * q)
 uint32_t qml_vision_vit_align(const qml_vision_vit * q)
 {
     return q->P * q->merge;
+}
+
+//------------------------------------------------------------
+//Func : qml_vision_vit_side_max
+//  in: q
+// out: the longest side an image keeps, 0 when the row limits bound its size
+//------------------------------------------------------------
+uint32_t qml_vision_vit_side_max(const qml_vision_vit * q)
+{
+    return q->side_max;
 }
 
 //------------------------------------------------------------
@@ -2266,16 +2386,17 @@ qml_status_t encode_clip(qml_vision_vit * q, const float * img, uint32_t w, uint
 //Func : encode_pixtral
 //pixtral: patches by one GEMM (row-major), the RMS norm before the blocks, blocks (RMS norm, Q / K / V, 2D RoPE, attention,
 //output projection, residual; RMS norm, SwiGLU, down, residual), the projector (mm.1, GELU tanh form, mm.2); each patch row
-//followed by the [IMG_BREAK] row except the last (llama.cpp)
-//  in: q; img; w, h; out (out) — nx ny + ny - 1 rows
+//followed by the [IMG_BREAK] row except the last (llama.cpp). With a patch merger (q->merge 2): the RMS norm after the blocks and
+//the merger over 2 x 2 patches before the projector, the rows those of the merged grid
+//  in: q; img; w, h; out (out) — gx gy + gy - 1 rows (gx x gy the patch grid, merged with a merger)
 // out: see qml_vision_vit_encode
 //------------------------------------------------------------
 qml_status_t encode_pixtral(qml_vision_vit * q, const float * img, uint32_t w, uint32_t h, float * out)
 {
-    const uint32_t P = q->P, D = q->D, F = q->F, kpad = q->kpad;
-    if (!w || !h || w % P || h % P)
-        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_INVALID_ARG), "vision: image %u x %u (sides multiples of %u)", w, h, P);
-    const uint32_t nx = w / P, ny = h / P, T = nx * ny, M = q->mm0.rows, E = q->E;
+    const uint32_t P = q->P, D = q->D, F = q->F, kpad = q->kpad, mg = q->merge;
+    if (!w || !h || w % (P * mg) || h % (P * mg))
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_INVALID_ARG), "vision: image %u x %u (sides multiples of %u)", w, h, P * mg);
+    const uint32_t nx = w / P, ny = h / P, T = nx * ny, M = q->mm0.rows, E = q->E, gx = nx / mg, gy = ny / mg, R = gx * gy;
     if (T > q->max_T)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_INVALID_ARG), "vision: image %u x %u over %u patches", w, h, q->max_T);
     std::vector<__half> px(QML_CAST(size_t, T) * kpad, __float2half(0.0f));
@@ -2332,19 +2453,28 @@ qml_status_t encode_pixtral(qml_vision_vit * q, const float * img, uint32_t w, u
                 ok = norm(q->t, q->layers[l + 1].ln1);
         }
     }
-    // the last block's feed-forward into the stream, the stream as f16, the projector
-    if (ok)
+    // the last block's feed-forward into the stream, the stream as f16 (with a merger: normed, its 2 x 2 patches merged), the projector
+    if (ok && mg == 2)
     {
-        ok = qml_tensor_add_rmsnorm(q->res, D, q->t, D, T, D, nullptr, q->eps, nullptr, D, QML_TENSOR_T_F32, st) == QML_TENSOR_OK &&
-             qml_tensor_bias_half(q->res, T, D, nullptr, 0, q->xh, st) == QML_TENSOR_OK &&
-             qml_tensor_gemm_run(q->p_mm0, q->xh, D, q->mm0.p, q->t, M, T, st) == QML_TENSOR_OK &&
-             qml_tensor_bias_half(q->t, T, M, QML_PTR_CAST(const float *, q->mm0_b.p), 1, q->fh, st) == QML_TENSOR_OK &&
-             qml_tensor_gemm_run(q->p_mm2, q->fh, M, q->mm2.p, q->outd, E, T, st) == QML_TENSOR_OK;
+        ok = norm(q->t, q->mrg_w);
+        if (ok)
+        {
+            merge_rows_k<<<R, 256, 0, st>>>(q->xh, nx, D, q->qkvh);
+            ok = cudaGetLastError() == cudaSuccess && qml_tensor_gemm_run(q->p_mrg, q->qkvh, 4 * D, q->mrg.p, q->t, D, R, st) == QML_TENSOR_OK &&
+                 qml_tensor_bias_half(q->t, R, D, nullptr, 0, q->xh, st) == QML_TENSOR_OK;
+        }
     }
-    std::vector<float> o(QML_CAST(size_t, T) * E), brk(E);
+    else if (ok)
+        ok = qml_tensor_add_rmsnorm(q->res, D, q->t, D, T, D, nullptr, q->eps, nullptr, D, QML_TENSOR_T_F32, st) == QML_TENSOR_OK &&
+             qml_tensor_bias_half(q->res, T, D, nullptr, 0, q->xh, st) == QML_TENSOR_OK;
+    ok = ok && qml_tensor_gemm_run(q->p_mm0, q->xh, D, q->mm0.p, q->t, M, R, st) == QML_TENSOR_OK &&
+         qml_tensor_bias_half(q->t, R, M, QML_PTR_CAST(const float *, q->mm0_b.p), 1, q->fh, st) == QML_TENSOR_OK &&
+         qml_tensor_gemm_run(q->p_mm2, q->fh, M, q->mm2.p, q->outd, E, R, st) == QML_TENSOR_OK;
+    std::vector<float> o(QML_CAST(size_t, R) * E), brk(E);
     if (ok)
     {
-        bias_rows_k<<<QML_CAST(uint32_t, std::min<uint64_t>((QML_CAST(uint64_t, T) * E + 255) / 256, 65535)), 256, 0, st>>>(q->outd, T, E, QML_PTR_CAST(const float *, q->mm2_b.p));
+        if (q->mm2_b.p)
+            bias_rows_k<<<QML_CAST(uint32_t, std::min<uint64_t>((QML_CAST(uint64_t, R) * E + 255) / 256, 65535)), 256, 0, st>>>(q->outd, R, E, QML_PTR_CAST(const float *, q->mm2_b.p));
         ok = cudaGetLastError() == cudaSuccess && cudaMemcpyAsync(o.data(), q->outd, o.size() * 4, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
              cudaMemcpyAsync(brk.data(), q->brk.p, QML_CAST(size_t, E) * 4, cudaMemcpyDeviceToHost, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess;
     }
@@ -2353,11 +2483,11 @@ qml_status_t encode_pixtral(qml_vision_vit * q, const float * img, uint32_t w, u
         cudaGetLastError();
         return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "vision (pixtral): a kernel failed");
     }
-    for (uint32_t y = 0; y < ny; y++)
+    for (uint32_t y = 0; y < gy; y++)
     {
-        memcpy(out, &o[QML_CAST(size_t, y) * nx * E], QML_CAST(size_t, nx) * E * 4);
-        out += QML_CAST(size_t, nx) * E;
-        if (y + 1 < ny)
+        memcpy(out, &o[QML_CAST(size_t, y) * gx * E], QML_CAST(size_t, gx) * E * 4);
+        out += QML_CAST(size_t, gx) * E;
+        if (y + 1 < gy)
             memcpy(out, brk.data(), QML_CAST(size_t, E) * 4), out += E;
     }
     return QML_OK;

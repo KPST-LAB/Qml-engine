@@ -87,7 +87,8 @@ struct qml_tool_policy_t
     bool                         enforce = false;       // false: gateway off (compatibility)
     bool                         require_token = true;  // tool results must carry a capability token id
     uint32_t                     per_turn = 8;          // calls returned in one answer
-    uint32_t                     per_session = 64;      // calls in a session (this server's life)
+    uint32_t                     per_session = 256;     // calls in a chat session (this server's life); a web UI chat with search
+                                                        // and pictures passed 64 in a day
     int                          default_risk = 1;
     uint32_t                     token_ttl_s = 3600;
     std::vector<qml_tool_rule_t> rules;

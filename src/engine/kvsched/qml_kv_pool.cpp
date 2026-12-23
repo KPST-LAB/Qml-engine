@@ -191,6 +191,39 @@ struct qml_kv_pool
 };
 
 //------------------------------------------------------------
+//Func : chunks_commit
+//device memory behind the pool's new chunks where cuMemCreate alone takes none (WSL2: it is taken when a chunk is first
+//mapped; the --expert-host cache, sized after the pool, then took it, and a later slot's first rows had no memory): every
+//chunk mapped once at the staging range. Nothing to do where the free memory already fell by the chunks (native Linux)
+//  in: kp — pool (CUDA), its chunks just created; free0 — the device's free bytes before them
+// out: none (a chunk without memory: pool_reserve reports it)
+//------------------------------------------------------------
+static void chunks_commit(const qml_kv_pool * kp, size_t free0)
+{
+    size_t free1 = 0, total = 0;
+    const uint64_t bytes = kp->handles.size() * kp->chunk;
+    if (!kp->scratch || !bytes || cuMemGetInfo(&free1, &total) != CUDA_SUCCESS || (free0 > free1 && free0 - free1 >= bytes / 2))
+        return;
+    CUmemAccessDesc rw;
+    memset(&rw, 0, sizeof rw);
+    rw.location.type = CU_MEM_LOCATION_TYPE_DEVICE, rw.location.id = kp->p.device, rw.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    const CUdeviceptr a = QML_CAST(CUdeviceptr, kp->scratch);
+    size_t n = 0;
+    for (CUmemGenericAllocationHandle h : kp->handles)
+    {
+        if (cuMemMap(a, kp->chunk, 0, h, 0) != CUDA_SUCCESS)
+            break;
+        const CUresult r = cuMemSetAccess(a, kp->chunk, &rw, 1);
+        cuMemUnmap(a, kp->chunk);
+        if (r != CUDA_SUCCESS)
+            break;
+        n++;
+    }
+    qml_log(n < kp->handles.size() ? QML_LOG_WARN : QML_LOG_INFO, "kv_pool", "device memory taken for %zu of %zu chunks by mapping each once", n,
+            kp->handles.size());
+}
+
+//------------------------------------------------------------
 //Func : qml_kv_pool_create
 //reserves the slot spans and creates the physical chunks
 //  in: g — KV geometry
@@ -215,13 +248,16 @@ extern "C" qml_status_t qml_kv_pool_create(const qml_qkvf_geometry_t * g, const 
         const uint64_t hkv_swa = g->n_head_kv_swa ? g->n_head_kv_swa : g->n_head_kv;
         const uint64_t rks = g->head_dim_k_swa ? kv_row_bytes(g->dtype_k, hkv_swa * g->head_dim_k_swa) : kp->row_k;
         const uint64_t rvs = g->head_dim_k_swa ? kv_row_bytes(g->dtype_v, hkv_swa * g->head_dim_v_swa) : kp->row_v;
+        // bytes past K and V in each layer's part of the row (Mistral 5's indexer key, qml_kv_layer_t.idx_bytes): layers of one width
+        const uint64_t kv = kp->row_k + kp->row_v, lb = g->n_layer && !g->head_dim_k_swa ? g->bytes_per_token / g->n_layer : 0;
+        const uint64_t more = lb > kv && lb * g->n_layer == g->bytes_per_token ? lb - kv : 0;
         uint64_t off = 0;
         for (uint32_t l = 0; l < g->n_layer; l++)
         {
             const bool swa = g->head_dim_k_swa && g->n_swa && g->swa_pattern && l % g->swa_pattern != QML_CAST(uint32_t, g->swa_pattern) - 1;
             kp->k_off.push_back(off);
             kp->v_off.push_back(g->v_in_k ? off : off + (swa ? rks : kp->row_k));
-            off += swa ? rks + rvs : kp->row_k + kp->row_v;
+            off += swa ? rks + rvs : kv + more;
         }
         if (g->head_dim_k_swa && off != g->bytes_per_token)
         {
@@ -343,6 +379,9 @@ extern "C" qml_status_t qml_kv_pool_create(const qml_qkvf_geometry_t * g, const 
         }
     }
     kp->dirty.assign(n_chunks, 1);                 // fresh physical memory: treat as foreign data
+    size_t free0 = 0, total = 0;                   // the device's free memory before the chunks (chunks_commit)
+    if (kp->cuda && cuMemGetInfo(&free0, &total) != CUDA_SUCCESS)
+        free0 = 0;
     for (uint32_t i = 0; i < n_chunks; i++)
     {
         if (kp->cuda)
@@ -361,6 +400,8 @@ extern "C" qml_status_t qml_kv_pool_create(const qml_qkvf_geometry_t * g, const 
     }
     if (!kp->cuda)
         std::fill(kp->dirty.begin(), kp->dirty.end(), 0);   // a new memfd reads zeros
+    else
+        chunks_commit(kp, free0);
     kp->refs.assign(kp->dirty.size(), 0);
     // pop from the back: hand out low ids first
     std::reverse(kp->free_chunks.begin(), kp->free_chunks.end());
@@ -803,6 +844,7 @@ static qml_status_t pool_reserve(qml_kv_pool_t * kp, uint32_t slot, uint32_t n_t
     if (n_tokens > kp->p.max_tokens)
         return qml_error_set(QML_ERR_INVALID_ARG, "reserve: %u tokens > max %u", n_tokens, kp->p.max_tokens);
     slot_t & sl = kp->slots[slot];
+    const uint32_t used0 = sl.used;
     sl.used = std::max(sl.used, n_tokens);
     uint64_t need = (QML_CAST(uint64_t, n_tokens) * kp->stride + kp->chunk - 1) / kp->chunk;
     if (need <= sl.chunks.size())
@@ -867,12 +909,14 @@ static qml_status_t pool_reserve(qml_kv_pool_t * kp, uint32_t slot, uint32_t n_t
             acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             acc.location.id = kp->p.device;
             acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-            access_set(kp, QML_CAST(CUdeviceptr, a0), nb, acc);            // one call for the new run
+            CUresult ar = access_set(kp, QML_CAST(CUdeviceptr, a0), nb, acc);   // one call for the new run
             bool zeroing = false;
-            for (size_t i = first; i < sl.chunks.size(); i++)
+            for (size_t i = first; i < sl.chunks.size() && ar == CUDA_SUCCESS; i++)
                 if (kp->dirty[sl.chunks[i]] || kp->p.zero_on_alloc)
                 {
-                    cuMemsetD8Async(QML_CAST(CUdeviceptr, base + i * kp->chunk), 0, kp->chunk, zstream(kp));
+                    ar = cuMemsetD8Async(QML_CAST(CUdeviceptr, base + i * kp->chunk), 0, kp->chunk, zstream(kp));
+                    if (ar != CUDA_SUCCESS)
+                        break;
                     kp->dirty[sl.chunks[i]] = 0;
                     kp->zeroed += kp->chunk;
                     zeroing = true;
@@ -882,6 +926,20 @@ static qml_status_t pool_reserve(qml_kv_pool_t * kp, uint32_t slot, uint32_t n_t
             // rows zeroed)
             if (zeroing)
                 zwait(kp);
+            if (ar != CUDA_SUCCESS)
+            {
+                // no memory behind the new chunks: the slot as before the call, so the request fails and no kernel writes there
+                for (size_t i = first; i < sl.chunks.size(); i++)
+                {
+                    cuMemUnmap(QML_CAST(CUdeviceptr, base + i * kp->chunk), kp->chunk);
+                    kp->refs[sl.chunks[i]] = 0;
+                    kp->free_chunks.push_back(sl.chunks[i]);
+                }
+                sl.chunks.resize(first);
+                sl.used = used0;
+                return qml_error_set(QML_ERR_MAKE(QML_MOD_KVSCHED, QML_E_NO_MEMORY), "kv pool: slot %u, no device memory for %zu chunks of %.1f MiB: %s",
+                                     slot, added, QML_CAST(double, kp->chunk) / 1048576.0, cu_err(ar));
+            }
         }
     }
     return st;

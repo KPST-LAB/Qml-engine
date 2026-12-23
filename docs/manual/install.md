@@ -659,7 +659,7 @@ development are left out; `qml_serve --help` lists them by kind.
 | `--store-pg SOCKET_DIR:DATABASE` | SQLite | session metadata in PostgreSQL; the payload stays under `--store` |
 | `--image-dir D` | `HF_DIR/.qml` | where the weight images of Hugging Face folders are kept |
 | `--image-dtype keep\|f16\|bf16\|q8_0` | `keep` | matrix type of the weight images; `q8_0` with a BF16 image (a converted model directory): Amazon Ergo's dense matrices as Q8_0 at load (compute capability 10; answers differ from BF16) |
-| `--vision F` | none | the model's vision file (mmproj GGUF): images go to the model as images |
+| `--vision F` | none | the model's vision file (mmproj GGUF; for Mistral 5 the model folder): images go to the model as images |
 | `--video-fps N` | `2` | with `--vision` on a Qwen3-VL vision file: frames taken per second of a video (0.1 .. 30) |
 | `--video-max-frames N` | `32` | with `--vision` on a Qwen3-VL vision file: most frames taken from a video (2 .. 768) |
 | `--image-cache-mb N` | `4096` | with `--vision`: encoder output of images and videos kept in host memory for later requests, MiB |

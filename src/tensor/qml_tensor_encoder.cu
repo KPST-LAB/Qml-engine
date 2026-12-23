@@ -10,6 +10,7 @@
 
 #include "qml/qml_platform.h"
 #include "tensor/qml_tensor.h"
+#include "tensor/qml_tensor_launch.cuh"
 #include "tensor/qml_tensor_reduce.cuh"
 
 #include <cuda_fp16.h>
@@ -81,6 +82,58 @@ __global__ void add_layernorm_k(const float * __restrict__ a, const float * __re
         if (out_h)
             out_h[r0 + i] = __float2half(v);
     }
+}
+
+constexpr uint32_t k_ln_step = 1024;       // values of a row one step of wide_layernorm_k's 256 threads covers (a float4 each)
+
+//------------------------------------------------------------
+//Func : wide_layernorm_k
+//add_layernorm_k of a alone, for rows of a multiple of 4 values on 16-byte boundaries: the same sums in the same order (the
+//same bits), the row, w and wb read and the result written 16 bytes a thread with every read in flight at once (one value at a
+//time waited for memory 48 times on a row of 12,288)
+//  in: a, d (at most 12,032, a multiple of 4), w, wb, eps; out (out)
+// out: none
+//------------------------------------------------------------
+__global__ void wide_layernorm_k(const float * __restrict__ a, uint32_t d, const float * __restrict__ w, const float * __restrict__ wb, float eps, float * out)
+{
+    constexpr uint32_t N = 12288 / k_ln_step;
+    extern __shared__ __align__(16) float sm[];
+    float * h = sm;                       // [d]
+    float * red = sm + d;                 // [blockDim.x]
+    const uint32_t t = threadIdx.x, q4 = k_ln_step / 4, n = t < d / 4 ? (d / 4 - 1 - t) / q4 + 1 : 0;   // n: this thread's float4s
+    const uint64_t r0 = QML_CAST(uint64_t, blockIdx.x) * d;
+    float4 x[N], wv[N], bv[N];
+#pragma unroll
+    for (uint32_t j = 0; j < N; j++)      // (weights: no kernel writes them)
+        if (j < n)
+            wv[j] = QML_PTR_CAST(const float4 *, w)[t + j * q4], bv[j] = QML_PTR_CAST(const float4 *, wb)[t + j * q4];
+    qml_tensor_griddep_wait();
+#pragma unroll
+    for (uint32_t j = 0; j < N; j++)
+        if (j < n)
+            x[j] = QML_PTR_CAST(const float4 *, a + r0)[t + j * q4];
+#pragma unroll
+    for (uint32_t j = 0; j < N; j++)
+        if (j < n)
+            QML_PTR_CAST(float4 *, h)[t + j * q4] = x[j];
+    __syncthreads();
+    float s = 0.0f;
+    for (uint32_t i = t; i < d; i += 256)
+        s += h[i];
+    const float mean = block_sum(s, red) / QML_CAST(float, d);
+    float q = 0.0f;
+    for (uint32_t i = t; i < d; i += 256)
+    {
+        const float c = h[i] - mean;
+        q += c * c;
+    }
+    const float inv = rsqrtf(block_sum(q, red) / QML_CAST(float, d) + eps);
+    const auto one = [&](float v, float wi, float bi) { return (v - mean) * inv * wi + bi; };
+#pragma unroll
+    for (uint32_t j = 0; j < N; j++)
+        if (j < n)
+            QML_PTR_CAST(float4 *, out + r0)[t + j * q4] = make_float4(one(x[j].x, wv[j].x, bv[j].x), one(x[j].y, wv[j].y, bv[j].y),
+                                                                      one(x[j].z, wv[j].z, bv[j].z), one(x[j].w, wv[j].w, bv[j].w));
 }
 
 //------------------------------------------------------------
@@ -248,10 +301,14 @@ qml_tensor_status_t qml_tensor_bias_half(const float * x, uint32_t rows, uint32_
 qml_tensor_status_t qml_tensor_add_layernorm(const float * a, const float * a_bias, const float * b, const float * row, uint32_t rows, uint32_t d,
                                      const float * w, const float * wb, float eps, float * out, void * out_h, cudaStream_t st)
 {
-    if (!a || !w || !wb || !out || !rows || !d || d > 12288)
+    if (!a || !w || !wb || !out || !rows || !d || d > 12032)        // (d + 256) floats in the 48 KiB a block has unasked
         return QML_TENSOR_E_ARG;
     const uint32_t th = 256;
-    add_layernorm_k<<<rows, th, (d + th) * sizeof(float), st>>>(a, a_bias, b, row, d, w, wb, eps, out, QML_PTR_CAST(__half *, out_h));
+    const auto a16 = [](const void * p) { return QML_PTR_CAST(uintptr_t, p) % 16 == 0; };
+    if (!a_bias && !b && !row && !out_h && d % 4 == 0 && a16(a) && a16(w) && a16(wb) && a16(out))
+        qml_tensor_launch(wide_layernorm_k, dim3(rows), dim3(th), (d + th) * sizeof(float), st, a, d, w, wb, eps, out);
+    else
+        add_layernorm_k<<<rows, th, (d + th) * sizeof(float), st>>>(a, a_bias, b, row, d, w, wb, eps, out, QML_PTR_CAST(__half *, out_h));
     return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
 }
 

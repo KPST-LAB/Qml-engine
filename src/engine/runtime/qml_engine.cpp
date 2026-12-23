@@ -249,6 +249,8 @@ struct req_t
     std::vector<int32_t>         mtp_drafts;     // MTP with --mtp-tokens above 1: the N tokens proposed for the next step (empty: none)
     bool                         cost_done = false; // cost: the request is in its session's record (cost_add)
     qml_identity_t               cost_id {};     // cost: a forked answer's request (its session takes the answer's usage)
+    uint32_t                     own_rows = 0;   // rows its prefill computes in all its passes (qml_batch_seq_t.own_rows); a first turn that
+                                                 // may share a prefix: the prefix's, the same for the request that writes it and its readers
     uint32_t                     pfx_stop = 0;   // the prefill stops once at this position (recurrent layers: to keep the states; a shared prefix being written)
     bool                         ephemeral = false; // qml_request_t.ephemeral: no session in the store
     bool                         raw_session = false; // qml_request_t.raw_session: raw tokens appended to a session
@@ -5134,6 +5136,8 @@ int start(qml_engine * e, req_t * q)
     }
     for (size_t k = s.n_kv; k < s.rows.size(); k++)
         q->pending.push_back(s.rows[k].token_id);
+    if (!q->own_rows)
+        q->own_rows = QML_CAST(uint32_t, q->pending.size());
     s.tail_rows = 0;                                            // the restore's tail is in this request's prefill now
     const uint32_t recomputed = q->res.n_prefill;               // history prefilled by the restore
     q->res.n_prefill += QML_CAST(uint32_t, q->pending.size());
@@ -5319,6 +5323,7 @@ void share_prefix_read(qml_engine * e, slot_t & s, int si, req_t * q)
     const uint32_t P = share_rows(e, s, &img);
     if (P < (e->p.share_min_tokens ? e->p.share_min_tokens : 1024u) || P >= s.rows.size())
         return;
+    q->own_rows = P;
     prefix_identity(e, q->share_scope, q->id.tenant_id, s.rows.data(), P, img, &q->share_id);
     // held in GPU memory: the prefix's blocks mapped into the slot read-only (no copy)
     uint32_t mapped = 0;
@@ -5926,6 +5931,7 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
                 }
             }
             sq.is_prefill = is_decode ? 0 : 1;
+            sq.own_rows = is_decode ? 0 : q->own_rows;
             sq.want_logits = (q->n_fed + n == q->pending.size() && !q->closing) ? 1 : 0;
             sq.answer_back = !q->ephemeral && sq.is_prefill && sq.want_logits ? 1 : 0;
             if (!is_decode && q->embd_n)
@@ -6887,84 +6893,6 @@ uint64_t ring_bytes_of(const qml_hparams_t & h)
 }
 
 //------------------------------------------------------------
-//Func : moe_block_bytes_of
-//GPU memory of the expert block of qml_tensor_moe_ffn for a pass of rows rows (an upper bound): the used experts' padded
-//rows (less than twice the rows and 8 per expert), their outputs, the experts converted to bf16 unless they are BF16
-//  in: m — model; rows
-// out: bytes (0: no experts)
-//------------------------------------------------------------
-uint64_t moe_block_bytes_of(const qml_model_base_t * m, uint32_t rows)
-{
-    const qml_hparams_t & h = m->hparams;
-    if (!h.n_expert)
-        return 0;
-    const uint64_t E = h.n_embd, K = std::max<uint32_t>(h.n_expert_used, 1);
-    const uint64_t F = h.n_ff_exp ? h.n_ff_exp : h.n_ff, slots = QML_CAST(uint64_t, rows) * K, R = 2 * slots + 8 * QML_CAST(uint64_t, h.n_expert);
-    uint64_t b = R * E * 2 + R * std::max(2 * F, E) * 4 + R * 4 + slots * 4;   // x, c, expert of a row, weights
-    bool bf16 = true;
-    for (uint32_t i = 0; i < m->n_tensors; i++)
-        if ((strstr(m->tensors[i].name, "_exps.") || strstr(m->tensors[i].name, ".experts.")) && m->tensors[i].dtype != QML_DTYPE_BF16)
-            bf16 = false;
-    if (!bf16)
-        b += std::min<uint64_t>(h.n_expert, slots) * 2 * F * E * 2;   // the used experts converted to bf16
-    return b;
-}
-
-//------------------------------------------------------------
-//Func : pass_bytes_of
-//GPU memory the runner takes for a prefill pass of rows rows (an upper bound, from the model's sizes): the pass buffers of
-//pf_grow, the largest layer weight converted to bf16 by qml_tensor_dense_matmul (weights other than BF16), the expert block's
-//buffers of qml_tensor_moe_ffn from 4,096 rows (the used experts' padded rows: in all less than twice the rows and 8 per expert, the experts converted to bf16
-//unless they are BF16), and 256 MiB for the attention workspace, the cuDNN plans, the GEMM plans and the input rows of the
-//dense matmuls. The runner takes them on the first long pass, after the KV pool, so the KV budget leaves them out
-//(an 8,192-row pass failed when the pool had taken what was left)
-//  in: m — model; rows — largest prefill pass
-// out: bytes
-//------------------------------------------------------------
-uint64_t pass_bytes_of(const qml_model_base_t * m, uint32_t rows)
-{
-    const qml_hparams_t & h = m->hparams;
-    const uint64_t T = (rows + 255) / 256 * 256, E = h.n_embd, K = std::max<uint32_t>(h.n_expert_used, 1);
-    const uint64_t hd = std::max({ h.head_dim_k, h.head_dim_v, h.head_dim_k_mla, h.head_dim_v_mla, h.head_dim_k_swa, h.n_lora_kv + h.n_rot });
-    const uint64_t HQD = QML_CAST(uint64_t, h.n_head) * hd, C = 2 * HQD + 2 * QML_CAST(uint64_t, std::max(h.n_head_kv, h.n_head_kv_swa)) * hd;
-    const uint64_t HkS = QML_CAST(uint64_t, h.ssm_n_group) * h.ssm_d_state, DI = h.ssm_d_inner, CH = DI + 2 * HkS;
-    uint64_t b = T * E * 4 * 4                                        // pf_h, pf_x, pf_t; shared expert pf_sh
-                 + T * std::max(C, CH) * 4 + T * std::max(HQD, DI) * 4  // pf_c, pf_o
-                 + (T + 2048) * HQD * 2 + T * HQD * 2                 // pf_qh (one cuDNN piece more), pf_gate
-                 + T * K * 8 + T * std::max<uint32_t>(h.n_expert, 1) * 4 + T * 32;
-    if (DI)
-        b += T * (CH + 2 * HkS + DI + 4 * QML_CAST(uint64_t, h.ssm_dt_rank)) * 4;   // recurrent layers
-    bool g4x = false;                                                 // Gemma 4: a dense FFN beside the experts
-    for (uint32_t i = 0; i < m->n_tensors && !g4x; i++)
-        g4x = strstr(m->tensors[i].name, "pre_ffw_norm_2") != nullptr;
-    if (!h.n_expert || h.n_layer_dense_lead || g4x)
-        b += T * QML_CAST(uint64_t, h.n_ff) * 8;                               // dense FFN gate and up rows
-    if (g4x)
-        b += T * E * 8;                                               // its expert rows and expert sum (pf_g4)
-    if (h.n_embd_per_layer)
-        b += T * QML_CAST(uint64_t, h.n_layer) * h.n_embd_per_layer * 8;       // per-layer embeddings (Gemma 4 E2B / E4B): pf_ple, pf_ple_e
-    uint64_t wb = 0;
-    for (uint32_t i = 0; i < m->n_tensors; i++)
-    {
-        const qml_tensor_desc_t & t = m->tensors[i];
-        // (not the n-gram tables of a per-layer embedding: rows are looked up, never converted; GGUF qwen4exp puts them on a layer)
-        if (t.n_dims == 2 && t.layer >= 0 && t.dtype != QML_DTYPE_BF16 && t.dtype != QML_DTYPE_F32 && t.role != QML_ROLE_PLE_TABLE)
-            wb = std::max<uint64_t>(wb, QML_CAST(size_t, t.ne[0] * t.ne[1] * 2));
-    }
-    b += wb;
-    if (rows >= 4096)
-        b += moe_block_bytes_of(m, rows);
-    if (h.n_expert)
-    {
-        // the decode expert kernel's workspace of the grouped calls (calls of the pass's rows up to 2,048: per (token, expert)
-        // the int8 input row, the gate / up sums, the activations and the down output; about 300 MB for Qwen3.5-35B-A3B)
-        const uint64_t F = h.n_ff_exp ? h.n_ff_exp : h.n_ff, pairs = std::min<uint64_t>(T, 2048) * K;
-        b += pairs * (E * 6 + F * 14) + (8ull << 20);
-    }
-    return b + (256ull << 20);
-}
-
-//------------------------------------------------------------
 //Func : expert_role
 //  in: r — a tensor role
 // out: true for the expert tensors of a MoE layer (gate, up, down, gate | up), the ones --expert-host keeps in host memory
@@ -7331,7 +7259,7 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
         // pool does not leave room for them: with it the pool of a large --prefill-batch held less than one context. Qwen3-30B-A3B
         // on 8 GB, ctx 8192, passes of 8,192 rows: 7 chunks = 4,480 tokens, and a 5,455-token request ended "kv pool
         // exhausted")
-        const uint64_t pass = e->be->kind == QML_BACKEND_CUDA && !p->expert_host ? pass_bytes_of(e->model, std::max(e->p.n_batch, e->p.n_batch_prefill)) : 0;
+        const uint64_t pass = e->be->kind == QML_BACKEND_CUDA && !p->expert_host ? qml_exec_pass_bytes(e->model, qml_exec_pass_rows(e->model, p->n_gpus, std::max(e->p.n_batch, e->p.n_batch_prefill)), false) : 0;
         // the sliding-window ring of every slot: the executor takes it after the pool (exec create), so the pool must
         // leave it (Gemma 4, 16 slots, ring 2,560: 32 GiB the pool did not know of; the first long pass then found no
         // memory for its buffers)
@@ -7439,7 +7367,7 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
                 e->other_ids.size());
         // --expert-host: the device memory the runner leaves free beside the expert cache, for what it takes on the first long
         // passes: the buffers of the longest prefill pass (with the cache the expert block takes passes from 33 rows;
-        // pass_bytes_of counts it from 4,096), the weight cache and 1 GiB (cuDNN plans, attention partials, graphs). The cache
+        // qml_exec_pass_bytes counts it from 4,096), the weight cache and 1 GiB (cuDNN plans, attention partials, graphs). The cache
         // takes the rest, measured after the runner's own buffers and the sessions' states
         uint64_t xkeep = 0, xlend = 0;
         if (p->expert_host && e->be->kind == QML_BACKEND_CUDA)
@@ -7457,19 +7385,13 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
             // its delta net workspace 480 MiB, attention partials 480 MiB, grouped expert workspace 291 MiB, KV storage
             // buffers 160 MiB)
             // The runner allocates the pass buffers of `rows` rows and the block's stage first (qml_exec_create's
-            // expert_keep_rows), so only what grows past them is kept: an estimate of those buffers (pass_bytes_of) that falls
+            // expert_keep_rows), so only what grows past them is kept: an estimate of those buffers (qml_exec_pass_bytes) that falls
             // short squeezed the rest (Qwen4-35B-A3B GGUF: its multi-stream and n-gram buffers held 0.88 GiB more than
             // estimated, and a pass of 1,201 rows ran out of memory). The pass workspaces (attention partials, delta
             // net, grouped experts) are grown first too (pf_ws_grow): 1 GiB is for the rest (dense matmul plans and rows, KV
             // storage buffers, router plans): Qwen4-35B-A3B Q8_0 grew by 565 MiB over passes of 75 to 4,035 rows after the cache
             (void)stage;
             xkeep = (QML_CAST(uint64_t, p->weight_cache_mb) << 20) + (QML_CAST(uint64_t, 1024) << 20);
-            // a context longer than those rows: a pass late in a long chat attends over more entries than the runner's sizing at
-            // the pass's own length takes, its attention partials up to the runner's limit (640 MiB) besides the 1 GiB (2 x
-            // B200 Amazon Ergo, --ctx 16384, 12 users on 4 slots: passes of 542 rows found no memory for the partials and then
-            // none for a matmul plan, HTTP 500, after the cache had taken the rest)
-            if (e->p.max_ctx > rows)
-                xkeep += QML_CAST(uint64_t, 640) << 20;
             // the vision encoder is made after the runner (its weights, as the file holds them, and its plans and image rows):
             // without room left for it the open failed after the cache took the memory (Qwen4-35B-A3B Q8_0 with its mmproj,
             // RTX 4090). That room is the cache's too: its last slots of so many bytes are lent to the encoder

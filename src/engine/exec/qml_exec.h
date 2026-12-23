@@ -44,6 +44,7 @@ typedef struct
     uint8_t  answer_back;  // 1 = a session's prompt: the answer it opens may be written again in its history
                            //     form before the next turn (answer_align), so an executor whose states cannot go back keeps the
                            //     one where the answer starts (DeepSeek-V4.1); 0 = a request whose slot ends with it (ephemeral)
+    uint32_t own_rows;     // prefill: rows its request computes in all its passes together (0 = n_tokens), as qml_runner_pass_seq_t
 } qml_batch_seq_t;
 
 QML_PACK_END
@@ -221,6 +222,28 @@ QML_PACK_END
 // out: QML_OK, QML_ERR_INVALID_ARG (rows outside the slot), QML_ERR_UNSUPPORTED (KV not F16), QML_ERR_IO
 //------------------------------------------------------------
 qml_status_t qml_exec_shift_k(qml_exec_t * x, uint32_t slot, uint32_t row0, uint32_t n, int32_t delta);
+
+//------------------------------------------------------------
+//Func : qml_exec_pass_rows
+//rows one runner call takes of a prefill pass of rows rows: Mistral 5 on two GPUs runs longer passes in parts (stage_pass), and
+//the runners' pass buffers are of a part's rows
+//  in: m — model; n_gpus; rows — rows of a pass
+// out: rows of the largest part
+//------------------------------------------------------------
+uint32_t qml_exec_pass_rows(const qml_model_base_t * m, uint32_t n_gpus, uint32_t rows);
+
+//------------------------------------------------------------
+//Func : qml_exec_pass_bytes
+//GPU memory the runner takes for a prefill pass of rows rows (an upper bound, from the model's sizes): the pass buffers of
+//pf_grow, the largest layer weight converted to bf16 by qml_tensor_dense_matmul (weights other than BF16), the expert block's
+//buffers of qml_tensor_moe_ffn from 4,096 rows, or with block at any length (the used experts' padded rows: in all less than twice the rows and 8 per expert, the experts converted to bf16
+//unless they are BF16), and 256 MiB for the attention workspace, the cuDNN plans, the GEMM plans and the input rows of the
+//dense matmuls. The runner takes them on the first long pass, after the KV pool, so the KV budget leaves them out
+//(an 8,192-row pass failed when the pool had taken what was left)
+//  in: m — model; rows — largest prefill pass; block — the expert block's buffers whatever the rows (--expert-host)
+// out: bytes
+//------------------------------------------------------------
+uint64_t qml_exec_pass_bytes(const qml_model_base_t * m, uint32_t rows, bool block);
 
 //------------------------------------------------------------
 //Func : qml_exec_step_wait

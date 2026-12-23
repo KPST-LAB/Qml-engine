@@ -633,11 +633,13 @@ qml_media_spec_t media_of(qml_server * s)
         if (s->p.vision_path[0])
         {
             char e[256];
-            qml_gguf_t * g = qml_gguf_read(s->p.vision_path, e, sizeof e);
+            struct stat sb;
+            const bool dir = stat(s->p.vision_path, &sb) == 0 && S_ISDIR(sb.st_mode);   // a Mistral folder: kind pixtral
+            qml_gguf_t * g = dir ? nullptr : qml_gguf_read(s->p.vision_path, e, sizeof e);
             int64_t k = g ? qml_gguf_find_key(g, "clip.projector_type") : -1;
             if (g && k < 0)
                 k = qml_gguf_find_key(g, "clip.vision.projector_type");
-            const char * v = k >= 0 ? qml_gguf_get_val_str(g, k) : nullptr;
+            const char * v = dir ? "pixtral" : k >= 0 ? qml_gguf_get_val_str(g, k) : nullptr;
             qml_media_spec_find(v, &s->media);
             s->media.image = true;                             // a vision file takes images, with or without a spec
             qml_log(QML_LOG_INFO, "server", "media: %s (projector %s): image %s, video %s, audio %s", s->media.name.empty() ? "no spec" : s->media.name.c_str(),

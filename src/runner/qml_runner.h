@@ -122,6 +122,11 @@ typedef struct
     const int64_t *  ple_offs;
     // attention indexer (Qwen4 QSA): Q | K BF16 [(heads + 1) dim][E], f32 norms [dim]
     qml_runner_w_t   idx_qk, idx_q_norm, idx_k_norm;
+    // attention indexer (Mistral 5, with idx_k_norm; qml_runner_model_t.idx_topk): Q [heads 128][E] of the layer-normed input
+    // (idx_in_norm, its bias; f32 [E]), K [128][E] and the heads' weights [heads][E] of the input itself, the key norm's bias f32
+    // [128]; where the key is in the token row (after the V row)
+    qml_runner_w_t   idx_q_b, idx_k, idx_weights, idx_k_norm_b, idx_in_norm, idx_in_norm_b;
+    uint64_t         idx_off;
     // reasoning-effort steering (Raon-1 mini): f32 [E] as loaded; the FFN output gets it times steer_alpha, or times
     // steer_alpha_off for a sequence with think_off (used when qml_runner_model_t.steer_alpha is set), or none
     qml_runner_w_t   steer;
@@ -379,10 +384,11 @@ typedef struct
     // (qml_tensor_moe_dec_t.cache_ram). The experts go in by qml_runner_expert_put after qml_runner_create. One GPU, not with
     // expert_cpu, expert_peer or lendable slots
     uint32_t                expert_ram_slots;
-    // --expert-host hybrid, experts larger than the host budget and the GPU together: 1 = the MoE layers' gate_exps / up_exps /
+    // --expert-host hybrid, experts larger than the host budget and the GPU together: above 0 = the MoE layers' gate_exps / up_exps /
     // down_exps data are host addresses in the model file's mapping (pageable; the device never reads them). The device cache
     // (more slots than n_expert) gets every expert a call uses: after the cache step the host reads the listed experts from
-    // the file into a pinned stage and the copy takes them from there (qml_tensor_moe_dec_t.cache_fetch). Prefill passes run
+    // the file into a pinned stage and the copy takes them from there (qml_tensor_moe_dec_t.cache_fetch); the
+    // stage keeps this many experts (a layer's at least), the ones used last. Prefill passes run
     // their experts on the decode kernel's pieces. One GPU, not with expert_cpu, expert_peer or the GPU / RAM tiers
     uint32_t                expert_file;
     // Mistral 5 (layers of mix kind wide): the residual's streams (0: none), the final read's factors f32 [wide_n], the gated
@@ -392,6 +398,9 @@ typedef struct
     uint32_t                gdp_steps;
     float                   act_clamp;
     float                   gdp_floor;
+    // Mistral 5's sparse attention: KV rows a query attends to (qml_tensor_idx_topk), the ones its layer's indexer scores highest
+    // once it has more (0: every row); every attention layer then stores its key with each token
+    uint32_t                idx_topk;
     // Nemotron-H (layers of attn kind mamba2): each Mamba2 head's channels (rec.Hv heads, rec.Hk groups of rec.S state channels;
     // the x part of the conv is rec.Hv * mamba_p channels), 0: none
     uint32_t                mamba_p;
@@ -519,6 +528,8 @@ typedef struct
     uint32_t gen;                      // 1: on the generation layers (qml_runner_model_t.layers_gen; every sequence of the pass alike):
                                        //    a denoise pass of image generation; its KV rows are written as usual
     uint32_t think_off;                // 1: a request with thinking off (steering factor steer_alpha_off)
+    uint32_t own_rows;                 // rows its request computes in all its passes together (0: this pass's n_tokens): with batch
+                                       //    invariance they choose the attention kernel, not the rows a pass has room for
 } qml_runner_pass_seq_t;
 
 //------------------------------------------------------------

@@ -225,14 +225,15 @@ __device__ inline rows_t block_rows(const atab_t & tab, uint32_t bt, uint32_t G,
 //tiles below klo (no row sees them) are not loaded, keys no row sees are zero-filled. NS: K/V tile stages in shared memory
 //(2: the next tile loads while this one computes; 1: load, then compute, for a device whose shared memory per block holds
 //no second tile, RTX 4090 with D 512) — the same arithmetic in the same order either way
-//  in: p, Qs, Ks, Vs, kbase, vbase, pos_last, klo — the tile's lowest visible key, rpos, rlo — the rows' visible keys,
+//SEL: one chunk, key i at the byte offset ra[i - kb]
+//  in: p, sq, Qs, Ks, Vs, kbase, vbase, pos_last, klo — the tile's lowest visible key, rpos, rlo — the rows' visible keys,
 //      ls2, kb, ke, lane, wp, tid; m, l, acc (out)
 // out: none (ends with every async copy waited and the block synchronized)
 //------------------------------------------------------------
-template <int D, int CW, int DV = D, int NS = 2>
-__device__ inline void split_partial(const qml_attention_t & p, const __half * Qs, __half * Ks, __half * Vs, const char * kbase, const char * vbase,
+template <int D, int CW, int DV = D, int NS = 2, bool SEL = false>
+__device__ inline void split_partial(const qml_attention_t & p, uint32_t sq, const __half * Qs, __half * Ks, __half * Vs, const char * kbase, const char * vbase,
                                      uint64_t slot, uint32_t pos_last, uint32_t klo, const int rpos[2], const int rlo[2], float ls2, uint32_t kb, uint32_t ke,
-                                     int lane, int wp, int tid, float m[2], float l[2], float acc[][4])
+                                     int lane, int wp, int tid, float m[2], float l[2], float acc[][4], const uint64_t * ra = nullptr)
 {
     constexpr int LD = D + 8, ND = DV / 8, NDW = ND / CW;  // CW warps share 16 rows, each NDW 8-column output tiles
     constexpr bool VK = DV != D;                           // V = the first DV values of the K row (MLA): the K tile serves both
@@ -247,7 +248,7 @@ __device__ inline void split_partial(const qml_attention_t & p, const __half * Q
             const int r = e / (D / 8), c = (e % (D / 8)) * 8;
             const uint32_t key = key0 + r;
             const bool ok = key <= pos_last && key >= klo;
-            const uint64_t at = ok ? kv_at(p, slot, key) : 0;
+            const uint64_t at = !ok ? 0 : SEL ? ra[key - kb] : kv_at(p, slot, key);
             cp_async16(Ks + (s * KT + r) * LD + c, kbase + at + c * 2, ok ? 16 : 0);
             if (!VK)
                 cp_async16(Vs + (s * KT + r) * LD + c, vbase + at + c * 2, ok ? 16 : 0);
@@ -407,10 +408,12 @@ __device__ inline void split_partial(const qml_attention_t & p, const __half * Q
 //Func : fattn_k
 //IN_BLOCK: one block per (row tile, KV head) walks every split and merges in shared memory, writes the output.
 //otherwise: one block per (row tile, KV head, split) writes the split's (m, l, acc) per row to the workspace.
+//SEL: a block per (row tile, KV head, chunk of 64 keys; the chosen rows' with qml_attention_t.sel), the chunk's record
+//(combine_sel_k merges chunks, then splits)
 //  in: p — call; tab; ls2 — scale x log2(e); n_split — splits per tile in the workspace layout; ws — partials
 // out: none
 //------------------------------------------------------------
-template <int D, bool IN_BLOCK, int RW, int NW, int DV = D, int NS = 2>
+template <int D, bool IN_BLOCK, int RW, int NW, int DV = D, int NS = 2, bool SEL = false>
 __global__ void __launch_bounds__(NW * 32) fattn_k(const qml_attention_t p, const atab_t tab, float ls2, uint32_t n_split, float * ws)
 {
     qml_tensor_griddep_wait();
@@ -425,8 +428,9 @@ __global__ void __launch_bounds__(NW * 32) fattn_k(const qml_attention_t p, cons
     const uint32_t G = p.HQ / p.HKV, kvh = blockIdx.y;
     const rows_t rw = block_rows(tab, blockIdx.x, G, RW);
     const uint32_t z = IN_BLOCK ? 0 : blockIdx.z;
+    constexpr uint32_t UNIT = SEL ? CK : SPLIT;                            // keys of a block
     const uint32_t klo = key_lo(p, pos0_of(tab, rw.sq) + rw.i0);           // the tile's first row sees the lowest keys
-    if (!IN_BLOCK && (z * SPLIT > rw.pos_last || (z + 1) * SPLIT <= klo))
+    if (!IN_BLOCK && (z * UNIT > rw.pos_last || (z + 1) * UNIT <= klo))
         return;                                                            // no row of the tile sees a key of this split
     const uint64_t slot = slot_of(tab, rw.sq);
     const char * kbase = QML_PTR_CAST(const char *, p.pool) + p.k_off + QML_CAST(uint64_t, kvh) * D * 2;
@@ -440,6 +444,14 @@ __global__ void __launch_bounds__(NW * 32) fattn_k(const qml_attention_t p, cons
         cp_async16(Qs + r * LD + c, QML_PTR_CAST(const __half *, p.q) + (tok * p.HQ + kvh * G + r % G) * D + c, ok ? 16 : 0);
     }
     asm volatile("cp.async.commit_group;\n" ::);
+    __shared__ uint64_t ra[SEL ? CK : 1];                                  // the keys' byte offsets
+    if (SEL)
+    {
+        const uint32_t key = z * UNIT + tid;
+        if (tid < CK)
+            ra[tid] = key <= rw.pos_last ? kv_at(p, slot, p.sel ? p.sel[QML_CAST(uint64_t, rw.sq) * p.n_sel + key] : key) : 0;
+        __syncthreads();
+    }
     int rpos[2], rlo[2];
     for (int h = 0; h < 2; h++)
     {
@@ -450,8 +462,8 @@ __global__ void __launch_bounds__(NW * 32) fattn_k(const qml_attention_t p, cons
     float m[2], l[2], acc[NDW][4];
     if (!IN_BLOCK)
     {
-        const uint32_t kb = z * SPLIT, ke = min(QML_CAST(uint32_t, z + 1) * SPLIT, (rw.pos_last + KT) / KT * KT);
-        split_partial<D, CW, DV, NS>(p, Qs, Ks, Vs, kbase, vbase, slot, rw.pos_last, klo, rpos, rlo, ls2, kb, ke, lane, wp, tid, m, l, acc);
+        const uint32_t kb = z * UNIT, ke = min(QML_CAST(uint32_t, z + 1) * UNIT, (rw.pos_last + KT) / KT * KT);
+        split_partial<D, CW, DV, NS, SEL>(p, rw.sq, Qs, Ks, Vs, kbase, vbase, slot, rw.pos_last, klo, rpos, rlo, ls2, kb, ke, lane, wp, tid, m, l, acc, ra);
         float * base = ws + (((QML_CAST(uint64_t, blockIdx.x) * p.HKV + kvh) * n_split + z) * RW) * (DV + 2);
         for (int h = 0; h < 2; h++)
         {
@@ -482,7 +494,7 @@ __global__ void __launch_bounds__(NW * 32) fattn_k(const qml_attention_t p, cons
     const uint32_t kend = (rw.pos_last + KT) / KT * KT;
     for (uint32_t kb = klo / SPLIT * SPLIT; kb < kend; kb += SPLIT)
     {
-        split_partial<D, CW, DV, NS>(p, Qs, Ks, Vs, kbase, vbase, slot, rw.pos_last, klo, rpos, rlo, ls2, kb, min(kb + SPLIT, kend), lane, wp, tid, m, l, acc);
+        split_partial<D, CW, DV, NS>(p, rw.sq, Qs, Ks, Vs, kbase, vbase, slot, rw.pos_last, klo, rpos, rlo, ls2, kb, min(kb + SPLIT, kend), lane, wp, tid, m, l, acc);
         for (int h = 0; h < 2; h++)
         {
             if (rpos[h] < QML_CAST(int, kb) || QML_CAST(int, kb + SPLIT) - 1 < rlo[h])
@@ -677,6 +689,100 @@ __global__ void __launch_bounds__(D) combine_k(const qml_attention_t p, const at
             p.out_d[at / 32] = d, p.out_s[at / 32] = sum;
     }
     QML_ATTENTION_STAMPC(7);
+}
+
+constexpr uint32_t k_sel_max = 8192;       // keys of a query row combine_sel_k takes
+
+//------------------------------------------------------------
+//Func : combine_sel_k
+//combine_k for one-token rows whose blocks were chunks of 64 keys (fattn_k's SEL): a split's four chunks merged in order as
+//split_partial's fold does (the first one copied), then the splits as combine_k does: the bits of split blocks. One block of D
+//threads per (token, query head), thread = column
+//  in: p; n_chunk — chunks a token in the workspace; dev — device [n][2]: slot, last key; ws
+// out: none
+//------------------------------------------------------------
+template <int D, int RW>
+__global__ void __launch_bounds__(D) combine_sel_k(const qml_attention_t p, const uint32_t * dev, uint32_t n_chunk, const float * ws)
+{
+    qml_tensor_griddep_wait();
+    constexpr uint32_t CS = SPLIT / CK, NC = k_sel_max / CK, NZ = NC / CS, ZB = 32;
+    __shared__ float fm[NC], fl[NC], fa[NC], fb[NC], sm[NZ], sa[NZ], sb[NZ], sL;
+    const uint32_t G = p.HQ / p.HKV, tid = threadIdx.x;
+    const uint32_t kvh = blockIdx.x % p.HKV, r = (blockIdx.x / p.HKV) % RW;
+    const uint64_t tok = blockIdx.x / p.HKV / RW;
+    if (r >= G)
+        return;
+    const uint32_t nc = dev[2 * tok + 1] / CK + 1, nz = (nc + CS - 1) / CS, head = kvh * G + r;
+    const float * rec = ws + ((tok * p.HKV + kvh) * n_chunk * RW + r) * (D + 2);
+    const uint64_t zs = QML_CAST(uint64_t, RW) * (D + 2);        // stride between chunks
+    float v[ZB];
+    const auto load = [&](uint32_t c0) {
+#pragma unroll
+        for (uint32_t j = 0; j < ZB; j++)
+            if (c0 + j < nc)
+                v[j] = rec[(c0 + j) * zs + 2 + tid];
+    };
+    load(0);
+    if (tid < nc)
+        fm[tid] = rec[tid * zs], fl[tid] = rec[tid * zs + 1];
+    __syncthreads();
+    // the factors of every merge: they depend on the maxima alone, a running maximum on no order
+    if (tid < nc)
+    {
+        const uint32_t j = tid % CS, c0 = tid - j;
+        if (j)
+        {
+            float M = fm[c0];
+            for (uint32_t i = 1; i < j; i++)
+                M = fmaxf(M, fm[c0 + i]);
+            merge_scale(M, fm[tid], fa[tid], fb[tid]);
+        }
+    }
+    if (tid < nz)
+    {
+        float M = fm[tid * CS];
+        for (uint32_t c = tid * CS + 1; c < min(tid * CS + CS, nc); c++)
+            M = fmaxf(M, fm[c]);
+        sm[tid] = M;
+    }
+    __syncthreads();
+    if (tid < nz)
+    {
+        float M = -INFINITY;
+        for (uint32_t z = 0; z < tid; z++)
+            M = fmaxf(M, sm[z]);
+        merge_scale(M, sm[tid], sa[tid], sb[tid]);
+    }
+    __syncthreads();
+    float A = 0.f, S = 0.f;
+    const auto add = [&](float & T, float & R, uint32_t c, float x) {     // chunk c's value into the split's (R), a split's last into the total
+        R = c % CS ? merge1(R, x, fa[c], fb[c]) : x;
+        if (c % CS == CS - 1 || c == nc - 1)
+            T = merge1(T, R, sa[c / CS], sb[c / CS]);
+    };
+    if (tid == 0)
+    {
+        float L = 0.f, R = 0.f;
+        for (uint32_t c = 0; c < nc; c++)
+            add(L, R, c, fl[c]);
+        sL = L;
+    }
+    for (uint32_t c0 = 0; c0 < nc; c0 += ZB)
+    {
+        if (c0)
+            load(c0);
+#pragma unroll
+        for (uint32_t j = 0; j < ZB; j++)
+            if (c0 + j < nc)
+                add(A, S, c0 + j, v[j]);
+    }
+    __syncthreads();
+    const __half * gt = p.gate ? QML_PTR_CAST(const __half *, p.gate) + (tok * p.HQ + head) * D : nullptr;
+    const float o = finish1(A, __frcp_rn(sL), gt ? __half2float(gt[tid]) : NAN);
+    if (p.out_f32)
+        (QML_PTR_CAST(float *, p.out))[(tok * p.HQ + head) * D + tid] = o;
+    else
+        (QML_PTR_CAST(__nv_bfloat16 *, p.out))[(tok * p.HQ + head) * D + tid] = __float2bfloat16_rn(o);
 }
 
 //------------------------------------------------------------
@@ -1545,7 +1651,7 @@ size_t qml_attention_dev_ws_bytes(const qml_attention_t * p, uint32_t n_seqs, ui
 {
     if (!p || !n_seqs || !max_rows || !shape_ok(p))
         return 0;
-    const uint64_t n_split = (max_rows - 1) / SPLIT + 1;
+    const uint64_t n_split = (max_rows - 1) / (p->n_sel ? CK : SPLIT) + 1;   // chosen rows: a block a chunk
     return QML_CAST(size_t, QML_CAST(uint64_t, n_seqs) * p->HKV * n_split * dec_rows(p) * ((p->Dv ? p->Dv : p->D) + 2) * 4);
 }
 
@@ -1587,6 +1693,23 @@ qml_tensor_status_t qml_attention_run_dev(const qml_attention_t * p, uint32_t n_
     const float ls2 = p->scale * 1.4426950408889634f;
     const char * way = qml_env_get(QML_ENV_NK_ATTN_DEC);
     float * recs = QML_PTR_CAST(float *, ws);
+    // 16-row tiles with a block a chunk of 64 keys, the same bits as a block a split: chosen KV rows (Mistral 5), their keys through
+    // the table (B200, 2,048 of 4,400 rows, one query row: 33.5 -> 7.0 us), and few query rows of a call whose workspace holds the
+    // chunks' records
+    const uint64_t chunk_recs = QML_CAST(uint64_t, n_seqs) * p->HKV * ((max_rows - 1) / CK + 1);
+    if (p->sel || (p->D == 256 && p->HQ / p->HKV > 8 && p->HQ / p->HKV <= 16 && !p->window && !p->ring && !p->sinks && !p->out_q &&
+                   max_rows <= k_sel_max && chunk_recs <= 512 && ws_bytes >= chunk_recs * 16 * (256 + 2) * 4 && !(way && !strcmp(way, "split"))))
+    {
+        if (max_rows > k_sel_max || p->out_q || p->D != 256 || p->HQ / p->HKV <= 8 || p->HQ / p->HKV > 16 || p->window || p->ring || p->sinks || (p->sel && max_rows > p->n_sel))
+            return QML_TENSOR_E_ARG;
+        const size_t sm = smem_of(256, 256, 16, false, 2);
+        if (cudaFuncSetAttribute(fattn_k<256, false, 16, 4, 256, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, sm)) != cudaSuccess)
+            return QML_TENSOR_E_CUDA;
+        const uint32_t n_chunk = (max_rows - 1) / CK + 1;
+        qml_tensor_launch(fattn_k<256, false, 16, 4, 256, 2, true>, dim3(dim3(n_seqs, p->HKV, n_chunk)), dim3(128), sm, st, *p, tab, ls2, n_chunk, recs);
+        qml_tensor_launch(combine_sel_k<256, 16>, dim3(n_seqs * 16 * p->HKV), dim3(256), 0, st, *p, dev, n_chunk, recs);
+        return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
+    }
     if (p->D == 576 || p->D == 512)
     {
         // one K / V tile stage where two do not fit the device's shared memory per block (RTX 4090), as qml_attention_run

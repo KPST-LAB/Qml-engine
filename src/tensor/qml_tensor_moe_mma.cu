@@ -13,24 +13,32 @@
 //              whose CTAs are not all resident ends later by about one CTA's time: 8 tokens x 8 slots, gate-up us per launch
 //              at 32 / 36 / 40 distinct experts 51.8 / 65.8 / 67.9, with MR 64 53.9 / 74.1 / 78.1; a stage of 32 values is
 //              slower by half). Chunks of 64 rows keep MR 64: every CTA reads the chunk's gathered rows again
+//   mmaq_k<GU> mma_k for quantized experts (block types of 32 or 256 values): whole blocks of the weight tile go through the ring
+//              as they are and are decoded in shared memory to the bf16 values of qml_tensor_dequant_bf16_experts, so the results
+//              are mma_k's on the expanded weights without writing and reading them in global memory
 //   wsum_k     a token's slots added in order (each product rounded)
 // A gathered row's results depend only on its own column: the same bits for any routing or pass size.
 // Every kernel waits first (qml_tensor_griddep_wait) and is launched by qml_tensor_launch (PDL, tensor/qml_tensor_launch.cuh).
 
 #include "qml/qml_platform.h"
 #include "tensor/qml_tensor.h"
+#include "tensor/qml_tensor_decode.cuh"
 #include "tensor/qml_tensor_launch.cuh"
 
 #include <cuda_bf16.h>
 
 #include <mutex>
 #include <new>
+#include <type_traits>
 
 namespace
 {
 // weight rows per CTA, values per stage and stages of mma_k, and of its gate-up form (rows and values per expert are multiples of k_mr)
 constexpr int k_mr = 64, k_bk = 64, k_st = 4, k_gu_mr = 32, k_gu_bk = 128, k_gu_st = 3;
 constexpr int k_max_expert = 1024, k_max_k = 32;
+// mmaq_k: weight rows of a CTA (gate and up 32 of each, down 64), values of a ring stage of the blocks as stored (whole blocks of
+// every type), values decoded and multiplied at a time, stages of the blocks and of the B rows (k_q_db values each)
+constexpr int k_q_mr = 64, k_q_bk = 256, k_q_db = 128, k_q_st = 2, k_q_bst = 3;
 constexpr int k_wsum_ahead = 8;   // slots of a token whose values wsum_k loads before their products
 // chunks an mma_k launch covers at most: a pass's worst case of chunks (rows / NP + experts) launched thousands of CTAs with
 // nothing to do; past this many chunks a CTA walks on to its next one. B200, Qwen4-35B-A3B's shape (hidden 2048, width 512,
@@ -308,6 +316,155 @@ __global__ void __launch_bounds__(128) mma_k(const uint8_t * w0, const uint8_t *
     }
 }
 
+// shared-memory bytes of a row's k_q_bk values as stored, from the 16-byte boundary at or before them; mmaq_k's for chunks of NP rows
+template <int T> constexpr int q_stride = (QML_CAST(int, fmt<T>::bb * (k_q_bk / fmt<T>::bv)) + 15 + 15) / 16 * 16;
+template <int NP, int T> constexpr int q_smem = k_q_mr * k_q_db * 2 + k_q_st * k_q_mr * q_stride<T> + k_q_bst * NP * k_q_db * 2;
+
+//------------------------------------------------------------
+//Func : q_values
+//a decoded group's 32 values as bf16 (four 16-byte pieces), each the value of qml_tensor_dequant_bf16_experts
+//  in: T; w — gdec of the group; o (out) [16]
+// out: none
+//------------------------------------------------------------
+template <int T> __device__ __forceinline__ void q_values(const gw_t & w, uint32_t * o)
+{
+    constexpr bool KM = T == QML_TENSOR_T_Q4_K || T == QML_TENSOR_T_Q5_K, KS = T == QML_TENSOR_T_Q6_K || T == QML_TENSOR_T_Q3_K;
+    const float s0 = KS ? __fmul_rn(w.a, QML_CAST(float, w.ia)) : w.a, s1 = KS ? __fmul_rn(w.a, QML_CAST(float, w.ib)) : w.a;
+#pragma unroll
+    for (int i = 0; i < 8; i++)
+    {
+        float q[4];
+        bytes_f(KM ? w.c[i] : w.c[i] ^ 0x80808080u, KM ? 0.0f : 128.0f, q);
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+        {
+            q[j] = __fmul_rn(i < 4 ? s0 : s1, q[j]);
+            if constexpr (KM)
+                q[j] = __fsub_rn(q[j], w.b);
+        }
+        const __nv_bfloat162 a = __floats2bfloat162_rn(q[0], q[1]), b = __floats2bfloat162_rn(q[2], q[3]);
+        o[2 * i] = *QML_PTR_CAST(const uint32_t *, &a), o[2 * i + 1] = *QML_PTR_CAST(const uint32_t *, &b);
+    }
+}
+
+//------------------------------------------------------------
+//Func : mmaq_k
+//mma_k with quantized weights of block type T. Shared memory: A (gate then up, or down: k_q_mr rows x k_q_db bf16 values) decoded
+//for the current part; k_q_st stages of the weight rows' blocks as stored; k_q_bst parts of the chunk's B rows
+//  in: as mma_k (w0, w1: gate, up; or down twice; K a multiple of k_q_bk)
+// out: none
+//------------------------------------------------------------
+template <bool GU, int NP, int T>
+__global__ void __launch_bounds__(128) mmaq_k(const uint8_t * w0, const uint8_t * w1, size_t nb1, int rows_e, int K, int tiles, const chunk_t * chunks,
+                                              const int * meta, const __nv_bfloat16 * xb, const int * tok, __nv_bfloat16 * act, float * y)
+{
+    constexpr int NA = GU ? 2 : 1, MR = k_q_mr / NA, NT = MR * 2, BK = k_q_bk, DB = k_q_db, RA = DB * 2, QB = q_stride<T>, a_b = k_q_mr * RA,
+                  st_b = k_q_mr * QB, b_0 = a_b + k_q_st * st_b, UB = QML_CAST(int, fmt<T>::bb * (BK / fmt<T>::bv));
+    qml_tensor_griddep_wait();
+    extern __shared__ __align__(128) uint8_t sm[];
+    const int nc = __ldg(meta), G = QML_CAST(int, gridDim.x) / tiles;
+    for (int c = blockIdx.x / tiles; c < nc; c += G)
+    {
+    const chunk_t ck = chunks[c];
+    const int r0 = (blockIdx.x % tiles) * MR, t = threadIdx.x, lane = t & 31, w = t >> 5, nd = K / DB;
+    auto row_of = [&](int r) { return (r < MR ? w0 : w1) + QML_CAST(size_t, ck.e * rows_e + r0 + (r < MR ? r : r - MR)) * nb1; };
+    // part i: its B rows, and with a stage's first part the stage's blocks; one cp.async group
+    auto load = [&](int i) {
+        if (i < nd && i % (BK / DB) == 0)
+        {
+            const int k = i / (BK / DB);
+            uint8_t * st = sm + a_b + k % k_q_st * st_b;
+            // the blocks as stored: whole 16-byte pieces around them (the pieces past a row's blocks are not copied)
+            for (int j = t; j < k_q_mr * (QB / 16); j += NT)
+            {
+                const int r = j / (QB / 16), p = j % (QB / 16);
+                const uint8_t * src = row_of(r) + QML_CAST(size_t, k) * UB;
+                const int off = QML_CAST(int, QML_PTR_CAST(uintptr_t, src) & 15);
+                if (p * 16 < off + UB)
+                    cp16(st + r * QB + p * 16, src - off + p * 16);
+            }
+        }
+        if (i < nd)
+            for (int j = t; j < NP * (RA / 16); j += NT)
+            {
+                const int r = j / (RA / 16), p = j % (RA / 16);
+                const __nv_bfloat16 * b = GU ? xb + QML_CAST(size_t, tok[ck.p0 + (r < ck.n ? r : 0)]) * K : xb + QML_CAST(size_t, ck.p0 + r) * K;
+                cp16(sm + b_0 + (i % k_q_bst * NP + r) * RA + ((p ^ (r & 7)) << 4), b + i * DB + p * 8);
+            }
+        cp_commit();
+    };
+    float acc0[NP / 8][4], acc1[NP / 8][4];
+#pragma unroll
+    for (int j = 0; j < NP / 8; j++)
+#pragma unroll
+        for (int q = 0; q < 4; q++)
+            acc0[j][q] = 0.0f, acc1[j][q] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < k_q_bst - 1; i++)
+        load(i);
+    const int ar = w * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, ah = lane >> 4, br = lane & 7, bh = (lane >> 3) & 1;
+    for (int i = 0; i < nd; i++)
+    {
+        cp_wait<k_q_bst - 2>();
+        __syncthreads();
+        const int kt = i / (BK / DB), h = i % (BK / DB);
+        const uint8_t * st = sm + a_b + kt % k_q_st * st_b, * sb = sm + b_0 + i % k_q_bst * NP * RA;
+        // decode: groups of 32 values, a row's groups at the 16-byte pieces' places ldmatrix reads
+#pragma unroll
+        for (int n = 0; n < k_q_mr * (DB / 32) / NT; n++)
+        {
+            const int j = t + n * NT, r = j / (DB / 32), g = j % (DB / 32), p0 = h * DB + g * 32;
+            const int off = QML_CAST(int, (QML_PTR_CAST(uintptr_t, row_of(r)) + QML_CAST(size_t, kt) * UB) & 15);
+            uint32_t o[16];
+            q_values<T>(gdec<T, false>(st + r * QB + off + p0 / QML_CAST(int, fmt<T>::bv) * QML_CAST(int, fmt<T>::bb), QML_CAST(uint32_t, p0) % fmt<T>::bv), o);
+#pragma unroll
+            for (int q = 0; q < 4; q++)
+                *QML_PTR_CAST(uint4 *, sm + r * RA + (((4 * g + q) ^ (r & 7)) << 4)) = make_uint4(o[4 * q], o[4 * q + 1], o[4 * q + 2], o[4 * q + 3]);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < DB / 16; kk++)
+        {
+            uint32_t a0[4], a1[4];
+            ldm4(sm + ar * RA + (((2 * kk + ah) ^ (ar & 7)) << 4), a0);
+            if (GU)
+                ldm4(sm + (MR + ar) * RA + (((2 * kk + ah) ^ (ar & 7)) << 4), a1);
+#pragma unroll
+            for (int j = 0; j < NP / 8; j++)
+            {
+                const int r = j * 8 + br;
+                uint32_t b[2];
+                ldm2(sb + r * RA + (((2 * kk + bh) ^ (r & 7)) << 4), b);
+                mma16816(acc0[j], a0, b);
+                if (GU)
+                    mma16816(acc1[j], a1, b);
+            }
+        }
+        __syncthreads();                                      // the stage and the decoded rows are written again
+        load(i + k_q_bst - 1);
+    }
+    cp_wait<0>();
+#pragma unroll
+    for (int j = 0; j < NP / 8; j++)
+#pragma unroll
+        for (int q = 0; q < 4; q++)
+        {
+            const int row = w * 16 + (lane >> 2) + (q >= 2 ? 8 : 0), col = 8 * j + 2 * (lane & 3) + (q & 1);
+            if (col >= ck.n)
+                continue;
+            const size_t at = QML_CAST(size_t, ck.p0 + col) * rows_e + r0 + row;
+            if (GU)
+            {
+                const float g = acc0[j][q], u = acc1[j][q];
+                act[at] = __float2bfloat16_rn(__fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, expf(-g))), u));   // as mma_k
+            }
+            else
+                y[at] = acc0[j][q];
+        }
+    __syncthreads();
+    }
+}
+
 //------------------------------------------------------------
 //Func : wsum_k
 //block (t, piece of 4 values per thread): sum[t][i] = w[t][0] y[row(t, 0)][i] + w[t][1] y[row(t, 1)][i] + ... (each product
@@ -451,6 +608,92 @@ qml_tensor_status_t launch_np(int np, const uint8_t * w0, const uint8_t * w1, si
         return launch<GU, 32, false>(w0, w1, nb1, rows_e, K, chunks_cap, chunks, meta, xb, tok, act, y, st);
     return launch<GU, 64, false>(w0, w1, nb1, rows_e, K, chunks_cap, chunks, meta, xb, tok, act, y, st);
 }
+
+//------------------------------------------------------------
+//Func : launch_q / launch_q_np
+//the mmaq_k instance of a block type and a chunk size (as launch, launch_np)
+//  in: GU; T / type; np; as launch
+// out: status
+//------------------------------------------------------------
+template <bool GU, int NP, int T>
+qml_tensor_status_t launch_q(const uint8_t * w0, const uint8_t * w1, size_t nb1, int rows_e, int K, int chunks_cap, const chunk_t * chunks, const int * meta,
+                         const __nv_bfloat16 * xb, const int * tok, __nv_bfloat16 * act, float * y, cudaStream_t st)
+{
+    constexpr int MR = GU ? k_q_mr / 2 : k_q_mr, sm = q_smem<NP, T>;
+    const bool set = qml_tensor_per_device<bool>([&] { return cudaFuncSetAttribute(mmaq_k<GU, NP, T>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm) == cudaSuccess; });
+    if (!set)
+        return QML_TENSOR_E_SPACE;
+    const int tiles = rows_e / MR;
+    chunks_cap = chunks_cap < k_grid_chunks ? chunks_cap : k_grid_chunks;
+    qml_tensor_launch(mmaq_k<GU, NP, T>, dim3(QML_CAST(unsigned, chunks_cap * tiles)), dim3(MR * 2), sm, st, w0, w1, nb1, rows_e, K, tiles, chunks, meta, xb, tok, act, y);
+    return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
+}
+template <bool GU, class... A> qml_tensor_status_t launch_q_np(int type, int np, A... a)
+{
+    auto by_np = [&](auto t) {
+        constexpr int T = decltype(t)::value;
+        return np == 16 ? launch_q<GU, 16, T>(a...) : np == 32 ? launch_q<GU, 32, T>(a...) : launch_q<GU, 64, T>(a...);
+    };
+    switch (type)
+    {
+    case QML_TENSOR_T_Q4_K: return by_np(std::integral_constant<int, QML_TENSOR_T_Q4_K>{});
+    case QML_TENSOR_T_Q5_K: return by_np(std::integral_constant<int, QML_TENSOR_T_Q5_K>{});
+    case QML_TENSOR_T_Q6_K: return by_np(std::integral_constant<int, QML_TENSOR_T_Q6_K>{});
+    case QML_TENSOR_T_Q3_K: return by_np(std::integral_constant<int, QML_TENSOR_T_Q3_K>{});
+    case QML_TENSOR_T_Q4_0: return by_np(std::integral_constant<int, QML_TENSOR_T_Q4_0>{});
+    case QML_TENSOR_T_Q8_0: return by_np(std::integral_constant<int, QML_TENSOR_T_Q8_0>{});
+    default: return QML_TENSOR_E_ARG;
+    }
+}
+
+//------------------------------------------------------------
+//Func : q_wide
+//  in: type
+// out: true for the block types gdec reads by 16 bytes (their rows 16-byte aligned)
+//------------------------------------------------------------
+bool q_wide(int type)
+{
+    return type == QML_TENSOR_T_Q4_K || type == QML_TENSOR_T_Q5_K;
+}
+
+//------------------------------------------------------------
+//Func : q_chunk
+//the widest chunk of mmaq_k up to np rows whose shared memory the current device takes (RTX A6000, 99 KB: 32 rows for Q8_0)
+//  in: gate, down — block types; np — 16, 32 or 64
+// out: 16, 32 or 64
+//------------------------------------------------------------
+int q_chunk(int gate, int down, int np)
+{
+    const int most = qml_tensor_per_device<int>([] {
+        int dev = 0, v = 0;
+        return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess ? v : 0;
+    });
+    auto need = [](int type, int n) {
+        auto of = [&](auto t) {
+            constexpr int T = decltype(t)::value;
+            return n == 16 ? q_smem<16, T> : n == 32 ? q_smem<32, T> : q_smem<64, T>;
+        };
+        return type == QML_TENSOR_T_Q4_K   ? of(std::integral_constant<int, QML_TENSOR_T_Q4_K>{})
+               : type == QML_TENSOR_T_Q5_K ? of(std::integral_constant<int, QML_TENSOR_T_Q5_K>{})
+               : type == QML_TENSOR_T_Q6_K ? of(std::integral_constant<int, QML_TENSOR_T_Q6_K>{})
+               : type == QML_TENSOR_T_Q3_K ? of(std::integral_constant<int, QML_TENSOR_T_Q3_K>{})
+               : type == QML_TENSOR_T_Q4_0 ? of(std::integral_constant<int, QML_TENSOR_T_Q4_0>{})
+                                           : of(std::integral_constant<int, QML_TENSOR_T_Q8_0>{});
+    };
+    while (np > 16 && std::max(need(gate, np), need(down, np)) > most)
+        np /= 2;
+    return np;
+}
+
+//------------------------------------------------------------
+//Func : q_type
+//  in: type
+// out: true for the block types mmaq_k decodes
+//------------------------------------------------------------
+bool q_type(int type)
+{
+    return type == QML_TENSOR_T_Q4_K || type == QML_TENSOR_T_Q5_K || type == QML_TENSOR_T_Q6_K || type == QML_TENSOR_T_Q3_K || type == QML_TENSOR_T_Q4_0 || type == QML_TENSOR_T_Q8_0;
+}
 } // namespace
 
 //------------------------------------------------------------
@@ -484,6 +727,8 @@ void qml_tensor_moe_mma_destroy(qml_tensor_moe_mma_t * m)
 }
 int qml_tensor_moe_mma_supported(int gate_type, int up_type, int down_type, uint32_t hidden, uint32_t width)
 {
+    if (q_type(gate_type) && up_type == gate_type && q_type(down_type))
+        return hidden && width && hidden % k_q_bk == 0 && width % k_q_bk == 0;
     return gate_type == QML_TENSOR_T_BF16 && up_type == QML_TENSOR_T_BF16 && down_type == QML_TENSOR_T_BF16 && hidden && width && hidden % k_mr == 0 &&
            width % k_mr == 0;
 }
@@ -499,11 +744,16 @@ qml_tensor_status_t qml_tensor_moe_mma_ffn(qml_tensor_moe_mma_t * m, const qml_t
         (f->mix_x && (!f->mix_n || f->mix_n > 8 || !f->mix_coef || !f->mix_h || !f->mix_a)) ||
         f->k_used > k_max_k || f->n_expert > k_max_expert || f->gate_b || f->up_b || f->down_b || f->act || f->exp_gscale ||
         !qml_tensor_moe_mma_supported(f->gate_type, f->up_type, f->down_type, f->hidden, f->width) || f->up_nb1 != f->gate_nb1 ||
-        (QML_PTR_CAST(uintptr_t, f->gate) | QML_PTR_CAST(uintptr_t, f->up) | QML_PTR_CAST(uintptr_t, f->down) | f->gate_nb1 | f->down_nb1) % 16)
+        (f->gate_type == QML_TENSOR_T_BF16 &&
+         (QML_PTR_CAST(uintptr_t, f->gate) | QML_PTR_CAST(uintptr_t, f->up) | QML_PTR_CAST(uintptr_t, f->down) | f->gate_nb1 | f->down_nb1) % 16) ||
+        (f->gate_type != QML_TENSOR_T_BF16 && f->cache_slot) ||
+        // Q4_K and Q5_K blocks are read by 16 bytes
+        ((q_wide(f->gate_type) && (QML_PTR_CAST(uintptr_t, f->gate) | QML_PTR_CAST(uintptr_t, f->up) | f->gate_nb1) % 16) ||
+         (q_wide(f->down_type) && (QML_PTR_CAST(uintptr_t, f->down) | f->down_nb1) % 16)))
         return QML_TENSOR_E_ARG;
     const int E = QML_CAST(int, f->hidden), F = QML_CAST(int, f->width), NE = QML_CAST(int, f->n_expert), k = QML_CAST(int, f->k_used), T = QML_CAST(int, f->n_tokens);
     // chunk width by the mean rows per expert: a wider chunk reads each expert's weights fewer times
-    const int mean = T * k / NE, NP = mean <= 12 ? 16 : mean <= 24 ? 32 : 64;
+    const int mean = T * k / NE, np = mean <= 12 ? 16 : mean <= 24 ? 32 : 64, NP = f->gate_type == QML_TENSOR_T_BF16 ? np : q_chunk(f->gate_type, f->down_type, np);
     const int rows_cap = T * k + NE * NP, chunks_cap = (T * k + NP - 1) / NP + NE;
     auto al = [](size_t b) { return (b + 255) / 256 * 256; };
     // gidx [T k], chunks, meta, tok [rows] (the token of a gathered row), xg bf16 [T][E] (the tokens' rows), act bf16 [rows][F], y f32 [rows][E]
@@ -517,7 +767,11 @@ qml_tensor_status_t qml_tensor_moe_mma_ffn(qml_tensor_moe_mma_t * m, const qml_t
         cudaFree(m->ws);
         m->ws = nullptr, m->ws_bytes = 0;
         if (cudaMalloc(&m->ws, need) != cudaSuccess)
-            return QML_TENSOR_E_CUDA;
+        {
+            m->ws = nullptr;
+            cudaGetLastError();
+            return QML_TENSOR_E_SPACE;
+        }
         m->ws_bytes = need;
     }
     uint8_t * w = QML_PTR_CAST(uint8_t *, m->ws);
@@ -528,9 +782,21 @@ qml_tensor_status_t qml_tensor_moe_mma_ffn(qml_tensor_moe_mma_t * m, const qml_t
     // one launch: block 0 ranks the entries, blocks 1 .. T write the tokens' rows as bf16
     qml_tensor_launch(route_k, dim3(1 + QML_CAST(unsigned, T)), dim3(1024), 0, st, f->ids, f->ids_nb1, k, T, NE, NP, gidx, chunks, meta, tok, f->in, f->in_nb2,
                       (QML_PTR_CAST(uintptr_t, f->in) | f->in_nb2) % 16 == 0, E, xg);
-    qml_tensor_status_t r = launch_np<true>(NP, QML_PTR_CAST(const uint8_t *, f->gate), QML_PTR_CAST(const uint8_t *, f->up), f->gate_nb1, F, E, chunks_cap, chunks, meta, xg, tok,
+    if (f->gate_type != QML_TENSOR_T_BF16)
+    {
+        const uint8_t * down = QML_PTR_CAST(const uint8_t *, f->down);
+        qml_tensor_status_t q = launch_q_np<true>(f->gate_type, NP, QML_PTR_CAST(const uint8_t *, f->gate), QML_PTR_CAST(const uint8_t *, f->up), f->gate_nb1, F, E, chunks_cap,
+                                                  QML_CAST(const chunk_t *, chunks), QML_CAST(const int *, meta), QML_CAST(const __nv_bfloat16 *, xg), QML_CAST(const int *, tok), act,
+                                                  QML_CAST(float *, nullptr), st);
+        if (q == QML_TENSOR_OK)
+            q = launch_q_np<false>(f->down_type, NP, down, down, f->down_nb1, E, F, chunks_cap, QML_CAST(const chunk_t *, chunks), QML_CAST(const int *, meta),
+                                   QML_CAST(const __nv_bfloat16 *, act), QML_CAST(const int *, tok), QML_CAST(__nv_bfloat16 *, nullptr), y, st);
+        if (q != QML_TENSOR_OK)
+            return q;
+    }
+    qml_tensor_status_t r = f->gate_type != QML_TENSOR_T_BF16 ? QML_TENSOR_OK : launch_np<true>(NP, QML_PTR_CAST(const uint8_t *, f->gate), QML_PTR_CAST(const uint8_t *, f->up), f->gate_nb1, F, E, chunks_cap, chunks, meta, xg, tok,
                                         act, nullptr, st);
-    if (r == QML_TENSOR_OK)
+    if (r == QML_TENSOR_OK && f->gate_type == QML_TENSOR_T_BF16)
         r = launch_np<false>(NP, QML_PTR_CAST(const uint8_t *, f->down), QML_PTR_CAST(const uint8_t *, f->down), f->down_nb1, E, F, chunks_cap, chunks, meta, act, tok, nullptr, y,
                              st);
     if (r != QML_TENSOR_OK)

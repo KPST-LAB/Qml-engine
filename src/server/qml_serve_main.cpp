@@ -171,7 +171,7 @@ const opt_t k_opts[] = {
     {"--image-model", "DIR", "none", OPER, "a video model's server: an image model folder (Qwen-Image) beside it, POST /v1/images/generations; opened at the first request", "image"},
     {"--music-model", "DIR", "none", OPER, "a video model's server: a music model folder (ACE-Step 1.5: acestep-v15-base, Qwen3-Embedding-0.6B, vae) beside it, POST /v1/audio/music (jobs); opened at the first job", "music"},
     {"--vla", "DIR", "none", EXPER, "a VLA policy of its own next to the model: a lerobot SmolVLA checkpoint with tokenizer.qmlt", "vla"},
-    {"--vision", "F", "none", OPER, "the model's vision file (mmproj GGUF; Qwen3.5, Qwen3-VL, Gemma 3): image_url images go to the model as images, not as attachments with OCR", "mmproj.gguf"},
+    {"--vision", "F", "none", OPER, "the model's vision file (mmproj GGUF; Qwen3.5, Qwen3-VL, Gemma 3), or the model folder of Mistral 5: image_url images go to the model as images, not as attachments with OCR", "mmproj.gguf"},
     {"--video-fps", "N", "2", OPER, "with --vision on a Qwen3-VL vision file: frames taken per second of a video_url video (evenly spaced over the video, at least 4; a decimal in 0.1..30)", "1"},
     {"--video-max-frames", "N", "32", OPER, "with --vision on a Qwen3-VL vision file: the most frames taken from a video_url video (2..768); two frames make one block of encoder rows", "64"},
     {"--image-cache-mb", "N", "4096", OPER, "with --vision: encoder rows of images and videos kept in host memory for the next request with the same attachment, MiB (1..1048576); the last 8 are kept whatever their size", "8192"},

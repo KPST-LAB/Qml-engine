@@ -233,8 +233,8 @@ struct qml_exec
     uint64_t                   host_budget = 0;
     // --expert-host hybrid when the experts fit neither the host budget nor it and the GPU's free memory together: they stay in
     // the model file's mapping (no arena; their data are host addresses) and the device cache gets each one from the file as a
-    // call needs it (qml_runner_model_t.expert_file)
-    bool                       expert_file = false;
+    // call needs it, through as many as the host budget holds in pinned memory (qml_runner_model_t.expert_file; 0: not used)
+    uint32_t                   expert_file = 0;
     uint32_t                   n_ban_first = 0;         // qml_exec_create's n_ban_first
     uint32_t                   n_ban_simplified = 0;    // qml_exec_create's n_ban_simplified
     uint32_t                   n_ban_other = 0;         // qml_exec_create's n_ban_other (block_char_other: the last ids of ban_ids)
@@ -1146,7 +1146,7 @@ bool dec_model_fill(qml_exec * x, std::vector<qml_runner_layer_t> & L, const qml
     m.host_arena = QML_PTR_CAST(const uint8_t *, x->harena), m.host_arena_dev = QML_PTR_CAST(const uint8_t *, x->harena_dev);
     m.host_arena_bytes = x->harena_bytes;
     m.expert_ram_slots = x->expert_ram_slots;   // --expert-host GPU / RAM tiers
-    m.expert_file = x->expert_file ? 1u : 0u;   // --expert-host hybrid: the experts in the model file
+    m.expert_file = x->expert_file;   // --expert-host hybrid: the experts in the model file
     m.kv_dtype = x->kv_dtype;
     m.window = h.n_swa, m.ring = x->ring_r, m.mscale = r.attn_factor;
     if (x->mla)
@@ -1191,6 +1191,7 @@ bool dec_model_fill(qml_exec * x, std::vector<qml_runner_layer_t> & L, const qml
         m.wide_n = QML_CAST(uint32_t, meta_num(x->m, "mistral5_streams", 0)), m.wide_out = runner_w(x, QML_ROLE_WIDE_READ, -1);
         m.gdp_steps = QML_CAST(uint32_t, meta_num(x->m, "mistral5_gdp_steps", 1)), m.act_clamp = QML_CAST(float, meta_num(x->m, "mistral5_clamp", 0));
         m.gdp_floor = QML_CAST(float, meta_num(x->m, "mistral5_gdp_decay_floor", 0)), m.moe_act = 4, m.ffn_act = 3;
+        m.idx_topk = h.idx_n_head ? h.idx_budget : 0;                              // the sparse attention's rows
     }
     if (h.n_expert_groups > 1)
         m.n_expert_groups = h.n_expert_groups, m.n_group_used = h.n_group_used;
@@ -1223,7 +1224,7 @@ bool dec_prefill_on(qml_exec * x, char * reason, size_t reason_len)
     if (x->n_gpus <= 1)
         qml_runner_set_split_wide(x->dec, 1);              // decode follows the prefill path's attention definition
     qml_log(QML_LOG_INFO, "exec", "prefill passes of every length on the runner (runner qml_runner_prefill: cuDNN attention "
-            "from 1,024 rows), decode attention in the same split-wide definition");
+            "from %s), decode attention in the same split-wide definition", x->batch_invariant ? "requests of 1,024 rows" : "1,024 rows");
     return true;
 }
 
@@ -2102,11 +2103,21 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         // cache (expert_keep_bytes) and the cache's own floor (one layer's experts: the cache serves the layers left in host
         // memory); without them the layers expert_resident put on the GPU left no room for the runner's buffers (RTX 3080,
         // Qwen3-30B-A3B Q4_K_M, --slots 1 --ctx 4096: 19 layers, 6.97 GB, then "buffers")
-        const uint64_t taken = other + x->expert_keep_bytes + cache_floor;
+        // and the prefill pass's buffers, which the runner takes before the cache, with the expert block's and its stage of one
+        // expert tensor (not counted, Cascade-3 Q4_0 on an RTX 3080 got the GPU / RAM tiers: 4.71 GiB of buffers for 512 rows,
+        // 334 slots left, the start refused)
+        uint64_t ex_stage = 0;
+        for (uint32_t i = 0; i < mb->n_tensors && x->expert_keep_rows; i++)
+            if (expert_role(mb->tensors[i].role) && mb->tensors[i].layer >= 0)
+                ex_stage = std::max<uint64_t>(ex_stage, mb->tensors[i].n_bytes);
+        const uint64_t pass = x->expert_keep_rows ? qml_exec_pass_bytes(mb, x->expert_keep_rows, true) + ex_stage : 0;
+        const uint64_t taken = other + x->expert_keep_bytes + cache_floor + pass;
         const uint64_t dev_room = fr > taken ? fr - taken : 0;
         if (exp > host_room + dev_room && x->n_gpus <= 1 && !x->expert_cpu && !x->expert_peer && !integrated && !conv_exp && mb->ops->map_tensor)
         {
-            x->expert_file = true;
+            // the budget's experts pinned (cache_floor / one layer's experts: an expert; more than all of them never)
+            const uint64_t per = std::max<uint64_t>(cache_floor / std::max<uint32_t>(h.n_expert, 1), 1);
+            x->expert_file = QML_CAST(uint32_t, std::clamp<uint64_t>(host_room / per, 1, QML_CAST(uint64_t, h.n_layer) * h.n_expert));
             qml_log(QML_LOG_INFO, "exec", "--expert-host hybrid: experts %.2f GB, host budget %.2f GB, GPU free past the other weights %.2f GB: "
                     "the experts stay in the model file, the device cache gets them from it", QML_CAST(double, exp) / 1e9,
                     QML_CAST(double, host_room) / 1e9, QML_CAST(double, dev_room) / 1e9);
@@ -2507,6 +2518,15 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
             d.wide_retain = runner_w(x, QML_ROLE_WIDE_RETAIN, li), d.latent_down = runner_w(x, QML_ROLE_LATENT_DOWN, li);
             d.latent_up = runner_w(x, QML_ROLE_LATENT_UP, li), d.latent_norm = runner_w(x, QML_ROLE_LATENT_NORM, li);
             d.shortcut_norm = runner_w(x, QML_ROLE_SHORTCUT_NORM, li);
+            if (!y.rec && h.idx_n_head)
+            {
+                // the sparse attention's indexer, its key right after the layer's V row (qml_kv_layer_t.idx_bytes)
+                d.idx_q_b = runner_w(x, QML_ROLE_IDX_Q_B, li), d.idx_k = runner_w(x, QML_ROLE_IDX_K, li);
+                d.idx_weights = runner_w(x, QML_ROLE_IDX_WEIGHTS, li), d.idx_k_norm_b = runner_w(x, QML_ROLE_IDX_K_NORM_B, li);
+                d.idx_k_norm = runner_w(x, QML_ROLE_IDX_K_NORM, li);
+                d.idx_in_norm = runner_w(x, QML_ROLE_IDX_IN_NORM, li), d.idx_in_norm_b = runner_w(x, QML_ROLE_IDX_IN_NORM_B, li);
+                d.idx_off = d.v_off + QML_CAST(uint64_t, h.n_head_kv) * h.head_dim_v * 2;
+            }
         }
         if (g4x)
         {
@@ -3028,7 +3048,9 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
 
 //------------------------------------------------------------
 //Func : dec_pass
-//a pass the runner's decode path takes: every sequence one token with its logits, at most the path's sequences
+//a pass the runner's decode path takes: every sequence one token with its logits, at most the path's sequences. With batch
+//invariance no row of a prompt: whether a prompt's last piece is one row depends on where the passes before were cut, so on
+//the requests beside it, and the prefill path's bits are not the decode step's
 //  in: x; batch
 // out: true when qml_runner_step runs it
 //------------------------------------------------------------
@@ -3037,7 +3059,7 @@ bool dec_pass(const qml_exec * x, const qml_batch_t * batch)
     if (!x->dec || batch->n_seqs > x->n_slots)
         return false;
     for (uint32_t s = 0; s < batch->n_seqs; s++)
-        if (batch->seqs[s].n_tokens != 1 || batch->seqs[s].want_logits != 1)
+        if (batch->seqs[s].n_tokens != 1 || batch->seqs[s].want_logits != 1 || (x->batch_invariant && x->pf_on && batch->seqs[s].is_prefill))
             return false;
     return true;
 }
@@ -3174,6 +3196,7 @@ static qml_status_t forward_split(qml_exec * x, const qml_batch_t * batch, float
             p.pos0 = sq.pos0 + QML_CAST(int32_t, c);
             p.tok_offset = t0;
             p.n_tokens = t1 - t0;
+            p.own_rows = sq.own_rows ? sq.own_rows : sq.n_tokens;
             p.is_prefill = p.n_tokens > 1 || !rows.empty();
             const bool last = c + p.n_tokens == sq.n_tokens;
             p.want_logits = sq.want_logits == 2 ? 2 : sq.want_logits == 1 && last ? 1 : 0;
@@ -3233,6 +3256,35 @@ static qml_status_t forward_parts(qml_exec * x, const qml_batch_t * batch, float
         }
     }
     return QML_OK;
+}
+
+//------------------------------------------------------------
+//Func : seq_has_rows
+//  in: batch; q — one of its sequences
+// out: true when input rows (an image) lie in the sequence's tokens
+//------------------------------------------------------------
+static bool seq_has_rows(const qml_batch_t * batch, const qml_batch_seq_t & q)
+{
+    for (uint32_t i = 0; i < batch->n_rows; i++)
+        if (batch->rows[i].row >= q.tok_offset && batch->rows[i].row < q.tok_offset + q.n_tokens)
+            return true;
+    return false;
+}
+
+//------------------------------------------------------------
+//Func : seq_rows_to
+//the input rows in a sequence's tokens, for a batch where these tokens start at another place
+//  in: batch; q — one of its sequences; at — its first token in the other batch; rows (out) — appended
+// out: none
+//------------------------------------------------------------
+static void seq_rows_to(const qml_batch_t * batch, const qml_batch_seq_t & q, uint32_t at, std::vector<qml_batch_rows> & rows)
+{
+    for (uint32_t i = 0; i < batch->n_rows; i++)
+        if (batch->rows[i].row >= q.tok_offset && batch->rows[i].row < q.tok_offset + q.n_tokens)
+        {
+            rows.push_back(batch->rows[i]);
+            rows.back().row = batch->rows[i].row - q.tok_offset + at;
+        }
 }
 
 //------------------------------------------------------------
@@ -3442,16 +3494,17 @@ static qml_status_t stage_step(qml_exec * x, const qml_runner_seq_t * ds, uint32
 }
 
 //------------------------------------------------------------
-//Func : stage_pass
+//Func : stage_pass_one
 //qml_serve --gpus: a prefill pass over the GPUs' runners in layer order, each call with the same arguments (GPU g > 0 takes
 //the rows of GPU g - 1 after that one's call returned); the last GPU gives the logits, hidden rows and drawn tokens, the
 //calls of the others end after their layers (their drawn-token list a copy: a call marks it). Then the last GPU's work is
 //waited for: the next call of a GPU writes the rows the GPU after it copies, and nothing else orders it after that copy
-//  in: x; tokens, ps, S, logits, hid, n_hid, tp, tk, tpp, mp, sd, out — as qml_runner_prefill_out (no input rows)
+//  in: x; tokens, ps, S, logits, rows, n_rows, hid, n_hid, tp, tk, tpp, mp, sd, out — as qml_runner_prefill_out (input rows go to
+//      GPU 0, whose first layer reads them)
 // out: QML_OK or the first failing call's status (device 0 current again)
 //------------------------------------------------------------
-static qml_status_t stage_pass(qml_exec * x, const int32_t * tokens, const qml_runner_pass_seq_t * ps, uint32_t S, float * logits,
-                               const qml_runner_hidden_t * hid, uint32_t n_hid, const float * tp, const int32_t * tk, const float * tpp,
+static qml_status_t stage_pass_one(qml_exec * x, const int32_t * tokens, const qml_runner_pass_seq_t * ps, uint32_t S, float * logits,
+                               const qml_runner_rows_t * rows, uint32_t n_rows, const qml_runner_hidden_t * hid, uint32_t n_hid, const float * tp, const int32_t * tk, const float * tpp,
                                const float * mp, const uint64_t * sd, int32_t * out)
 {
     std::vector<int32_t> part;
@@ -3467,15 +3520,219 @@ static qml_status_t stage_pass(qml_exec * x, const int32_t * tokens, const qml_r
         if (g)
         {
             void * ev = nullptr;
-            const float * rows = qml_runner_hand_out(x->stages[g - 1], 1, &ev);
-            qml_runner_hand_in(x->stages[g], rows, QML_CAST(int32_t, g - 1), ev);
+            const float * h = qml_runner_hand_out(x->stages[g - 1], 1, &ev);
+            qml_runner_hand_in(x->stages[g], h, QML_CAST(int32_t, g - 1), ev);
         }
         if (out && !last)
             part.assign(out, out + S);
-        st = qml_runner_prefill_out(x->stages[g], tokens, ps, S, logits, nullptr, 0, hid, n_hid, tp, tk, tpp, mp, sd, last ? out : out ? part.data() : nullptr);
+        st = qml_runner_prefill_out(x->stages[g], tokens, ps, S, logits, g ? nullptr : rows, g ? 0u : n_rows, hid, n_hid, tp, tk, tpp, mp, sd, last ? out : out ? part.data() : nullptr);
     }
     if (st == QML_OK && (cudaSetDevice(QML_CAST(int, x->n_gpus - 1)) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess))
         st = qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "prefill pass: the last GPU: %s", cudaGetErrorString(cudaGetLastError()));
+    cudaSetDevice(0);
+    return st;
+}
+
+// rows of a part of a prefill pass over two GPUs (stage_pass): one call of the latent MoE's grouped int8 matmuls (runner
+// k_pf_wide_moe_rows); parts end on multiples of k_stage_part_align positions, the chunk size of the chunked kernels
+static const uint32_t k_stage_part_rows = 1024, k_stage_part_align = 64;
+
+namespace
+{
+//------------------------------------------------------------
+//Func : moe_block_bytes_of
+//GPU memory of the expert block of qml_tensor_moe_ffn for a pass of rows rows (an upper bound): the used experts' padded
+//rows (less than twice the rows and 8 per expert), their outputs, the experts converted to bf16 unless they are BF16
+//  in: m — model; rows
+// out: bytes (0: no experts)
+//------------------------------------------------------------
+uint64_t moe_block_bytes_of(const qml_model_base_t * m, uint32_t rows)
+{
+    const qml_hparams_t & h = m->hparams;
+    if (!h.n_expert)
+        return 0;
+    const uint64_t E = h.n_embd, K = std::max<uint32_t>(h.n_expert_used, 1);
+    const uint64_t F = h.n_ff_exp ? h.n_ff_exp : h.n_ff, slots = QML_CAST(uint64_t, rows) * K, R = 2 * slots + 8 * QML_CAST(uint64_t, h.n_expert);
+    uint64_t b = R * E * 2 + R * std::max(2 * F, E) * 4 + R * 4 + slots * 4;   // x, c, expert of a row, weights
+    bool bf16 = true;
+    for (uint32_t i = 0; i < m->n_tensors; i++)
+        if ((strstr(m->tensors[i].name, "_exps.") || strstr(m->tensors[i].name, ".experts.")) && m->tensors[i].dtype != QML_DTYPE_BF16)
+            bf16 = false;
+    if (!bf16)
+        b += std::min<uint64_t>(h.n_expert, slots) * 2 * F * E * 2;   // the used experts converted to bf16
+    return b;
+}
+} // namespace
+
+//------------------------------------------------------------
+//Func : qml_exec_pass_bytes
+//------------------------------------------------------------
+uint64_t qml_exec_pass_bytes(const qml_model_base_t * m, uint32_t rows, bool block)
+{
+    const qml_hparams_t & h = m->hparams;
+    const uint64_t T = (rows + 255) / 256 * 256, E = h.n_embd, K = std::max<uint32_t>(h.n_expert_used, 1);
+    const uint64_t hd = std::max({ h.head_dim_k, h.head_dim_v, h.head_dim_k_mla, h.head_dim_v_mla, h.head_dim_k_swa, h.n_lora_kv + h.n_rot });
+    const uint64_t HQD = QML_CAST(uint64_t, h.n_head) * hd, C = 2 * HQD + 2 * QML_CAST(uint64_t, std::max(h.n_head_kv, h.n_head_kv_swa)) * hd;
+    const uint64_t HkS = QML_CAST(uint64_t, h.ssm_n_group) * h.ssm_d_state, DI = h.ssm_d_inner, CH = DI + 2 * HkS;
+    uint64_t b = T * E * 4 * 4                                        // pf_h, pf_x, pf_t; shared expert pf_sh
+                 + T * std::max(C, CH) * 4 + T * std::max(HQD, DI) * 4  // pf_c, pf_o
+                 + (T + 2048) * HQD * 2 + T * HQD * 2                 // pf_qh (one cuDNN piece more), pf_gate
+                 + T * K * 8 + T * std::max<uint32_t>(h.n_expert, 1) * 4 + T * 32;
+    if (DI)
+        b += T * (CH + 2 * HkS + DI + 4 * QML_CAST(uint64_t, h.ssm_dt_rank)) * 4;   // recurrent layers
+    bool g4x = false;                                                 // Gemma 4: a dense FFN beside the experts
+    for (uint32_t i = 0; i < m->n_tensors && !g4x; i++)
+        g4x = strstr(m->tensors[i].name, "pre_ffw_norm_2") != nullptr;
+    if (!h.n_expert || h.n_layer_dense_lead || g4x)
+        b += T * QML_CAST(uint64_t, h.n_ff) * 8;                               // dense FFN gate and up rows
+    if (g4x)
+        b += T * E * 8;                                               // its expert rows and expert sum (pf_g4)
+    if (h.n_embd_per_layer)
+        b += T * QML_CAST(uint64_t, h.n_layer) * h.n_embd_per_layer * 8;       // per-layer embeddings (Gemma 4 E2B / E4B): pf_ple, pf_ple_e
+    uint64_t wb = 0;
+    for (uint32_t i = 0; i < m->n_tensors; i++)
+    {
+        const qml_tensor_desc_t & t = m->tensors[i];
+        // (not the n-gram tables of a per-layer embedding: rows are looked up, never converted; GGUF qwen4exp puts them on a layer)
+        if (t.n_dims == 2 && t.layer >= 0 && t.dtype != QML_DTYPE_BF16 && t.dtype != QML_DTYPE_F32 && t.role != QML_ROLE_PLE_TABLE)
+            wb = std::max<uint64_t>(wb, QML_CAST(size_t, t.ne[0] * t.ne[1] * 2));
+    }
+    b += wb;
+    if (rows >= 4096 || block)
+        b += moe_block_bytes_of(m, rows);
+    if (h.n_expert)
+    {
+        // the decode expert kernel's workspace of the grouped calls (calls of the pass's rows up to 2,048: per (token, expert)
+        // the int8 input row, the gate / up sums, the activations and the down output; about 300 MB for Qwen3.5-35B-A3B)
+        const uint64_t F = h.n_ff_exp ? h.n_ff_exp : h.n_ff, pairs = std::min<uint64_t>(T, 2048) * K;
+        b += pairs * (E * 6 + F * 14) + (8ull << 20);
+    }
+    return b + (256ull << 20);
+}
+
+//------------------------------------------------------------
+//Func : qml_exec_pass_rows
+//------------------------------------------------------------
+uint32_t qml_exec_pass_rows(const qml_model_base_t * m, uint32_t n_gpus, uint32_t rows)
+{
+    return m && n_gpus == 2 && meta_num(m, "mistral5_streams", 0) > 0 ? std::min(rows, k_stage_part_rows) : rows;
+}
+
+//------------------------------------------------------------
+//Func : stage_pass
+//qml_serve --gpus: a prefill pass over the GPUs. With two GPUs a Mistral 5 pass of more than k_stage_part_rows rows runs in
+//parts, each as a pass of its own (a sequence's rows in several parts one after another): GPU 0 takes part c + 1 while GPU 1
+//runs part c. Other passes in one piece (stage_pass_one).
+//  in: as stage_pass_one
+// out: QML_OK or the first failing call's status (device 0 current again)
+//------------------------------------------------------------
+static qml_status_t stage_pass(qml_exec * x, const int32_t * tokens, const qml_runner_pass_seq_t * ps, uint32_t S, float * logits,
+                               const qml_runner_rows_t * rows, uint32_t n_rows, const qml_runner_hidden_t * hid, uint32_t n_hid, const float * tp, const int32_t * tk, const float * tpp,
+                               const float * mp, const uint64_t * sd, int32_t * out)
+{
+    struct part_t
+    {
+        std::vector<qml_runner_pass_seq_t> seqs;
+        std::vector<uint32_t>              from;               // the pass's sequence of each
+        uint32_t                           at = 0, rows = 0;   // its tokens in the pass
+        size_t                             lg = 0;             // rows of logits the parts before it give
+        const float *                      h = nullptr;        // GPU 0's rows and their event
+        void *                             ev = nullptr;
+    };
+    uint32_t T = 0;
+    for (uint32_t s = 0; s < S; s++)
+        T += ps[s].n_tokens;
+    if (qml_exec_pass_rows(x->m, x->n_gpus, T) == T)
+        return stage_pass_one(x, tokens, ps, S, logits, rows, n_rows, hid, n_hid, tp, tk, tpp, mp, sd, out);
+    for (uint32_t s = 0; s < S && out; s++)
+        if (ps[s].want_logits == 2)
+        {
+            std::fill(out, out + S, -2);                        // every row's logits wanted: no token drawn on the GPU (as the runner's call)
+            out = nullptr;
+        }
+    std::vector<part_t> parts(1);
+    uint32_t at = 0;
+    size_t lg = 0;
+    for (uint32_t s = 0; s < S; s++)
+        for (uint32_t done = 0; done < ps[s].n_tokens;)
+        {
+            const uint32_t left = ps[s].n_tokens - done, p0 = ps[s].pos0 + done;
+            uint32_t n = std::min(left, k_stage_part_rows - parts.back().rows);
+            if (n < left)
+                n = std::max((p0 + n) / k_stage_part_align * k_stage_part_align, p0) - p0;
+            if (!n)
+            {
+                parts.emplace_back();
+                parts.back().at = at, parts.back().lg = lg;
+                continue;
+            }
+            part_t & p = parts.back();
+            qml_runner_pass_seq_t q = ps[s];
+            q.pos0 = p0, q.n_tokens = n, q.rope_pos0 += QML_CAST(int32_t, done);
+            if (n < left && q.want_logits == 1)
+                q.want_logits = 0;
+            p.seqs.push_back(q), p.from.push_back(s), p.rows += n;
+            lg += q.want_logits == 2 ? n : q.want_logits && !(out && out[s] != -2) ? 1 : 0;   // (a token drawn on the GPU: no logits to the host)
+            done += n, at += n;
+        }
+    const uint32_t C = QML_CAST(uint32_t, parts.size());
+    qml_status_t st = QML_OK;
+    // GPU g's call for part c: the sampling arguments and drawn tokens of its sequences
+    auto run = [&](uint32_t g, uint32_t c)
+    {
+        part_t & p = parts[c];
+        const uint32_t n = QML_CAST(uint32_t, p.seqs.size());
+        std::vector<float> a(n), b(n), e(n);
+        std::vector<int32_t> k(n), o(n, -2);
+        std::vector<uint64_t> z(n);
+        for (uint32_t i = 0; i < n && out; i++)
+        {
+            const uint32_t s = p.from[i];
+            a[i] = tp[s], k[i] = tk[s], b[i] = tpp[s], e[i] = mp[s], z[i] = sd[s], o[i] = p.seqs[i].want_logits ? out[s] : -2;
+        }
+        std::vector<qml_runner_hidden_t> hd;                     // the hidden rows inside the part
+        for (uint32_t i = 0; i < n_hid; i++)
+        {
+            const uint32_t r0 = std::max(hid[i].row, p.at), r1 = std::min(hid[i].row + hid[i].n, p.at + p.rows);
+            if (r0 < r1)
+                hd.push_back({ r0 - p.at, r1 - r0, hid[i].out + QML_CAST(size_t, r0 - hid[i].row) * x->m->hparams.n_embd });
+        }
+        std::vector<qml_runner_rows_t> rp;                       // the input rows inside the part (GPU 0)
+        for (uint32_t i = 0; i < n_rows && !g; i++)
+        {
+            const uint32_t r0 = std::max(rows[i].row, p.at), r1 = std::min(rows[i].row + rows[i].n, p.at + p.rows);
+            if (r0 >= r1)
+                continue;
+            qml_runner_rows_t y = rows[i];
+            y.row = r0 - p.at, y.n = r1 - r0, y.data += QML_CAST(size_t, r0 - rows[i].row) * x->m->hparams.n_embd;
+            rp.push_back(y);
+        }
+        if (cudaSetDevice(QML_CAST(int, g)) != cudaSuccess)
+            return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "prefill pass: GPU %u: %s", g, cudaGetErrorString(cudaGetLastError()));
+        if (g)
+            qml_runner_hand_in(x->stages[1], p.h, 0, p.ev);
+        const qml_status_t r = qml_runner_prefill_out(x->stages[g], tokens + p.at, p.seqs.data(), n, logits ? logits + p.lg * x->m->hparams.n_vocab : nullptr, rp.data(),
+                                                      QML_CAST(uint32_t, rp.size()), hd.data(), QML_CAST(uint32_t, hd.size()), a.data(), k.data(), b.data(), e.data(), z.data(), out ? o.data() : nullptr);
+        if (r == QML_OK && !g)
+            p.h = qml_runner_hand_out(x->stages[0], 1, &p.ev);
+        if (r == QML_OK && g && cudaDeviceSynchronize() != cudaSuccess)   // GPU 0's rows of the part are free again
+            return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "prefill pass: the last GPU: %s", cudaGetErrorString(cudaGetLastError()));
+        for (uint32_t i = 0; i < n && g && out && r == QML_OK; i++)
+            if (p.seqs[i].want_logits)
+                out[p.from[i]] = o[i];
+        return r;
+    };
+    // GPU 0 one part ahead: GPU 1's call returns when its part is done, and GPU 0 runs the next part meanwhile
+    for (uint32_t c = 0; c <= C && st == QML_OK; c++)
+    {
+        if (c < C)
+            st = run(0, c);
+        if (c && st == QML_OK)
+            st = run(1, c - 1);
+    }
+    for (int g = 0; g < 2 && st != QML_OK; g++)                 // a failed pass: nothing of it still running
+        if (cudaSetDevice(g) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess)
+            cudaGetLastError();
     cudaSetDevice(0);
     return st;
 }
@@ -3619,7 +3876,7 @@ qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
     }
     else
     {
-        qml_runner_pass_seq_t ps = { slot, QML_CAST(uint32_t, p), n, p + sq.pos_delta, 0, 0, 0, sq.think_off ? 1u : 0u };
+        qml_runner_pass_seq_t ps = { slot, QML_CAST(uint32_t, p), n, p + sq.pos_delta, 0, 0, 0, sq.think_off ? 1u : 0u, n };
         std::vector<float> hrow(QML_CAST(size_t, n) * E);
         qml_runner_hidden_t hid = { 0, n, hrow.data() };
         st = qml_runner_prefill_out(x->dec, toks.data(), &ps, 1, nullptr, nullptr, 0, &hid, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
@@ -3686,15 +3943,15 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
     // step (its tokens on the GPU, its rows by the decode kernels as in any step: a sequence's bits do not depend on the
     // prompts of the other sequences) and the prefill pass (logits; tokens_out -2 for those sequences). A one-token row
     // without logits that has its sampling parameters (a turn's closing row) is a row of the decode step too: the kernels
-    // draw for every row, the caller drops its id
-    if (batch->tokens_out && batch->sampling && logits && !batch->n_rows && !batch->n_hidden && !x->ring_r)
+    // draw for every row, the caller drops its id. Input rows (images) go with the prefill pass; batch_invariant 0: one pass
+    if (batch->tokens_out && batch->sampling && logits && (!batch->n_rows || x->batch_invariant) && !batch->n_hidden && !x->ring_r)
     {
         std::vector<uint32_t> dec, rest;
         bool no_draw = false;                                  // decode step rows without logits
         for (uint32_t s = 0; s < S; s++)
         {
             const qml_batch_seq_t & q = batch->seqs[s];
-            const bool on_step = q.n_tokens == 1 && !q.is_prefill && q.want_logits <= 1 && !q.full_attn && batch->sampling[s];
+            const bool on_step = q.n_tokens == 1 && !q.is_prefill && q.want_logits <= 1 && !q.full_attn && batch->sampling[s] && !seq_has_rows(batch, q);
             (on_step ? dec : rest).push_back(s);
             no_draw = no_draw || (on_step && !q.want_logits);
         }
@@ -3710,12 +3967,14 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
         if (!dec.empty() && (!one_pass || held) && (!rest.empty() || (no_draw && step_ok)))
         {
             // each part's tokens consecutive from its first sequence
+            std::vector<qml_batch_rows> rows_r;                  // the prefill part's input rows
             auto part = [&](const std::vector<uint32_t> & ix, std::vector<int32_t> & tk, std::vector<qml_batch_seq_t> & sq,
                             std::vector<const qml_sampling_params_t *> & sp) {
                 for (uint32_t s : ix)
                 {
                     qml_batch_seq_t q = batch->seqs[s];
                     const int32_t * src = batch->tokens + q.tok_offset;
+                    seq_rows_to(batch, q, QML_CAST(uint32_t, tk.size()), rows_r);   // (none in a decode row)
                     q.tok_offset = QML_CAST(uint32_t, tk.size());
                     tk.insert(tk.end(), src, src + q.n_tokens);
                     sq.push_back(q);
@@ -3736,6 +3995,7 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
             bd.sampling = sp_d.data(), bd.tokens_out = out_d.data(), bd.drafts_out = batch->drafts_out ? dr_d.data() : nullptr;
             bd.drafts_in = batch->drafts_in ? di_d.data() : nullptr, bd.accepted_out = batch->accepted_out ? ac_d.data() : nullptr;
             br.tokens = tk_r.data(), br.seqs = sq_r.data(), br.n_tokens = QML_CAST(uint32_t, tk_r.size()), br.n_seqs = QML_CAST(uint32_t, sq_r.size());
+            br.rows = rows_r.empty() ? nullptr : rows_r.data(), br.n_rows = QML_CAST(uint32_t, rows_r.size());
             qml_status_t st = qml_exec_forward(x, &bd, logits);
             if (st == QML_OK && out_d[0] == -2)
             {
@@ -3761,14 +4021,14 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
     // the decode step takes when they come alone (one token with its logits) run on it beside other sequences too, the rest as
     // a pass of its own; as one pass they were rows of the prefill path, their bits other than alone (H200,
     // Qwen3.5-0.8B, four requests started together: other answers than each alone). Logits back in batch order
-    if (x->batch_invariant && x->dec && logits && !batch->tokens_out && !batch->n_rows && !batch->n_hidden && !x->ring_r)
+    if (x->batch_invariant && x->dec && logits && !batch->tokens_out && !batch->n_hidden && !x->ring_r)
     {
         std::vector<uint32_t> dec, rest;
         size_t rest_rows = 0;                                  // logits rows of the rest
         for (uint32_t s = 0; s < S; s++)
         {
             const qml_batch_seq_t & q = batch->seqs[s];
-            const bool on_step = q.n_tokens == 1 && q.want_logits == 1 && !q.full_attn;
+            const bool on_step = q.n_tokens == 1 && q.want_logits == 1 && !q.full_attn && !(x->pf_on && q.is_prefill) && !seq_has_rows(batch, q);   // as dec_pass
             (on_step ? dec : rest).push_back(s);
             rest_rows += on_step ? 0 : q.want_logits == 2 ? q.n_tokens : q.want_logits == 1 ? 1 : 0;
         }
@@ -3778,12 +4038,15 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
             std::vector<int32_t> tk_d, tk_r;
             std::vector<qml_batch_seq_t> sq_d, sq_r;
             std::vector<const qml_sampling_params_t *> sp_d, sp_r;
+            std::vector<qml_batch_rows> rows_r;                // the rest's input rows
             for (uint32_t s = 0; s < S; s++)                   // each part's tokens consecutive from its first sequence
             {
                 const bool on_step = std::find(dec.begin(), dec.end(), s) != dec.end();
                 std::vector<int32_t> & tk = on_step ? tk_d : tk_r;
                 qml_batch_seq_t q = batch->seqs[s];
                 const int32_t * src = batch->tokens + q.tok_offset;
+                if (!on_step)
+                    seq_rows_to(batch, q, QML_CAST(uint32_t, tk.size()), rows_r);
                 q.tok_offset = QML_CAST(uint32_t, tk.size());
                 tk.insert(tk.end(), src, src + q.n_tokens);
                 (on_step ? sq_d : sq_r).push_back(q);
@@ -3794,6 +4057,7 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
             bd.tokens = tk_d.data(), bd.seqs = sq_d.data(), bd.n_tokens = QML_CAST(uint32_t, tk_d.size()), bd.n_seqs = QML_CAST(uint32_t, sq_d.size());
             br.tokens = tk_r.data(), br.seqs = sq_r.data(), br.n_tokens = QML_CAST(uint32_t, tk_r.size()), br.n_seqs = QML_CAST(uint32_t, sq_r.size());
             bd.sampling = batch->sampling ? sp_d.data() : nullptr, br.sampling = batch->sampling ? sp_r.data() : nullptr;
+            br.rows = rows_r.empty() ? nullptr : rows_r.data(), br.n_rows = QML_CAST(uint32_t, rows_r.size());
             std::vector<float> lg_d(dec.size() * nv), lg_r(std::max<size_t>(rest_rows, 1) * nv);
             qml_status_t st = qml_exec_forward(x, &bd, lg_d.data());
             if (st == QML_OK)
@@ -3804,7 +4068,7 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
             for (uint32_t s = 0; s < S; s++)
             {
                 const qml_batch_seq_t & q = batch->seqs[s];
-                const bool on_step = q.n_tokens == 1 && q.want_logits == 1 && !q.full_attn;
+                const bool on_step = q.n_tokens == 1 && q.want_logits == 1 && !q.full_attn && !(x->pf_on && q.is_prefill) && !seq_has_rows(batch, q);
                 const size_t n = q.want_logits == 2 ? q.n_tokens : q.want_logits == 1 ? 1 : 0;
                 memcpy(logits + out * nv, on_step ? lg_d.data() + at_d * nv : lg_r.data() + at_r * nv, n * nv * sizeof(float));
                 (on_step ? at_d : at_r) += n;
@@ -3893,8 +4157,10 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
         full = full || batch->seqs[s].full_attn;
     if ((batch->n_rows || batch->n_hidden || full) && (!pf_pass(x, batch, logits != nullptr) || (logits && dec_pass(x, batch))))
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "input rows, full attention or hidden rows of a pass need the runner's prefill path");
-    if (batch->n_rows && x->n_gpus > 1)                  // each GPU's call would put them over the rows handed in
-        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "--gpus: input rows (images) of a pass are not taken by the layer split");
+    // --gpus: plain input rows go in on GPU 0; h / w positions, deepstack parts and both-way rows are the later layers' too
+    for (uint32_t i = 0; i < batch->n_rows && x->n_gpus > 1; i++)
+        if (batch->rows[i].pos_hw || batch->rows[i].n_deepstack || batch->rows[i].bidir)
+            return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "--gpus: this model's input rows (images) of a pass are not taken by the layer split");
     // --draft-model: one greedy decode row with proposal slots (the step before's proposals checked, the next asked for)
     if (x->dft && batch->n_drafts > 1 && batch->drafts_out && batch->accepted_out && batch->tokens_out && batch->sampling && S == 1 &&
         batch->seqs[0].n_tokens == 1 && !batch->seqs[0].is_prefill && batch->seqs[0].want_logits == 1 && batch->sampling[0] &&
@@ -3999,7 +4265,7 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
         {
             const qml_batch_seq_t & sq = batch->seqs[s];
             ps[s] = { QML_CAST(uint32_t, sq.slot), QML_CAST(uint32_t, sq.pos0), sq.n_tokens, sq.pos0 + sq.pos_delta, std::min<uint32_t>(sq.want_logits, 2), sq.full_attn ? 1u : 0u,
-                      sq.gen ? 1u : 0u, sq.think_off ? 1u : 0u };
+                      sq.gen ? 1u : 0u, sq.think_off ? 1u : 0u, sq.own_rows ? sq.own_rows : sq.n_tokens };
         }
         // sliding-window ring: the pass's rows at entry position mod R (ring_prepare checks the window rows; passes were cut above)
         for (uint32_t s = 0; s < S && x->ring_r; s++)
@@ -4046,8 +4312,8 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
             tp[s] = sp.temperature, tk[s] = sp.top_k, tpp[s] = sp.top_p, mp[s] = sp.min_p, sd[s] = sp.seed;
             out[s] = 0, draw = true;
         }
-        const qml_status_t st = x->n_gpus > 1   // --gpus: the pass over the GPUs' runners (no input rows: refused above)
-                                    ? stage_pass(x, batch->tokens + base, ps.data(), S, logits, hid.data(), QML_CAST(uint32_t, hid.size()), tp.data(), tk.data(),
+        const qml_status_t st = x->n_gpus > 1   // --gpus: the pass over the GPUs' runners
+                                    ? stage_pass(x, batch->tokens + base, ps.data(), S, logits, rows.data(), QML_CAST(uint32_t, rows.size()), hid.data(), QML_CAST(uint32_t, hid.size()), tp.data(), tk.data(),
                                                  tpp.data(), mp.data(), sd.data(), draw ? out.data() : nullptr)
                                     : qml_runner_prefill_out(x->dec, batch->tokens + base, ps.data(), S, logits, rows.data(), QML_CAST(uint32_t, rows.size()), hid.data(),
                                                              QML_CAST(uint32_t, hid.size()), tp.data(), tk.data(), tpp.data(), mp.data(), sd.data(),

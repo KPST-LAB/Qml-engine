@@ -464,6 +464,51 @@ QML_API qml_tensor_status_t qml_tensor_gated_rmsnorm(const float * o, const floa
                                      int gate, void * out, int out_type, cudaStream_t st);
 
 //------------------------------------------------------------
+//Type : qml_tensor_idx_t — where a sparse attention layer's indexer keys are (tensor/qml_tensor_idx.cu; one key a token)
+//------------------------------------------------------------
+typedef struct
+{
+    void *           pool;             // KV pool: the key of row r of slot s at pool + s span + r bpt + idx_off (16-byte aligned):
+    uint64_t         span, bpt;        //   dim e4m3 values, their scale f32, zeros to 144 bytes
+    uint64_t         idx_off;
+    const uint32_t * blk;              // identity blocks as qml_attention_t, or NULL
+    uint32_t         blk_per_slot;
+    uint32_t         heads, dim;       // query heads (8), values of a head and of a key (128)
+} qml_tensor_idx_t;
+
+//------------------------------------------------------------
+//Func : qml_tensor_idx_put
+//each row's key into its token row: layer norm (k - mean) rsqrt(var + eps) w + b rounded to bf16, then e4m3 values over one scale
+//(the largest magnitude / 448 up to a power of two; all-zero keys: scale 0)
+//  in: p; k — [rows][k_rs] fp32 (128 values); rows; w, b — [128]; eps; tok — device [rows][3]: slot, KV row, not read
+//      (qml_tensor_rope_kv_t.tok); st
+// out: QML_TENSOR_OK, QML_TENSOR_E_ARG, QML_TENSOR_E_CUDA
+//------------------------------------------------------------
+QML_API qml_tensor_status_t qml_tensor_idx_put(const qml_tensor_idx_t * p, const float * k, uint32_t k_rs, uint32_t rows, const float * w, const float * b,
+                                               float eps, const int32_t * tok, cudaStream_t st);
+
+//------------------------------------------------------------
+//Func : qml_tensor_idx_score
+//each query row's score of the keys 0 .. its own row: s_k(j) sum_h w[h] s_q(h) / 32 relu(q_h . k_j), q rounded to e4m3 as the keys
+//  in: p; q — [rows][q_rs] fp32 (8 heads of 128); w — [rows][w_rs] fp32 (8 weights); rows; dev — device [rows][2]: slot, last KV row
+//      (as qml_attention_run_dev, below max_rows); max_rows — KV rows the launch covers; scores (out) — [rows][s_rs], s_rs at least
+//      max_rows (entries past a row's last KV row are not written); st
+// out: QML_TENSOR_OK, QML_TENSOR_E_ARG, QML_TENSOR_E_CUDA
+//------------------------------------------------------------
+QML_API qml_tensor_status_t qml_tensor_idx_score(const qml_tensor_idx_t * p, const float * q, uint32_t q_rs, const float * w, uint32_t w_rs, uint32_t rows,
+                                                 const uint32_t * dev, uint32_t max_rows, float * scores, uint32_t s_rs, cudaStream_t st);
+
+//------------------------------------------------------------
+//Func : qml_tensor_idx_topk
+//each query row's k highest scores as ascending KV rows (of equal scores the lower rows; all rows when at most k)
+//  in: scores — [rows][s_rs] (qml_tensor_idx_score); rows; dev — device [rows][2]: slot, last KV row; k; sel (out) — device
+//      [rows][k] (qml_attention_t.sel); dev_sel (out) — device [rows][2]: slot, selected rows - 1 (the attention's dev with sel); st
+// out: QML_TENSOR_OK, QML_TENSOR_E_ARG, QML_TENSOR_E_CUDA
+//------------------------------------------------------------
+QML_API qml_tensor_status_t qml_tensor_idx_topk(const float * scores, uint32_t s_rs, uint32_t rows, const uint32_t * dev, uint32_t k, uint32_t * sel,
+                                                uint32_t * dev_sel, cudaStream_t st);
+
+//------------------------------------------------------------
 //Func : qml_tensor_wide_read
 //Mistral 5's wide residual read: out[r] = sum_i f[i] s[r][i] over n streams of E values, and / or that RMS-normed by w
 //  in: s — [rows][n][E]; n (1 .. 8); E (<= 12288); rows; f — [n] device (NULL with n 1: the factor 1, a plain RMS norm); w — [E]
@@ -1548,7 +1593,8 @@ typedef struct
 {
     uint32_t      E, F;                // hidden size, expert FFN width
     uint32_t      n_expert, top_k;     // <= 512, <= 32
-    uint32_t      S;                   // tokens, 1 .. QML_TENSOR_MV_MAX_S (up to 1024 with logits on the grouped matmuls)
+    uint32_t      S;                   // tokens, 1 .. QML_TENSOR_MV_MAX_S (up to 1024 with logits on the grouped matmuls, or act 4
+                                       //    expert-major without logits, cache and norm_w: the bits of QML_TENSOR_MV_MAX_S-token calls)
     uint32_t      gating;              // qml_tensor_moe_gating_t
     uint32_t      norm_topk;           // 1: selected weights divided by their sum (at least 2^-14)
     float         w_scale;             // weights times this (0 or 1: none)
@@ -1643,14 +1689,16 @@ typedef struct
     // experts kept in the model file (the runner's expert_file; cache_fetch NULL = none): with the cache (cache_slot), not
     // with cache_ram, cpu_job or peer_board. gate / up / down are then host addresses the device does not read. After the
     // cache step the copy list goes to cache_fetch_list (pinned host memory: [0] the count, then expert / slot pairs, room
-    // for 1 + 2 n_expert words), cache_fetch(cache_fetch_ctx) runs on the host in stream order and writes each listed
-    // expert's gate, up and down rows to cache_fetch_stage (pinned host memory, entry k at k (gate + up + down bytes of one
-    // expert); its device address here), and the copy reads them there. Every expert the call uses must get a cache slot
+    // for 1 + 4 n_expert words), cache_fetch(cache_fetch_ctx) runs on the host in stream order, puts each listed expert's
+    // gate, up and down rows in a slot of cache_fetch_nb bytes of cache_fetch_stage (pinned host memory; its device address
+    // here) and leaves entries of 4 words: that slot, the cache slot, the stage slot that takes the cache slot's former expert
+    // (-1: none; every expert's rows then of the same sizes), 0. The copy reads and writes them there. Every expert the call uses must get a cache slot
     // (n_cache above n_expert)
     void            (*cache_fetch)(void *);
     void *          cache_fetch_ctx;
     int32_t *       cache_fetch_list;
-    const uint8_t * cache_fetch_stage;
+    uint8_t *       cache_fetch_stage;
+    uint64_t        cache_fetch_nb;
 } qml_tensor_moe_dec_t;
 
 #define QML_TENSOR_MOE_PEER_WORDS 16   // qml_tensor_moe_dec_t.peer_board: its words
@@ -1914,7 +1962,7 @@ QML_API qml_tensor_status_t qml_tensor_bias_half(const float * x, uint32_t rows,
 //Func : qml_tensor_add_layernorm
 //per row: h = a + a_bias + b + row, out = (h - mean) / sqrt(var + eps) * w + wb (ggml_norm then scale and shift), also as f16;
 //sums in a fixed order (one block per row)
-//  in: a — [rows][d] fp32; a_bias, b, row — [d], [rows][d], [d] fp32 or NULL; rows; d; w, wb — [d] fp32; eps;
+//  in: a — [rows][d] fp32; a_bias, b, row — [d], [rows][d], [d] fp32 or NULL; rows; d (<= 12032); w, wb — [d] fp32; eps;
 //      out — [rows][d] fp32 (may be b); out_h — [rows][d] f16 or NULL; st
 // out: status
 //------------------------------------------------------------

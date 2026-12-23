@@ -952,7 +952,20 @@ void gate_calls(chat_t * c, uint64_t session, uint32_t choice, std::vector<std::
         const qml_tool_decision_t d = qml_tool_gate_call(g, session, *c->gate, x.decision, x.meta, QML_CAST(uint32_t, kept.size()));
         if (d == QML_TOOL_DENY)
         {
-            add_note(call.first, "deny", "call budget", "");
+            // the decision was allow or approve, so the budget refused it: the call of one answer, or of this session
+            const bool turn = kept.size() >= c->gate->per_turn;
+            const std::string why = turn ? "call budget: " + std::to_string(c->gate->per_turn) + " tool calls in one answer"
+                                         : "call budget: " + std::to_string(c->gate->per_session) +
+                                               " tool calls in this chat session are used; a new chat starts a new budget";
+            add_note(call.first, "deny", why, "");
+            // a server tool of the answer: the call stays for the round with the reason as its result (as a refused
+            // argument above), so the model tells the user why instead of guessing that the tool is broken
+            if (choice == 0 && x.server)
+            {
+                c->call_errors.emplace(call.first + "\n" + call.second, why);
+                kept.push_back(call);
+                ids.push_back(std::string());
+            }
             continue;
         }
         const std::string id = qml_tool_token_issue(g, c->caller, session, call.first, call.second, exp);

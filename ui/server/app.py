@@ -496,12 +496,15 @@ def error_notices():
 
 
 DEFAULT_TOOLS = ("weather", "news")   # the RSS tool servers of tools/mcp (no API key): allowed where the tenant has no policy
+DEFAULT_ALLOW = ("client", "qml")       # also allowed, not on by default: tools a request brings (run by the client) and the
+                                        # engine's own tools (read an attached file, search the user's earlier chats)
 POLICY_DONE = set()                     # engines whose tool policy was checked
 
 
 def default_tool_policy():
     """in: none. out: none; for each engine not checked yet: when this server's tenant has no stored tool policy, puts one
-    that allows the RSS tools (weather, news) and offers them to requests that name no tools. The engine must take this
+    that allows the RSS tools (weather, news), the tools a request brings and the engine's own tools, and offers the RSS
+    tools to requests that name no tools. The engine must take this
     server's administrator identity (auth gateway, or --trust-identity-headers in development); a stored policy is
     never changed. An engine that does not answer is tried again on the next scheduler round"""
     for e in CFG["engines"]:
@@ -517,7 +520,8 @@ def default_tool_policy():
             if st != 200:
                 print("tool policy of %s: GET %d (left as it is)" % (e["id"], st), flush=True)
             continue
-        pol = {"rules": [{"effect": "allow", "provider": p} for p in DEFAULT_TOOLS], "server_tools": list(DEFAULT_TOOLS)}
+        pol = {"rules": [{"effect": "allow", "provider": p} for p in DEFAULT_TOOLS + DEFAULT_ALLOW],
+               "server_tools": list(DEFAULT_TOOLS)}
         try:
             st, _ = engine_json(e, ADMIN, "PUT", uri, pol, timeout=10)
         except OSError:

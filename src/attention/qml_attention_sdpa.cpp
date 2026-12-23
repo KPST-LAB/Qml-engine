@@ -114,6 +114,21 @@ bool build(qml_attention_sdpa * s)
     s->g = g;
     return true;
 }
+
+//------------------------------------------------------------
+//Func : causal_hangs
+//whether this GPU and cuDNN can run into cuDNN's causal SDPA that never ends. cuDNN 9.21.1's release notes: "causal forward could
+//hang ... on Blackwell-architecture GPUs has been fixed". Seen on the Jetson AGX Thor (compute capability 11.0) with cuDNN 9.20,
+//Cascade-3, a first prompt of 2,389 tokens: 11 of 20 starts. Not on B200 (10.0), so only 11.0 is refused
+//  in: none (the current device)
+// out: true when a causal plan must not be made: the caller's own attention takes the rows
+//------------------------------------------------------------
+bool causal_hangs()
+{
+    int dev = 0, major = 0;
+    return cudnnGetVersion() < 92101 && cudaGetDevice(&dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major == 11;
+}
 }   // namespace
 
 //------------------------------------------------------------
@@ -128,6 +143,8 @@ qml_tensor_status_t qml_attention_sdpa_create(const qml_attention_sdpa_params_t 
         (p->batch > 1 && (!p->full || p->sinks || p->max_kv != p->max_q)))
         return QML_TENSOR_E_ARG;
     *out = nullptr;
+    if (!p->full && causal_hangs())
+        return QML_TENSOR_E_ARG;
     qml_attention_sdpa * s = new (std::nothrow) qml_attention_sdpa;
     if (!s)
         return QML_TENSOR_E_CUDA;

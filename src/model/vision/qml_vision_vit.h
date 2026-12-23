@@ -43,7 +43,8 @@ qml_status_t qml_vision_vit_create(const qml_gguf_t * g, const char * path, int 
 //Func : qml_vision_vit_create_dir
 //kind qwen3vl_merger from a Hugging Face folder of Qwen3-VL (config.json's vision_config, the safetensors' tensors under prefix):
 //the vision part of a model that is not served as a chat model (MiniMax-H3's text encoder, Qwen3-VL-32B), read under the
-//mmproj's names (llama.cpp's conversion)
+//mmproj's names (llama.cpp's conversion). A Mistral folder (params.json with a vision_encoder, Mistral 5): kind pixtral with a
+//patch merger, prefix and max_rows not read
 //  in: dir; prefix — of the vision tensors ("model.visual."); device; max_rows — output rows an image may become (0: 4096);
 //      out (out)
 // out: QML_OK, QML_ERR_UNSUPPORTED (no Qwen3-VL vision_config), QML_ERR_FORMAT, QML_ERR_NO_MEMORY, QML_ERR_IO
@@ -64,6 +65,14 @@ QML_API void qml_vision_vit_destroy(qml_vision_vit * q);
 // out: none
 //------------------------------------------------------------
 void qml_vision_vit_release(qml_vision_vit * q);
+
+//------------------------------------------------------------
+//Func : qml_vision_vit_side_max
+//  in: q
+// out: the longest side an image keeps (pixtral of a Mistral folder: each side then rounded up to a multiple of the alignment),
+//      0 when the row limits bound its size
+//------------------------------------------------------------
+uint32_t qml_vision_vit_side_max(const qml_vision_vit * q);
 
 //------------------------------------------------------------
 //Func : qml_vision_vit_n_embd

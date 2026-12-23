@@ -67,6 +67,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <dlfcn.h>
 #include <dirent.h>

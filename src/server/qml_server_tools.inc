@@ -476,7 +476,9 @@ void run_round(qml_server * s, chat_t * c)
         const std::string key = call.first + "\n" + call.second;
         const bool again = !c->collab && std::find(c->ran_calls.begin(), c->ran_calls.end(), key) != c->ran_calls.end();
         if (refused != c->call_errors.end())
-            text = "tool call refused: " + refused->second + " (see the tool's parameters)", is_err = true;   // not run
+            text = "tool call refused: " + refused->second +
+                   (refused->second.compare(0, 11, "call budget") == 0 ? std::string() : " (see the tool's parameters)"),
+            is_err = true;   // not run
         else if (again)
         {
             // the same call (name and arguments) ran in this request already: not run again; the model answers from

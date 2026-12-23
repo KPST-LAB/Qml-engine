@@ -116,6 +116,8 @@ extern "C" qml_status_t qml_model_desc_build(const qml_model_base_t * m, qml_dty
     const bool mla = h.attn_kind == QML_ATTN_MLA;
     std::vector<qml_layer_desc_t> L(h.n_layer);
     std::vector<qml_kv_layer_t> kv;
+    // Mistral 5: the indexer key of each attention layer in the token row (as qml_kv_config_make)
+    const uint32_t idx_b = m->arch == QML_ARCH_MISTRAL5 && m->hparams.idx_n_head ? (m->hparams.idx_head_dim + 4 + 15) / 16 * 16 : 0;
     std::vector<qml_state_layer_t> st;
     std::vector<qml_pos_policy_t> pos;
     std::vector<qml_route_t> route;
@@ -202,11 +204,12 @@ extern "C" qml_status_t qml_model_desc_build(const qml_model_base_t * m, qml_dty
             k.dtype_v = QML_CAST(uint8_t, tv);
             k.v_in_k = mla ? 1 : 0;
             k.in_span = ring ? 0 : 1;
+            k.idx_bytes = QML_CAST(uint8_t, idx_b);
             if (k.in_span)
             {
                 k.k_off = off;
                 k.v_off = mla ? off : off + k.k_bytes;
-                off += QML_CAST(uint64_t, k.k_bytes) + k.v_bytes;
+                off += QML_CAST(uint64_t, k.k_bytes) + k.v_bytes + idx_b;
             }
             else
                 win_bytes += QML_CAST(uint64_t, h.n_swa - 1) * (k.k_bytes + k.v_bytes);
@@ -250,9 +253,10 @@ extern "C" qml_status_t qml_model_desc_build(const qml_model_base_t * m, qml_dty
         k.dtype_k = QML_CAST(uint8_t, dtype_k);
         k.dtype_v = QML_CAST(uint8_t, dtype_v);
         k.in_span = 1;
+        k.idx_bytes = QML_CAST(uint8_t, idx_b);
         k.k_off = off;
         k.v_off = off + k.k_bytes;
-        off += QML_CAST(uint64_t, k.k_bytes) + k.v_bytes;
+        off += QML_CAST(uint64_t, k.k_bytes) + k.v_bytes + idx_b;
         kv.push_back(k);
     }
     // n-gram per-layer embedding (Qwen4): per layer with tables, its id history and conv history (qml_exec ple_io), after the

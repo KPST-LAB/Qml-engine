@@ -256,10 +256,23 @@ at the top of the screen. Details of the API, approvals and policy are in [tools
 
 On start, and again while an engine does not answer, the web UI checks the engine's tool policy for its tenant.
 When the tenant has **no stored policy**, the web UI puts one that allows the tool servers `weather` and `news` and
-turns them on for requests that name no tools. A stored policy is never changed. This needs `auth` `gateway` (or
+turns them on for requests that name no tools. It also allows the tools a request brings in its OpenAI `tools` field
+(provider `client`, run by the client) and the engine's own tools (provider `qml`: read an attached file, search the
+user's earlier chats); without these rules an OpenAI client through the web UI's `/v1` gets its tool calls refused.
+A stored policy is never changed: a policy the web UI put before 2026-12-23 lacks the two rules, add them on the
+engine ([tools.md](tools.md), section 5). This needs `auth` `gateway` (or
 `none` with `--trust-identity-headers` in development), because the policy is written as the administrator.
 
 To allow more tools, change the policy on the engine ([tools.md](tools.md), section 5).
+
+- The chat screen has one switch, tools on or off. With tools on, a request names no tools, so the policy's
+  `server_tools` decide which tools the model gets. A tool that is allowed but not in `server_tools` is not used from
+  the chat screen: take a tool out of `server_tools` only when the web UI's users should not have it.
+- `web` search adds the search site's time to every answer that searches: where one search takes 4 to 6 seconds, an
+  answer that searches three or four times starts 15 to 20 seconds later. Set a search API key file
+  (`QML_WEB_NAVER_KEY_FILE` or `QML_WEB_BRAVE_KEY_FILE`, [tools.md](tools.md)) where the free search pages are slow.
+- A chat that searches and makes pictures uses many calls. When the call budget of a chat is used up, the model is told
+  so and the answer shows the reason; a new chat starts a new count (`budget`, [tools.md](tools.md), section 5).
 
 ## 10. Screen language
 
@@ -296,6 +309,8 @@ HTTPS, and let the web UI listen on `127.0.0.1`:
   arrive as they are made.
 - Allow long requests: an answer with tools or a generated file can take minutes.
 - Give clients the HTTPS address: `base_url = https://ui.example.com/v1`.
+- A temporary tunnel address (one a tunnel tool gives without an account) changes whenever the tunnel process starts
+  again. For an address that users keep, use your own domain or a named tunnel.
 
 ## 13. Limits
 

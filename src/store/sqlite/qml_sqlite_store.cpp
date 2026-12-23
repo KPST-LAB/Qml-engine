@@ -28,6 +28,7 @@
 #include <signal.h>
 #include <string>
 #include <sys/inotify.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -304,6 +305,11 @@ qml_status_t sq_open(qml_meta_backend_t * m, const qml_store_params_t * p)
 {
     sq_t * s = S(m);
     s->path = p->sqlite.path;
+    // the store directory (the DB file's folder) is made when absent, as the LMDB environment's folder is
+    const std::string dir = s->path.substr(0, s->path.rfind('/') == std::string::npos ? 0 : s->path.rfind('/'));
+    if (!dir.empty() && mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_STORE, QML_E_IO), "store directory %s: %s (its parent folder must exist)",
+                             dir.c_str(), strerror(errno));
     if (sqlite3_open_v2(p->sqlite.path, &s->pub.db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
                         nullptr) != SQLITE_OK)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_STORE, QML_E_IO), "sqlite open %s: %s", p->sqlite.path,

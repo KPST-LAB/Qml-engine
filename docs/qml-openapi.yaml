@@ -3230,7 +3230,7 @@ components:
                 "filename"}} or {"type": "file", "file": {"file_id": "att_..."}} (an uploaded attachment). The server
                 stores them (/v1/qml/attachments), puts a marker "[attachment att_...: name, type, size]" in the text
                 and offers the model the tool qml__read_attachment (documents: text; images, scanned PDFs: OCR).
-                A server started with --vision (the model's mmproj GGUF; Qwen3.5, Qwen3-VL, Gemma 3) gives image_url images
+                A server started with --vision (the model's mmproj GGUF; Qwen3.5, Qwen3-VL, Gemma 3; for Mistral 5 the model folder) gives image_url images
                 (image/*) to the model as images in their place instead of the marker (stored as attachments as well).
                 {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}} (data: URLs only; defined
                 2026-11-15): stored as an attachment with the marker; a server started with --vision on a Qwen3-VL
@@ -3473,7 +3473,7 @@ components:
           type: object
           properties:
             per_turn: {type: integer, default: 8}
-            per_session: {type: integer, default: 64}
+            per_session: {type: integer, default: 256, description: "calls in one chat session while the server runs (a refused call is answered to the model with the reason)"}
         rules:
           type: array
           items:
