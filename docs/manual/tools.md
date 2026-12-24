@@ -121,6 +121,53 @@ Keys of every entry:
 A server that stops is started again at the next call (at most every 5 seconds). To sandbox a server, put the
 wrapper first in `command`, for example `["bwrap", "--ro-bind", "/", "/", ..., "python3", ".../web.py"]`.
 
+### Example: the image server (`image.py`)
+
+This connects a separate picture model (Z-Image-Turbo, PyTorch) to a chat server. Pictures made by the engine itself need no
+tool server: see [generation.md](generation.md) sections 6 and 7.
+
+1. A Python environment of its own (Linux x86_64; the versions are the tested ones, with Python 3.12):
+
+   ```bash
+   python3 -m venv /opt/qml/image-venv
+   /opt/qml/image-venv/bin/pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+   /opt/qml/image-venv/bin/pip install diffusers==0.42.1 transformers==5.22.2 accelerate==1.15.0
+   ```
+
+2. The model (about 31 GB on disk):
+
+   ```bash
+   /opt/qml/image-venv/bin/hf download Tongyi-MAI/Z-Image-Turbo --local-dir /opt/qml/models/Z-Image-Turbo
+   ```
+
+3. The entry in `mcp.json`, beside the other servers:
+
+   ```json
+   {"servers": [
+     {"name": "image", "command": ["/opt/qml/image-venv/bin/python", "/opt/qml/tools/mcp/image.py"], "timeout_s": 900,
+      "env": {"QML_IMAGE_MODEL": "/opt/qml/models/Z-Image-Turbo", "CUDA_VISIBLE_DEVICES": "1"}}
+   ]}
+   ```
+
+   - `command`: the Python of step 1, not the system's `python3`.
+   - `timeout_s`: a call made while the model still loads waits for it, so give more than the default 60.
+   - `CUDA_VISIBLE_DEVICES`: the GPU of the picture model, here the second one. It must be in `env`: the value set for
+     `qml_serve` does not reach the tool. On a machine with one GPU leave it out; the GPU must hold both models.
+   - GPU memory: about 21 GB while loaded, about 5 GB more while a 1024 x 1024 picture is made.
+
+4. Start `qml_serve` with `--mcp-config mcp.json`. On a server with keys or users the tenant tool policy must allow `image`
+   (section 5).
+
+5. Make one picture without the chat model:
+
+   ```bash
+   curl -s -X POST $URL/v1/qml/tools/image__create/call -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+     -d '{"arguments": {"prompt": "A red bicycle against a white wall, photo", "width": 1024, "height": 768}}'
+   ```
+
+   A good answer has `"is_error": false` and the picture's address in `outputs[0].url`. When the model could not be
+   loaded, every call answers with the reason (`image model: ...`).
+
 ### kind http: a REST service as a tool
 
 `"kind": "http"` declares tools that `qml_serve` runs itself, without a child process.
