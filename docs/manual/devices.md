@@ -53,27 +53,28 @@ refuses a GPU of another generation.
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | see section 4 |
 | RTX 3080 10 GB (16 GB host) | Qwen4-35B-A3B Q8_0 or UD-Q4_K_XL, Qwen3-30B-A3B Q4_K_M, Nemotron-Labs Cascade-3 30B-A3B GGUF | `--slots 1 --ctx 4096 --batch 256 --prefill-batch 1024 --expert-host hybrid` (Cascade-3: `--prefill-batch 512`): the experts that fit neither the GPU cache nor the host budget stay in the model file and are copied in as needed; one user only (several users fill the SSD reads: 12 users on 4 slots timed out on a SATA SSD) |
 
-The conversation memory (TAWT and RIG) is on with the option sets above: give the embedding model with
-`--embed-model bge-m3-f16.gguf` or put it next to the model ([install.md](install.md) section 5). The Jetson AGX Orin
+The conversation memory works with the option sets above: TAWT is on by itself, RIG with the embedding model, given with
+`--embed-model bge-m3-f16.gguf` or put next to the model ([install.md](install.md) section 5). The Jetson AGX Orin
 32 GB has no memory left for the embedding model (section 4): TAWT stays on there, RIG needs the 64 GB model.
 
 ### Commands to start from
 
-`MODEL` is the model file or folder, `STORE` an existing folder for the sessions, `bge-m3-f16.gguf` the path of the embedding
-model. With `--embed-model` the memory search (RIG) is on; the archive (TAWT) is on by itself.
+`MODEL` is the model file or folder, `STORE` an existing folder for the sessions. The commands work as they are, with the archive
+(TAWT) on. For the memory search (RIG) add the option of the last column, `bge-m3-f16.gguf` being the path of the embedding model.
+When a file of that name lies next to the model, RIG is on without the option; `--embed-model none` turns it off.
 
-| Device | Model | Command | Memory search |
+| Device | Model | Command | Memory search (RIG) on: add |
 |---|---|---|---|
-| B200, many users | Qwen4-35B-A3B BF16 | `QML_DEC_BF16_MMA=1 qml_serve --model MODEL --store STORE --slots 64 --ctx 4096 --batch 8192 --batch-invariant off` | off |
-| 2 x B200, 8 users | Mistral 5 Flash Preview 422B | `qml_serve --model MODEL --store STORE --gpus 2 --slots 8 --ctx 16384 --batch 2048 --prefill-batch 2048 --image-dtype q8_0 --embed-model bge-m3-f16.gguf` | on |
-| H200, many users | Qwen4-35B-A3B BF16 | `QML_DEC_BF16_MMA=1 qml_serve --model MODEL --store STORE --slots 8 --ctx 16384 --batch 8192 --ple-host on --block-char-china on --batch-invariant off --embed-model bge-m3-f16.gguf` | on |
-| H200, up to 8 users | Qwen3-30B-A3B Q4_K_M | `qml_serve --model MODEL --store STORE --slots 8 --ctx 4096 --embed-model bge-m3-f16.gguf` | on |
-| RTX A6000 | Qwen4-35B-A3B Q8_0 | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4608 --ple-host on --embed-model bge-m3-f16.gguf` | on |
-| RTX 4090 | Qwen4-35B-A3B Q8_0 | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4096 --expert-host on --ple-host file --embed-model bge-m3-f16.gguf` | on |
-| RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4096 --batch 256 --prefill-batch 1024 --expert-host lend --ple-host file --embed-model bge-m3-f16.gguf` | on |
-| RTX 3080 (16 GB host) | Qwen4-35B-A3B Q8_0 | `qml_serve --model MODEL --store STORE --slots 1 --ctx 5120 --batch 256 --prefill-batch 1024 --expert-host hybrid --embed-model bge-m3-f16.gguf` | on |
-| Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4096 --embed-model bge-m3-f16.gguf` | on |
-| Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4096 --batch 256 --prefill-batch 512 --expert-host on --ple-host file --embed-model none` | off (section 4) |
+| B200, many users | Qwen4-35B-A3B BF16 | `QML_DEC_BF16_MMA=1 qml_serve --model MODEL --store STORE --slots 64 --ctx 4096 --batch 8192 --batch-invariant off` | `--embed-model bge-m3-f16.gguf` |
+| 2 x B200, 8 users | Mistral 5 Flash Preview 422B | `qml_serve --model MODEL --store STORE --gpus 2 --slots 8 --ctx 16384 --batch 2048 --prefill-batch 2048 --image-dtype q8_0` | `--embed-model bge-m3-f16.gguf` |
+| H200, many users | Qwen4-35B-A3B BF16 | `QML_DEC_BF16_MMA=1 qml_serve --model MODEL --store STORE --slots 8 --ctx 16384 --batch 8192 --ple-host on --block-char-china on --batch-invariant off` | `--embed-model bge-m3-f16.gguf` |
+| H200, up to 8 users | Qwen3-30B-A3B Q4_K_M | `qml_serve --model MODEL --store STORE --slots 8 --ctx 4096` | `--embed-model bge-m3-f16.gguf` |
+| RTX A6000 | Qwen4-35B-A3B Q8_0 | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4608 --ple-host on` | `--embed-model bge-m3-f16.gguf` |
+| RTX 4090 | Qwen4-35B-A3B Q8_0 | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4096 --expert-host on --ple-host file` | `--embed-model bge-m3-f16.gguf` |
+| RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4096 --batch 256 --prefill-batch 1024 --expert-host lend --ple-host file` | `--embed-model bge-m3-f16.gguf` |
+| RTX 3080 (16 GB host) | Qwen4-35B-A3B Q8_0 | `qml_serve --model MODEL --store STORE --slots 1 --ctx 5120 --batch 256 --prefill-batch 1024 --expert-host hybrid` | `--embed-model bge-m3-f16.gguf` |
+| Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4096` | `--embed-model bge-m3-f16.gguf` |
+| Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4096 --batch 256 --prefill-batch 512 --expert-host on --ple-host file` | not with 32 GB: no memory left for the embedding model (section 4) |
 
 `--batch-invariant` is `on` when it is not given: a request's results depend as little as possible on the requests
 beside it ([install.md](install.md), `--batch-invariant`). On a GPU that holds the whole model `--batch-invariant off` is faster,
