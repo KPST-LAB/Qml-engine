@@ -48,10 +48,44 @@ def _load():
         import torch
         from diffusers import DiffusionPipeline
         pipe = DiffusionPipeline.from_pretrained(path, torch_dtype=torch.bfloat16)
-        _state["pipe"] = pipe.to("cuda")
+        _state["pipe"] = _speed_up(pipe.to("cuda"))
     except Exception as e:                             # the reason goes to every call
         _state["error"] = "%s: %s" % (type(e).__name__, str(e)[:200])
     _loaded.set()
+
+
+def _speed_up(pipe):
+    """
+    in:  pipe — the loaded pipeline on the GPU
+    out: pipe, its transformer on PyTorch's flash attention (the default picks cuDNN, which prepares every new size and
+         text length for 1.0 - 1.4 s) and its blocks compiled for any size, one picture made so that the compile time
+         (10 - 20 s) falls here and not on the first call. A step that fails is left out: the pictures are made without it, slower
+    """
+    import torch
+    try:
+        pipe.transformer.set_attention_backend("_native_flash")
+        _draw(pipe, "a red ball", 512, 512, 0)
+    except Exception as e:
+        print("image: flash attention not used: %s" % str(e)[:200], file=sys.stderr, flush=True)
+        pipe.transformer.set_attention_backend("native")
+    try:
+        pipe.transformer.compile_repeated_blocks(dynamic=True)
+        _draw(pipe, "a red ball", 1024, 1024, 0)
+    except Exception as e:
+        print("image: blocks not compiled: %s" % str(e)[:200], file=sys.stderr, flush=True)
+        torch.compiler.set_stance("force_eager")
+    return pipe
+
+
+def _draw(pipe, prompt, w, h, seed):
+    """
+    in:  pipe — the pipeline; prompt, w, h — checked arguments; seed — of the starting noise
+    out: the picture (PIL image)
+    """
+    import torch
+    with torch.inference_mode():
+        return pipe(prompt=prompt, width=w, height=h, num_inference_steps=STEPS, guidance_scale=0.0,
+                    generator=torch.Generator("cuda").manual_seed(seed)).images[0]
 
 
 def _side(v, name):
@@ -139,15 +173,13 @@ def tool_create(a):
     import torch
     seed = random.randrange(1 << 31)
     try:
-        with torch.inference_mode():
-            img = _state["pipe"](prompt=prompt[:2000], width=w, height=h, num_inference_steps=STEPS, guidance_scale=0.0,
-                                 generator=torch.Generator("cuda").manual_seed(seed)).images[0]
+        img = _draw(_state["pipe"], prompt[:2000], w, h, seed)
     finally:
         # the picture's working memory back to the GPU: kept by torch's cache it stays taken (about 5 GB at 1024 x 1024),
         # and the engine and the other tool servers on the same GPU (OCR) cannot use it
         torch.cuda.empty_cache()
     buf = io.BytesIO()
-    img.save(buf, "PNG")
+    img.save(buf, "PNG", compress_level=1)              # the same pixels as level 6, about 7 % larger, 0.1 s instead of 0.4 s
     return [{"type": "text", "text": "made a %dx%d image (seed %d)" % (w, h, seed)}, _png_part(buf.getvalue(), prompt)]
 
 
