@@ -4382,6 +4382,8 @@ struct qml_runner_mix_ops_t
 };
 
 
+qml_tensor_status_t pf_route(qml_runner * d, const qml_tensor_mhc_t * p);
+
 //------------------------------------------------------------
 //Func : mix_mhc_route_step
 //the decode step's multi-stream residual: the attention site's selector (qml_runner_mix_ops; the body of layer_at as it was)
@@ -4399,7 +4401,7 @@ qml_tensor_status_t mix_mhc_route_step(step_t & c, uint32_t l)
     [[maybe_unused]] const void *& lg_bf = *c.lg_bf_at;
     [[maybe_unused]] uint32_t & n_mr = *c.n_mr;
     [[maybe_unused]] const bool shx = c.shx, fmix = c.fmix, madd = c.madd;
-    if ((r = qml_tensor_mhc_route(&site, d->st)) != QML_TENSOR_OK)
+    if ((r = pf_route(d, &site)) != QML_TENSOR_OK)
         return d->rec_line = __LINE__, r;
     return QML_TENSOR_OK;
 }
@@ -4434,7 +4436,7 @@ qml_tensor_status_t mix_mhc_mix_step(step_t & c, uint32_t l)
             // is_plan_lg: the site writes h as bf16 too (d->x is free here: no FFN norm), the router's GEMM reads it
             if (site.kind == QML_TENSOR_MHC_GATED && is_plan_lg(d, y, l, S))
                 site.h_bf = d->x, lg_bf = d->lg_bf[l];
-            if ((r = qml_tensor_mhc_route(&site, d->st)) != QML_TENSOR_OK)
+            if ((r = pf_route(d, &site)) != QML_TENSOR_OK)
                 return d->rec_line = __LINE__, r;
             if (mr)
             {
@@ -7503,6 +7505,8 @@ const uint32_t k_pf_i8_rows_cc8 = 256;
 // rows of a call of a Mamba2 layer's output projection (pf_mamba_out). RTX 4090, Cascade-3, prompts of 2,400 to 3,500 tokens: bf16 path
 // 5,880 tokens/s, int8 calls of 64 rows 5,558, 256 5,833, 1,024 5,904; the decode step's matvec 5,072
 const uint32_t k_pf_mamba_rows = 256;
+// the same on compute capability 10.x (sm100_i8_gemm; B200, 2,688 x 4,096 Q8_0: 1,024 rows in calls of 256 332 us, in one 205; the same bits)
+const uint32_t k_pf_mamba_rows_cc10 = 1024;
 
 // shortest passes: weight matmuls of at most this many rows on the decode step's matvec (one read of the weights for all rows,
 // no 64-row tile). H200 pass compute, int8 kernel against matvec: 2 rows 7.7 / 6.1 ms (Llama-3.1-8B Q8_0), 8.2 / 5.1
@@ -7545,7 +7549,7 @@ uint32_t pf_i8_rows(int type)
 bool pf_i8_takes(const qml_runner * d, const qml_runner_w_t & w, uint32_t k, uint32_t T)
 {
     // Q8_0 rows the int8 kernel reads 16 bytes at a time (sm90_i8_gemm): an MLA k_b row of 128 values is 136 bytes
-    return !d->m.batch_invariant && d->pf_i8q && k <= d->pf_i8_k && T <= pf_i8_rows(w.type) && d->dev->i8_supported && d->dev->i8_supported(w.type, w.ne1, k) &&
+    return !d->m.batch_invariant && d->pf_i8q && k <= d->pf_i8_k && T <= pf_i8_rows(w.type) && d->dev && d->dev->i8_supported && !d->dev->i8_long_only && d->dev->i8_supported(w.type, w.ne1, k) &&
            (w.type != QML_TENSOR_T_Q8_0 || (w.nb1 % 16 == 0 && QML_PTR_CAST(uintptr_t, w.data) % 16 == 0));
 }
 
@@ -7825,10 +7829,10 @@ bool pf_grow(qml_runner * d, uint32_t T)
         d->pf_g = d->pf_u = nullptr;
         ok = cudaMalloc(&d->pf_g, QML_CAST(size_t, cap) * d->ff * 4) == cudaSuccess && cudaMalloc(&d->pf_u, QML_CAST(size_t, cap) * d->ff * 4) == cudaSuccess;
     }
-    if (ok && !d->pf_i8q && ((d->dev && d->dev->i8_gemm) || m.mamba_p))
+    if (ok && !d->pf_i8q && ((d->dev && d->dev->i8_gemm && !d->dev->i8_long_only) || m.mamba_p))
     {
         // short passes' int8 input rows, the widest input of a matmul, once
-        const uint32_t most = std::max(std::max(k_pf_i8_rows, is_cc8() ? k_pf_i8_rows_cc8 : 0u), m.mamba_p ? k_pf_mamba_rows : 0u);
+        const uint32_t most = std::max(std::max(k_pf_i8_rows, is_cc8() ? k_pf_i8_rows_cc8 : 0u), m.mamba_p ? (is_cc10() ? k_pf_mamba_rows_cc10 : k_pf_mamba_rows) : 0u);
         d->pf_i8_k = std::max(std::max(std::max(E, OD), d->ff), m.mamba_p ? m.rec.Hv * m.mamba_p : 0u);
         const uint32_t R = d->dev && d->dev->i8_gemm ? d->dev->i8_rows(most) : most;
         if (cudaMalloc(&d->pf_i8q, QML_CAST(size_t, R) * d->pf_i8_k) != cudaSuccess || cudaMalloc(&d->pf_i8d, QML_CAST(size_t, R) * d->pf_i8_k / 32 * 4) != cudaSuccess ||
@@ -8127,8 +8131,8 @@ qml_tensor_status_t nk_attn_rounds(const qml_attention_t * an, const qml_tensor_
 
 //------------------------------------------------------------
 //Func : pf_route
-//a prefill pass's site read: the device kind's (qml_device_ops_t.mhc_route) when it takes the site and batch invariance is off
-//(its sums run in the tensor cores' order), else qml_tensor_mhc_route
+//a prefill pass's or a decode step's site read: the device kind's (qml_device_ops_t.mhc_route) when it takes the site and batch
+//invariance is off (its sums run in the tensor cores' order), else qml_tensor_mhc_route
 //  in: d; p — the site
 // out: status
 //------------------------------------------------------------
@@ -8597,7 +8601,7 @@ qml_tensor_status_t pf_mamba_out(qml_runner * d, const qml_runner_w_t & w, const
         return pf_mm(d, w, in, k, k, T, out, w.ne1, false, QML_TENSOR_T_F32);
     const bool dev = d->dev && d->dev->i8_gemm && d->dev->i8_supported && d->dev->i8_supported(w.type, w.ne1, k) &&
                      (w.type != QML_TENSOR_T_Q8_0 || (w.nb1 % 16 == 0 && QML_PTR_CAST(uintptr_t, w.data) % 16 == 0));
-    const uint32_t piece = dev ? k_pf_mamba_rows : QML_TENSOR_MV_MAX_S;
+    const uint32_t piece = !dev ? QML_TENSOR_MV_MAX_S : is_cc10() ? k_pf_mamba_rows_cc10 : k_pf_mamba_rows;
     for (uint32_t off = 0; off < T; off += piece)
     {
         const uint32_t n = std::min(piece, T - off);

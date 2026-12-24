@@ -3,7 +3,8 @@
 //
 // device/qml_device_sm100.cpp — the B200 module's device kernel set (device/qml_device.h): the tcgen05
 // expert block and split-wide attention of qml_device_sm100_moe.cu / qml_device_sm100_attn.cu, the gated delta net chunk
-// kernel of qml_device_sm100_gdn.cu and the grouped int8 expert matmuls of qml_device_sm100_i8.cu.
+// kernel of qml_device_sm100_gdn.cu, the grouped int8 expert matmuls of qml_device_sm100_i8.cu and a pass's int8 matmul of
+// qml_device_sm100_i8_gemm.cu.
 
 #include "device/qml_device.h"
 #include "device/sm100/qml_device_sm100.h"
@@ -30,9 +31,9 @@ qml_tensor_status_t moe_ffn(void * m, const qml_tensor_moe_ffn_t * f, int quant,
 }
 
 const qml_device_ops_t k_set = { "sm100 tcgen05", moe_create, moe_destroy, sm100_moe_supported, moe_ffn,
-                                  sm100_attn_supported, sm100_attn_ws_bytes, sm100_attn, nullptr, nullptr, nullptr, sm100_i8_group_supported, sm100_i8_group_gemm,
+                                  sm100_attn_supported, sm100_attn_ws_bytes, sm100_attn, sm100_i8_supported, sm100_i8_rows, sm100_i8_gemm, sm100_i8_group_supported, sm100_i8_group_gemm,
                                   sm100_attn_dev_supported, sm100_attn_dev_ws_bytes, sm100_attn_dev, sm100_gdn_supported, sm100_gdn, sm100_mhc_supported, sm100_mhc_route, nullptr, sm100_dense_supported, sm100_dense,
-                                  sm100_dense_set_supported, sm100_dense_set };
+                                  sm100_dense_set_supported, sm100_dense_set, 0, 0, 0, 0, 1 };
 }   // namespace
 
 //------------------------------------------------------------

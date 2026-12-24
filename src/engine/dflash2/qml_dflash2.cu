@@ -537,7 +537,7 @@ dflash2 * dflash2_open(const char * path, const dflash2_target_t & t, uint32_t n
             miss = name + " (device memory)";
             return w;
         }
-        w.i8 = d->ops && d->ops->i8_gemm && d->ops->i8_supported && w.type != QML_TENSOR_T_BF16 && w.type != QML_TENSOR_T_F16 && w.type != QML_TENSOR_T_F32 &&
+        w.i8 = d->ops && d->ops->i8_gemm && d->ops->i8_supported && !d->ops->i8_long_only && w.type != QML_TENSOR_T_BF16 && w.type != QML_TENSOR_T_F16 && w.type != QML_TENSOR_T_F32 &&
                d->ops->i8_supported(w.type, n_out, K) && w.nb1 % 16 == 0;
         return w;
     };
@@ -742,7 +742,7 @@ int dflash2_draft(dflash2 * d, uint32_t slot, int32_t anchor, int32_t pos, uint3
         return err = "drafter: final norm", -1;
     w_t ow;
     ow.type = d->t.out_type, ow.d = QML_CONST_CAST(void *, d->t.out), ow.nb1 = d->t.out_nb1, ow.n = V, ow.K = E;
-    ow.i8 = d->ops && d->ops->i8_gemm && d->ops->i8_supported && d->ops->i8_supported(ow.type, V, E) && ow.nb1 % 16 == 0;
+    ow.i8 = d->ops && d->ops->i8_gemm && d->ops->i8_supported && !d->ops->i8_long_only && d->ops->i8_supported(ow.type, V, E) && ow.nb1 % 16 == 0;
     if (mm(d, ow, d->xn + E, E, n, d->logits, V) != 0 || mm(d, d->sel_hidden, d->xn + E, E, n, d->sel, d->R) != 0)
         return err = "drafter: logits", -1;
     topk_part_k<16><<<dim3(n, k_parts), 256, 0, d->st>>>(d->logits, V, V, d->ti, d->tv);
@@ -800,7 +800,7 @@ int dflash2_argmax(dflash2 * d, const float * h, uint32_t rows, int32_t * ids, s
         return err = "drafter: rows", -1;
     w_t out;
     out.type = d->t.out_type, out.d = QML_CONST_CAST(void *, d->t.out), out.nb1 = d->t.out_nb1, out.n = V, out.K = E;
-    out.i8 = d->ops && d->ops->i8_gemm && d->ops->i8_supported && d->ops->i8_supported(out.type, V, E) && out.nb1 % 16 == 0;
+    out.i8 = d->ops && d->ops->i8_gemm && d->ops->i8_supported && !d->ops->i8_long_only && d->ops->i8_supported(out.type, V, E) && out.nb1 % 16 == 0;
     if (cudaMemcpyAsync(d->xn, h, QML_CAST(size_t, rows) * E * 4, cudaMemcpyHostToDevice, d->st) != cudaSuccess ||
         mm(d, out, d->xn, E, rows, d->logits, V) != 0)
         return err = "drafter: target logits", -1;

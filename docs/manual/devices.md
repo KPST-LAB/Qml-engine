@@ -76,8 +76,9 @@ model. With `--embed-model` the memory search (RIG) is on; the archive (TAWT) is
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4096 --batch 256 --prefill-batch 512 --expert-host on --ple-host file --embed-model none` | off (section 4) |
 
 `--batch-invariant` is `on` when it is not given: a request's results depend as little as possible on the requests
-beside it ([install.md](install.md), `--batch-invariant`). With many users at once `--batch-invariant off` is faster. The speeds of section 5 were measured with the
-options listed there, not with this table's.
+beside it ([install.md](install.md), `--batch-invariant`). On a GPU that holds the whole model `--batch-invariant off` is faster,
+most with many users (Qwen4-35B-A3B, 32 users: B200 3,144 -> 3,886 tokens/s, H200 2,473 -> 3,032); with the experts in host memory
+(RTX 4090) keep `on`. The speeds of section 5 were measured with the options listed there, not with this table's.
 
 ## 4. Jetson AGX Orin 32 GB: memory limits
 

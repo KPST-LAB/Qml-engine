@@ -6,6 +6,9 @@
   the question, so a question about the last answer is no longer answered from an older one.
 - **Nemotron-Labs Cascade-3, long prompts:** better answers from the quantized GGUF file: long prompts now use the same
   arithmetic as the generated tokens. RTX 4090, 34 questions for the end of a long list: 17 -> 31 right.
+- **Nemotron-Labs Cascade-3 on the B200 and the Jetson AGX Thor:** long prompts use an int8 kernel on the GPU's tensor cores.
+  First token: B200, about 3,900 tokens 895 -> 682 ms; Thor, 4,669 tokens 5.6 -> 4.6 s.
+- **Qwen4-35B-A3B on the B200** (`--batch-invariant off`): 64 users 5,631 -> 5,731 tokens/s, one user 276 -> 279 tokens/s.
 - **A client that sends the whole conversation:** a short question after an answer that filled the context no longer fails
   with HTTP 400. That answer goes to the archive, so the new answer does not know it.
 - **Copied programs** load the `libqml_*.so` files beside them; before, they looked in the folder of the build.

@@ -82,6 +82,16 @@ size_t sm100_attn_ws_bytes(const qml_attention_t * p, const qml_tensor_seq_pos_t
 qml_tensor_status_t sm100_attn(const qml_attention_t * p, const qml_tensor_seq_pos_t * seqs, uint32_t n_seqs, void * ws, size_t ws_bytes, cudaStream_t st);
 
 //------------------------------------------------------------
+//Func : sm100_i8_supported / sm100_i8_rows / sm100_i8_gemm
+//the device set's i8_supported / i8_rows / i8_gemm (device/qml_device.h; qml_device_sm100_i8_gemm.cu)
+//  in: as qml_device_ops_t
+// out: as qml_device_ops_t
+//------------------------------------------------------------
+int sm100_i8_supported(int w_type, uint32_t n_rows, uint32_t K);
+uint32_t sm100_i8_rows(uint32_t T);
+qml_tensor_status_t sm100_i8_gemm(const qml_device_i8_gemm_t * g, cudaStream_t st);
+
+//------------------------------------------------------------
 //Func : sm100_i8_group_supported / sm100_i8_group_gemm
 //the device set's i8_group_supported / i8_group_gemm (device/qml_device.h; qml_device_sm100_i8.cu): MXFP4 experts
 //  in: as qml_device_ops_t

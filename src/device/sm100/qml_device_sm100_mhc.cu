@@ -14,6 +14,8 @@
 //                0.5 tanh(0.5 g) + 0.5; other bits than g_term_k's exact form): W_up's output never reaches memory (the tensor
 //                library's GEMM path writes it, 16 KB a row, and g_term_k reads it back); one block an SM over the jobs, the
 //                normed streams in and the outputs out by TMA (vLLM's hc_up_gate_mix_kernel moves its data the same way)
+// A decode step's 33 .. 64 rows (fp32 streams, with the previous site's mix or not) take two kernels (few_route): mhc_few_down_k
+// (mix, RMS, W_down, SiLU) and mhc_few_up_k (W_up, the read).
 // The workspace rows keep the tensor library's layout (qml_tensor_mhc_t.ws).
 
 #include "qml/qml_platform.h"
@@ -410,6 +412,471 @@ __global__ void __launch_bounds__(576, 1) mhc_up_k(const __grid_constant__ CUten
 }
 
 //------------------------------------------------------------
+//Func : cl_sync / cl_put
+//every thread of the cluster's CTAs: arrive (release) and wait (acquire); a float to a shared address of this CTA in the shared
+//memory of CTA q of the cluster (visible there after the next cl_sync)
+//  in: as each
+// out: none
+//------------------------------------------------------------
+__device__ __forceinline__ void cl_sync()
+{
+    asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+__device__ __forceinline__ void cl_put(uint32_t a, uint32_t q, float v)
+{
+    uint32_t r;
+    asm("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(q));
+    asm volatile("st.shared::cluster.f32 [%0], %1;" ::"r"(r), "f"(v) : "memory");
+}
+
+constexpr uint32_t k_few_nt = 32;      // token rows a CTA of the decode kernels takes (the MMA's N)
+constexpr uint32_t k_few_dt = 32;      // token rows a CTA of mhc_few_down_k takes
+constexpr uint32_t k_few_tg = 3;       // token groups of mhc_few_down_k: 2 x 3 clusters of 16 are resident at once on 148 SMs (8 are not)
+constexpr uint32_t k_few_tc = 2 * k_few_dt < 32 ? 32 : 2 * k_few_dt;   // its Tensor Memory columns (W_down's and W_inj's sums)
+constexpr uint32_t k_few_cl = 16;      // CTAs of a cluster of mhc_few_down_k: 8,192 values of a flattened row in chunks of 512
+constexpr uint32_t k_few_ck = 512;
+constexpr uint32_t k_few_w = k_few_ck / 64 * 16384, k_few_wj = k_few_ck / 64 * 1024, k_few_x = k_few_ck / 64 * k_few_dt * 128;
+constexpr size_t k_few_down_smem = k_few_w + k_few_wj + k_few_x + k_few_cl * (k_few_dt * 10 + 8) * 4 + 1024;
+constexpr size_t k_few_up_smem = 65536 + 4 * k_few_nt * 128 + 1024;
+
+//------------------------------------------------------------
+//Func : mhc_few_down_k
+//a decode step's rows (fp32 streams): the previous site's mix, the streams' RMS, W_down and W_inj and the SiLU in one kernel.
+//Grid (128 rows of W_down, 16 chunks of 512 values of the flattened streams, tr token rows), the 16 chunks one cluster; 544
+//threads: warps 0 - 15 read x (with mc x_i + mc_i (mh - ma), written to xw by row block 0), stage x norm_w as bf16 (the
+//MMA's N side) and sum its squares; warp 16 lane 0 the weight tiles (TMA, before the wait: nothing in the step writes them)
+//and the products (M 128, N 32, K 512; row block 0 also W_inj's 4 rows into more columns). Every CTA puts its sums and squares into the shared memory
+//of the CTA that finishes them (CTA q: outputs 8 q .. 8 q + 7), which adds the 4 chunks of a stream, times its r, over the streams:
+//z = silu(d / 4) as bf16 at oz, the inject weights 2 sigmoid(j / 4) into coef, r into the inject slot
+//  in: tw — W_down (box 64 x 128); tj — W_inj (box 64 x 8); x [rows][4][E]; E (2,048); norm_w; rows; tr — token rows a block (up to k_few_dt); ws, wst; oz — float
+//      offset of z in a workspace row; os — of r; coef (or NULL); eps; mc, mh, mh_rs, ma, xw — qml_tensor_mhc_t's mix (mc NULL: none)
+// out: none
+//------------------------------------------------------------
+__global__ void __launch_bounds__(544, 1) mhc_few_down_k(const __grid_constant__ CUtensorMap tw, const __grid_constant__ CUtensorMap tj, const float * x,
+                                                         uint32_t E, const float * norm_w, uint32_t rows, uint32_t tr, float * ws, uint32_t wst, uint32_t oz, uint32_t os,
+                                                         float * coef, float eps, const float * mc, const float * mh, uint64_t mh_rs, const float * ma, float * xw)
+{
+    extern __shared__ uint8_t dsm[];
+    __shared__ __align__(8) uint64_t full, done;
+    __shared__ uint32_t tbs;
+    uint8_t * sw = dsm + ((1024u - (sa(dsm) & 1023u)) & 1023u), * sj = sw + k_few_w, * sx = sj + k_few_wj;
+    // this CTA's outputs: [chunk][token row][8 sums of W_down], W_inj's sums [chunk][2 token rows][4], the squares [chunk][token row][2]
+    float * red = QML_PTR_CAST(float *, sx + k_few_x), * rj = red + k_few_cl * k_few_dt * 8, * rq = rj + k_few_cl * 8;
+    const uint32_t tid = threadIdx.x, warp = tid / 32, lane = tid % 32, q = blockIdx.y, i = q / 4, e0 = (q % 4) * k_few_ck, r0 = blockIdx.z * tr;
+    const uint32_t nr = min(rows - r0, tr), nE = 4 * E, cw = 24;
+    const bool inj = coef && !blockIdx.x;
+    if (!tid)
+    {
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(sa(&full)));
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(sa(&done)));
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    if (warp == 0)
+    {
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;" ::"r"(sa(&tbs)), "r"(k_few_tc));
+        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    }
+    __syncthreads();
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+    const uint32_t tb = tbs;
+    if (warp == 16)
+    {
+        if (!lane)
+        {
+            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(sa(&full)), "r"(inj ? k_few_w + k_few_wj : k_few_w) : "memory");
+            for (uint32_t kg = 0; kg < k_few_ck / 64; kg++)
+            {
+                asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                             ::"r"(sa(sw + kg * 16384)), "l"(&tw), "r"(q * k_few_ck + kg * 64), "r"(blockIdx.x * 128), "r"(sa(&full)) : "memory");
+                if (inj)
+                    asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                                 ::"r"(sa(sj + kg * 1024)), "l"(&tj), "r"(q * k_few_ck + kg * 64), "r"(0), "r"(sa(&full)) : "memory");
+            }
+        }
+        qml_tensor_griddep_wait();
+    }
+    else
+    {
+        // (token row, half of the chunk) c = warp + 16 p, p 0 .. 3: 256 neighbouring values a warp
+        float4 ga[2], gb[2];
+#pragma unroll
+        for (int hf = 0; hf < 2; hf++)
+        {
+            const float * g = norm_w + i * E + e0 + hf * 256 + lane * 8;
+            ga[hf] = *QML_PTR_CAST(const float4 *, g), gb[hf] = *QML_PTR_CAST(const float4 *, g + 4);
+        }
+        qml_tensor_griddep_wait();
+        constexpr int NP = k_few_dt / 8;                                // pieces a lane
+        float4 xa[NP], xb[NP], ha[NP], hb[NP], aa[NP], ab[NP];
+        float mv[NP];
+#pragma unroll
+        for (int p = 0; p < NP; p++)
+        {
+            const uint32_t c = warp + 16 * p, tk = c / 2, e = e0 + (c & 1) * 256 + lane * 8;
+            xa[p] = xb[p] = ha[p] = hb[p] = aa[p] = ab[p] = make_float4(0.f, 0.f, 0.f, 0.f), mv[p] = 0.f;
+            if (tk >= nr)
+                continue;
+            const size_t gr = r0 + tk;
+            const float * xp = x + gr * nE + i * E + e;
+            xa[p] = *QML_PTR_CAST(const float4 *, xp), xb[p] = *QML_PTR_CAST(const float4 *, xp + 4);
+            if (mc)
+            {
+                mv[p] = mc[gr * cw + i];
+                ha[p] = *QML_PTR_CAST(const float4 *, mh + gr * mh_rs + e), hb[p] = *QML_PTR_CAST(const float4 *, mh + gr * mh_rs + e + 4);
+                aa[p] = *QML_PTR_CAST(const float4 *, ma + gr * E + e), ab[p] = *QML_PTR_CAST(const float4 *, ma + gr * E + e + 4);
+            }
+        }
+#pragma unroll
+        for (int p = 0; p < NP; p++)
+        {
+            const uint32_t c = warp + 16 * p, tk = c / 2, hf = c & 1, e = hf * 256 + lane * 8;
+            if (tk >= tr)                                            // no row there: the product's columns are not read
+                break;
+            float4 u = xa[p], v = xb[p];
+            if (mc)
+            {
+                // the mix of the site before, as g_mix_k: x_i + coef_i (h - a)
+                const float m = mv[p];
+                u = make_float4(u.x + m * (ha[p].x - aa[p].x), u.y + m * (ha[p].y - aa[p].y), u.z + m * (ha[p].z - aa[p].z), u.w + m * (ha[p].w - aa[p].w));
+                v = make_float4(v.x + m * (hb[p].x - ab[p].x), v.y + m * (hb[p].y - ab[p].y), v.z + m * (hb[p].z - ab[p].z), v.w + m * (hb[p].w - ab[p].w));
+            }
+            xa[p] = u, xb[p] = v;
+            const float4 a4 = ga[hf], b4 = gb[hf];
+            const __nv_bfloat162 p0 = __floats2bfloat162_rn(u.x * a4.x, u.y * a4.y), p1 = __floats2bfloat162_rn(u.z * a4.z, u.w * a4.w);
+            const __nv_bfloat162 p2 = __floats2bfloat162_rn(v.x * b4.x, v.y * b4.y), p3 = __floats2bfloat162_rn(v.z * b4.z, v.w * b4.w);
+            uint4 k4;
+            k4.x = *QML_PTR_CAST(const uint32_t *, &p0), k4.y = *QML_PTR_CAST(const uint32_t *, &p1);
+            k4.z = *QML_PTR_CAST(const uint32_t *, &p2), k4.w = *QML_PTR_CAST(const uint32_t *, &p3);
+            // K group e / 64, row tk, 16-byte piece ^ row % 8 (128-byte swizzle)
+            *QML_PTR_CAST(uint4 *, sx + (e / 64) * (k_few_dt * 128) + tk * 128 + ((((e % 64) / 8) ^ (tk & 7)) << 4)) = k4;
+        }
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncthreads();
+        // while the products run: the mixed streams out, the chunk's squares to every CTA of the cluster
+#pragma unroll
+        for (int p = 0; p < NP; p++)
+        {
+            const uint32_t c = warp + 16 * p, tk = c / 2, hf = c & 1;
+            if (tk >= nr)
+                break;
+            const float4 u = xa[p], v = xb[p];
+            if (mc && !blockIdx.x)
+            {
+                float * xp = xw + QML_CAST(size_t, r0 + tk) * nE + i * E + e0 + hf * 256 + lane * 8;
+                *QML_PTR_CAST(float4 *, xp) = u, *QML_PTR_CAST(float4 *, xp + 4) = v;
+            }
+            const float t = warp_sum(u.x * u.x + u.y * u.y + u.z * u.z + u.w * u.w + v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
+            if (lane < k_few_cl)
+                cl_put(sa(rq + (q * k_few_dt + tk) * 2 + hf), lane, t);
+        }
+    }
+    if (warp == 16)
+    {
+        __syncthreads();
+        if (!lane)
+        {
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            mbar_wait(&full, 0);
+            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+            // bf16 A (weight rows) and B (token rows), fp32 sums, M 128, N k_few_dt
+            const uint32_t idesc = (1u << 4) | (1u << 7) | (1u << 10) | ((k_few_dt >> 3) << 17) | ((128u >> 4) << 24);
+            for (uint32_t kg = 0; kg < k_few_ck / 64; kg++)
+#pragma unroll
+                for (uint32_t k = 0; k < 4; k++)
+                {
+                    const uint64_t b = desc_k(sx + kg * (k_few_dt * 128)) + 2 * k;
+                    const uint32_t ac = (kg | k) ? 1u : 0u;
+                    asm volatile("{\n.reg .pred p;\nsetp.ne.b32 p, %4, 0;\ntcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n}"
+                                 ::"r"(tb), "l"(desc_k(sw + kg * 16384) + 2 * k), "l"(b), "r"(idesc), "r"(ac));
+                    if (inj)                                         // rows 4 .. 127 of this product: other tiles' bytes, not read
+                        asm volatile("{\n.reg .pred p;\nsetp.ne.b32 p, %4, 0;\ntcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n}"
+                                     ::"r"(tb + k_few_dt), "l"(desc_k(sj + kg * 1024) + 2 * k), "l"(b), "r"(idesc), "r"(ac));
+                }
+            asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(sa(&done)) : "memory");
+        }
+    }
+    if (warp < 4)
+    {
+        mbar_wait(&done, 0);
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+        uint32_t g[k_few_dt], j[k_few_dt];
+        const uint32_t tl = tb + ((warp * 32) << 16);
+#pragma unroll
+        for (uint32_t c = 0; c < k_few_dt; c += 8)
+            TLD8((g + c), tl + c);
+        if (inj && !warp)
+#pragma unroll
+            for (uint32_t c = 0; c < k_few_dt; c += 8)
+                TLD8((j + c), tl + k_few_dt + c);
+        asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+#pragma unroll
+        for (uint32_t c = 0; c < k_few_dt; c++)
+            if (c < nr)
+                cl_put(sa(red + (q * k_few_dt + c) * 8 + tid % 8), tid / 8, __uint_as_float(g[c]));
+        if (inj && tid < 4)
+#pragma unroll
+            for (uint32_t c = 0; c < k_few_dt; c++)
+                if (c < nr)
+                    cl_put(sa(rj + (q * 2 + c / k_few_cl) * 4 + tid), c % k_few_cl, __uint_as_float(j[c]));
+        asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+    }
+    cl_sync();
+    // CTA q: outputs 8 q .. + 7 of every token row (4 a thread), and W_inj's 4 of token rows q, q + 16
+    if (tid < 2 * k_few_dt + 2)
+    {
+        const bool jn = tid >= 2 * k_few_dt;
+        const uint32_t w = tid - 2 * k_few_dt, tk = jn ? q + w * k_few_cl : tid / 2, o = jn ? 0u : q * 8 + (tid & 1) * 4;
+        if (tk < nr && (!jn || inj))
+        {
+            float r[4];
+            float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+            for (uint32_t k = 0; k < 4; k++)                         // a stream: 4 chunks
+            {
+                float t = 0.f;
+                float4 u = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+                for (uint32_t c = 4 * k; c < 4 * k + 4; c++)
+                {
+                    const float2 e2 = *QML_PTR_CAST(const float2 *, rq + (c * k_few_dt + tk) * 2);
+                    const float4 v = *QML_PTR_CAST(const float4 *, jn ? rj + (c * 2 + w) * 4 : red + (c * k_few_dt + tk) * 8 + (tid & 1) * 4);
+                    t += e2.x + e2.y, u.x += v.x, u.y += v.y, u.z += v.z, u.w += v.w;
+                }
+                r[k] = rsqrtf(t / QML_CAST(float, E) + eps);
+                s.x += r[k] * u.x, s.y += r[k] * u.y, s.z += r[k] * u.z, s.w += r[k] * u.w;
+            }
+            if (!blockIdx.x && !q && !jn && !(tid & 1))
+                *QML_PTR_CAST(float4 *, ws + QML_CAST(size_t, r0 + tk) * wst + os) = make_float4(r[0], r[1], r[2], r[3]);
+            s.x *= 0.25f, s.y *= 0.25f, s.z *= 0.25f, s.w *= 0.25f;
+            const float4 g = make_float4(1.f / (1.f + expf(-s.x)), 1.f / (1.f + expf(-s.y)), 1.f / (1.f + expf(-s.z)), 1.f / (1.f + expf(-s.w)));
+            if (jn)
+                *QML_PTR_CAST(float4 *, coef + QML_CAST(size_t, r0 + tk) * cw) = make_float4(2.f * g.x, 2.f * g.y, 2.f * g.z, 2.f * g.w);
+            else
+            {
+                const __nv_bfloat162 p0 = __floats2bfloat162_rn(s.x * g.x, s.y * g.y), p1 = __floats2bfloat162_rn(s.z * g.z, s.w * g.w);
+                *QML_PTR_CAST(uint2 *, QML_PTR_CAST(__nv_bfloat16 *, ws + QML_CAST(size_t, r0 + tk) * wst + oz) + blockIdx.x * 128 + o) =
+                    make_uint2(*QML_PTR_CAST(const uint32_t *, &p0), *QML_PTR_CAST(const uint32_t *, &p1));
+            }
+        }
+    }
+    __syncthreads();
+    if (warp == 0)
+        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" ::"r"(tb), "r"(k_few_tc));
+}
+
+//------------------------------------------------------------
+//Func : mhc_few_up_k
+//the read after mhc_few_down_k: block per (32 values of every stream, 32 token rows), 160 threads. The MMA's 128 rows are
+//W_up's in the order (8 values, stream, value): a warp holds 8 values of the 4 streams, so the mean over the streams stays
+//inside it (tokens halved at each of the two exchanges, (0 + 2) + (1 + 3)). Warp 4 lane 0 the tiles (W_up before the wait)
+//and the products (M 128, N 32, K 256); thread = Tensor Memory lane: its stream's x r norm_w sigmoid(g) (sigmoid as mhc_up_k)
+//  in: tw — W_up (3D: 256 values, E, 4 streams; box 64 x 8 x 4); tz — workspace rows as bf16 (box 64 x 32); x; E; norm_w; rows;
+//      ws, wst; oz, os — float offsets of z and r; h (or NULL), h_rs; a, hb (or NULL)
+// out: none
+//------------------------------------------------------------
+__global__ void __launch_bounds__(160) mhc_few_up_k(const __grid_constant__ CUtensorMap tw, const __grid_constant__ CUtensorMap tz, const float * x, uint32_t E,
+                                                    const float * norm_w, uint32_t rows, const float * ws, uint32_t wst, uint32_t oz, uint32_t os, float * h,
+                                                    uint64_t h_rs, float * a, __nv_bfloat16 * hb)
+{
+    extern __shared__ uint8_t dsm[];
+    __shared__ __align__(8) uint64_t full, done;
+    __shared__ uint32_t tbs;
+    __shared__ float rv[k_few_nt][4];
+    uint8_t * sw = dsm + ((1024u - (sa(dsm) & 1023u)) & 1023u), * sz = sw + 65536;
+    const uint32_t tid = threadIdx.x, warp = tid / 32, lane = tid % 32, e0 = blockIdx.x * 32, r0 = blockIdx.y * k_few_nt, nr = min(rows - r0, k_few_nt);
+    if (!tid)
+    {
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(sa(&full)));
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(sa(&done)));
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    if (warp == 0)
+    {
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;" ::"r"(sa(&tbs)), "r"(32));
+        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    }
+    __syncthreads();
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+    const uint32_t tb = tbs;
+    if (warp == 4)
+    {
+        if (!lane)
+        {
+            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(sa(&full)), "r"(65536u + 4 * k_few_nt * 128) : "memory");
+            for (uint32_t kg = 0; kg < 4; kg++)
+                for (uint32_t w = 0; w < 4; w++)
+                    asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"
+                                 ::"r"(sa(sw + kg * 16384 + w * 4096)), "l"(&tw), "r"(kg * 64), "r"(e0 + w * 8), "r"(0), "r"(sa(&full)) : "memory");
+        }
+        qml_tensor_griddep_wait();
+        if (!lane)
+        {
+            for (uint32_t kg = 0; kg < 4; kg++)
+                asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                             ::"r"(sa(sz + kg * (k_few_nt * 128))), "l"(&tz), "r"(oz * 2 + kg * 64), "r"(r0), "r"(sa(&full)) : "memory");
+            mbar_wait(&full, 0);
+            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+            const uint32_t idesc = (1u << 4) | (1u << 7) | (1u << 10) | ((k_few_nt >> 3) << 17) | ((128u >> 4) << 24);
+            for (uint32_t kg = 0; kg < 4; kg++)
+#pragma unroll
+                for (uint32_t k = 0; k < 4; k++)
+                    asm volatile("{\n.reg .pred p;\nsetp.ne.b32 p, %4, 0;\ntcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n}"
+                                 ::"r"(tb), "l"(desc_k(sw + kg * 16384) + 2 * k), "l"(desc_k(sz + kg * (k_few_nt * 128)) + 2 * k), "r"(idesc),
+                                   "r"((kg | k) ? 1u : 0u));
+            asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(sa(&done)) : "memory");
+        }
+        __syncthreads();
+    }
+    else
+    {
+        const uint32_t s = lane / 8, e = e0 + warp * 8 + lane % 8;
+        const float nw = norm_w[s * E + e];
+        qml_tensor_griddep_wait();
+        float v[k_few_nt];
+#pragma unroll
+        for (uint32_t c = 0; c < k_few_nt; c++)
+            v[c] = c < nr ? x[(QML_CAST(size_t, r0 + c) * 4 + s) * E + e] : 0.f;
+        rv[tid / 4][tid % 4] = tid / 4 < nr ? ws[QML_CAST(size_t, r0 + tid / 4) * wst + os + tid % 4] : 0.f;
+        __syncthreads();
+        mbar_wait(&done, 0);
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+        uint32_t g[k_few_nt];
+#pragma unroll
+        for (uint32_t c = 0; c < k_few_nt; c += 8)
+            TLD8((g + c), tb + ((warp * 32) << 16) + c);
+        asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+#pragma unroll
+        for (uint32_t c = 0; c < k_few_nt; c++)
+        {
+            float th;
+            asm("tanh.approx.f32 %0, %1;" : "=f"(th) : "f"(0.5f * __uint_as_float(g[c])));
+            v[c] = v[c] * rv[c][s] * nw * __fmaf_rn(0.5f, th, 0.5f);
+        }
+        // tokens 2 c + (stream / 2), then 2 (2 c + stream % 2) + ..: 8 a thread
+        const uint32_t b1 = lane >> 4, b0 = (lane >> 3) & 1;
+#pragma unroll
+        for (uint32_t c = 0; c < 16; c++)
+            v[c] = (b1 ? v[2 * c + 1] : v[2 * c]) + __shfl_xor_sync(0xffffffffu, b1 ? v[2 * c] : v[2 * c + 1], 16);
+#pragma unroll
+        for (uint32_t c = 0; c < 8; c++)
+            v[c] = ((b0 ? v[2 * c + 1] : v[2 * c]) + __shfl_xor_sync(0xffffffffu, b0 ? v[2 * c] : v[2 * c + 1], 8)) * 0.25f;
+#pragma unroll
+        for (uint32_t c = 0; c < 8; c++)
+        {
+            const uint32_t tk = 4 * c + 2 * b0 + b1;
+            if (tk >= nr)
+                continue;
+            const size_t gr = r0 + tk;
+            if (h)
+                h[gr * h_rs + e] = v[c];
+            if (a)
+                a[gr * E + e] = v[c];
+            if (hb)
+                hb[gr * E + e] = __float2bfloat16_rn(v[c]);
+        }
+        asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+    }
+    __syncthreads();
+    if (warp == 0)
+        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" ::"r"(tb), "r"(32));
+}
+
+typedef CUresult (*encode_fn)(CUtensorMap *, CUtensorMapDataType, cuuint32_t, void *, const cuuint64_t *, const cuuint64_t *, const cuuint32_t *,
+                              const cuuint32_t *, CUtensorMapInterleave, CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
+
+//------------------------------------------------------------
+//Func : encode_of
+//  in: none
+// out: the driver's cuTensorMapEncodeTiled, or null
+//------------------------------------------------------------
+encode_fn encode_of()
+{
+    void * fn = nullptr;
+    cudaDriverEntryPointQueryResult q;
+    return cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &q) == cudaSuccess && q == cudaDriverEntryPointSuccess
+               ? QML_PTR_CAST(encode_fn, fn)
+               : nullptr;
+}
+
+//------------------------------------------------------------
+//Func : sm_count
+//  in: none
+// out: the GPU's SMs (one GPU generation a build)
+//------------------------------------------------------------
+uint32_t sm_count()
+{
+    static const uint32_t sms = [] {
+        int dev = 0, v = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        return v > 0 ? QML_CAST(uint32_t, v) : 1u;
+    }();
+    return sms;
+}
+
+//------------------------------------------------------------
+//Func : few_route
+//the read of a decode step's rows (33 .. 64, fp32 streams; sm100_mhc_supported) with the previous site's mix or not:
+//mhc_few_down_k and mhc_few_up_k. Workspace row: z (bf16 [R]) at its start, r in the inject slot
+//  in: p — the site; st
+// out: status
+//------------------------------------------------------------
+qml_tensor_status_t few_route(const qml_tensor_mhc_t * p, cudaStream_t st)
+{
+    static const encode_fn f = encode_of();
+    const bool set = qml_tensor_per_device<bool>([&] {
+        return cudaFuncSetAttribute(mhc_few_down_k, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k_few_down_smem)) == cudaSuccess &&
+               cudaFuncSetAttribute(mhc_few_down_k, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+               cudaFuncSetAttribute(mhc_few_up_k, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k_few_up_smem)) == cudaSuccess;
+    });
+    if (!f || !set)
+        return cudaGetLastError(), QML_TENSOR_E_SPACE;
+    const uint32_t E = p->E, R = p->rank, nE = 4 * E, wst = 2 * nE + R + 4, OS = 2 * nE + R, tg = (p->rows + k_few_nt - 1) / k_few_nt;
+    auto enc = [&](CUtensorMap * t, const void * d, uint32_t rank, const cuuint64_t * dims, const cuuint64_t * strides, const cuuint32_t * box) {
+        const cuuint32_t es[3] = { 1, 1, 1 };
+        return f(t, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, rank, QML_CONST_CAST(void *, d), dims, strides, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                 CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+    };
+    const cuuint64_t ddw[2] = { nE, R }, ddj[2] = { nE, 4 }, ddz[2] = { QML_CAST(cuuint64_t, wst) * 2, p->rows }, ddu[3] = { R, E, 4 };
+    const cuuint64_t sdw[1] = { QML_CAST(cuuint64_t, nE) * 2 }, sdz[1] = { QML_CAST(cuuint64_t, wst) * 4 }, sdu[2] = { QML_CAST(cuuint64_t, R) * 2, QML_CAST(cuuint64_t, E) * R * 2 };
+    const cuuint32_t bw[2] = { 64, 128 }, bj[2] = { 64, 8 }, bz[2] = { 64, k_few_nt }, bu[3] = { 64, 8, 4 };
+    CUtensorMap tw{}, tj{}, tz{}, tu{};
+    float * coef = p->w_inj ? p->coef : nullptr;
+    if (!enc(&tw, p->w_down, 2, ddw, sdw, bw) || (coef && !enc(&tj, p->w_inj, 2, ddj, sdw, bj)) || !enc(&tz, p->ws, 2, ddz, sdz, bz) || !enc(&tu, p->w_up, 3, ddu, sdu, bu))
+        return QML_TENSOR_E_CUDA;
+    cudaLaunchConfig_t lc{};
+    lc.gridDim = dim3(R / 128, k_few_cl, k_few_tg), lc.blockDim = dim3(544), lc.dynamicSmemBytes = k_few_down_smem, lc.stream = st;
+    cudaLaunchAttribute at[2];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim.x = 1, at[0].val.clusterDim.y = k_few_cl, at[0].val.clusterDim.z = 1;
+    at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[1].val.programmaticStreamSerializationAllowed = 1;
+    lc.attrs = at, lc.numAttrs = qml_tensor_pdl_on() ? 2 : 1;
+    if (cudaLaunchKernelEx(&lc, mhc_few_down_k, tw, tj, p->x, E, p->norm_w, p->rows, (p->rows + k_few_tg - 1) / k_few_tg, p->ws, wst, 0u, OS, coef, p->eps, p->mix_coef, p->mix_h, p->mix_h_rs, p->mix_a,
+                           p->x_out) != cudaSuccess)
+        return QML_TENSOR_E_CUDA;
+    return qml_tensor_launch(mhc_few_up_k, dim3(E / 32, tg), dim3(160), k_few_up_smem, st, tu, tz, p->mix_coef ? p->x_out : p->x, E, p->norm_w, p->rows, p->ws, wst, 0u, OS,
+                             p->h, p->h_rs, p->w_inj && p->a != p->h ? p->a : nullptr, QML_PTR_CAST(__nv_bfloat16 *, p->h_bf)) == cudaSuccess
+               ? QML_TENSOR_OK
+               : QML_TENSOR_E_CUDA;
+}
+
+//------------------------------------------------------------
+//Func : few_supported
+//  in: p — a site
+// out: true when few_route takes it: the gated kind, bf16 weights, 33 .. 64 rows of fp32 streams, 4 streams of 2,048, rank 256, the
+//      rows and weights 16-byte aligned, on a GPU whose SMs hold mhc_few_down_k's clusters at once
+//------------------------------------------------------------
+bool few_supported(const qml_tensor_mhc_t * p)
+{
+    const auto al = [](const void * q) { return QML_PTR_CAST(uintptr_t, q) % 16 == 0; };
+    return p->rows > k_few_nt && p->rows <= 2 * k_few_nt && p->x_type == QML_TENSOR_T_F32 && p->w_type != QML_TENSOR_T_Q8_0R && p->n == 4 && p->rank == 256 &&
+           p->E * 4 == k_few_cl * k_few_ck && (p->h || p->h_bf) && p->ws && p->norm_w && p->w_down && p->w_up && p->h_rs % 4 == 0 && al(p->x) && al(p->ws) &&
+           al(p->norm_w) && al(p->w_up) && al(p->w_down) && al(p->w_inj) && (!p->w_inj || (p->coef && al(p->coef))) && sm_count() >= 4 * k_few_cl &&
+           (!p->mix_coef || (p->mix_h && p->mix_a && p->x_out && p->x_out != p->x && al(p->mix_h) && al(p->mix_a) && al(p->x_out) && p->mix_h_rs % 4 == 0));
+}
+
+//------------------------------------------------------------
 //Func : tile_maps
 //mhc_up_k's tensor maps: a round's workspace rows read as bf16 (z: box 64 values x 128 rows, 128-byte swizzle; the normed
 //streams: box 32 x 128, 64-byte swizzle; rows past the round read as zeros), W_up [4 E][256] (box 64 x 32, 128-byte
@@ -422,15 +889,7 @@ __global__ void __launch_bounds__(576, 1) mhc_up_k(const __grid_constant__ CUten
 bool tile_maps(CUtensorMap m[6], const float * ws, uint32_t wst, uint32_t S, const void * w_up, uint32_t E, const float * h, uint64_t h_rs, const float * a,
                const void * hb)
 {
-    typedef CUresult (*encode_fn)(CUtensorMap *, CUtensorMapDataType, cuuint32_t, void *, const cuuint64_t *, const cuuint64_t *, const cuuint32_t *,
-                                  const cuuint32_t *, CUtensorMapInterleave, CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
-    static encode_fn f = [] {
-        void * fn = nullptr;
-        cudaDriverEntryPointQueryResult q;
-        return cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &q) == cudaSuccess && q == cudaDriverEntryPointSuccess
-                   ? QML_PTR_CAST(encode_fn, fn)
-                   : nullptr;
-    }();
+    static const encode_fn f = encode_of();
     if (!f)
         return false;
     auto enc = [&](CUtensorMap * t, CUtensorMapDataType ty, const void * p, cuuint64_t d0, cuuint64_t d1, cuuint64_t rb, cuuint32_t b0, cuuint32_t b1,
@@ -455,10 +914,13 @@ bool tile_maps(CUtensorMap m[6], const float * ws, uint32_t wst, uint32_t S, con
 //Func : sm100_mhc_supported
 //  in: p — a site (qml_tensor_mhc_route's arguments)
 // out: 1 when sm100_mhc_route takes it: the gated kind, more than 64 rows through dense, bf16 streams, no mix, 4 streams of E
-//      with 4 E = 32 x 256, rank 256, the rows and weights 16-byte aligned; h or h_bf (h NULL: h_bf alone; a NULL: not written)
+//      with 4 E = 32 x 256, rank 256, the rows and weights 16-byte aligned; h or h_bf (h NULL: h_bf alone; a NULL: not written);
+//      or few_supported's 33 .. 64 rows
 //------------------------------------------------------------
 int sm100_mhc_supported(const qml_tensor_mhc_t * p)
 {
+    if (p && p->kind == QML_TENSOR_MHC_GATED && few_supported(p))
+        return 1;
     return p && p->kind == QML_TENSOR_MHC_GATED && p->rows > 64 && p->dense && p->x_type == QML_TENSOR_T_BF16 && !p->mix_coef && p->n == 4 && p->rank == 256 &&
            p->E * 4 == k_sp * 256 && (p->h || p->h_bf) && p->ws && p->norm_w && p->w_down && p->w_up && p->h_rs % 4 == 0 &&
            QML_PTR_CAST(uintptr_t, p->x) % 16 == 0 && QML_PTR_CAST(uintptr_t, p->ws) % 16 == 0 && QML_PTR_CAST(uintptr_t, p->norm_w) % 16 == 0 &&
@@ -479,16 +941,13 @@ qml_tensor_status_t sm100_mhc_route(const qml_tensor_mhc_t * p, cudaStream_t st)
 {
     if (!sm100_mhc_supported(p))
         return QML_TENSOR_E_ARG;
+    if (few_supported(p))
+        return few_route(p, st);
     const uint32_t n = p->n, E = p->E, R = p->rank, nE = n * E, wst = 2 * nE + R + 4 * ((n + 3) / 4);
     const uint32_t OZ = nE / 2, OD = nE / 2 + R, OP = nE;
     const size_t row_b = QML_CAST(size_t, wst) * 4, cw = 2 * n + n * n;
     const bool up_set = qml_tensor_per_device<bool>([&] { return cudaFuncSetAttribute(mhc_up_k, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k_up_smem)) == cudaSuccess; });
-    static const uint32_t sms = [] {
-        int dev = 0, v = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
-        return v > 0 ? QML_CAST(uint32_t, v) : 1u;
-    }();
+    const uint32_t sms = sm_count();
     if (!up_set)
         return cudaGetLastError(), QML_TENSOR_E_SPACE;
     for (uint32_t r0 = 0; r0 < p->rows; r0 += k_rows)

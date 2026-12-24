@@ -18,7 +18,7 @@
 //              are mma_k's on the expanded weights without writing and reading them in global memory
 //   wsum_k     a token's slots added in order (each product rounded)
 // A gathered row's results depend only on its own column: the same bits for any routing or pass size.
-// Every kernel waits first (qml_tensor_griddep_wait) and is launched by qml_tensor_launch (PDL, tensor/qml_tensor_launch.cuh).
+// Every kernel waits first (qml_tensor_griddep_wait; mma_k's down on sm_100 after its first weight loads) and is launched by qml_tensor_launch (PDL, tensor/qml_tensor_launch.cuh).
 
 #include "qml/qml_platform.h"
 #include "tensor/qml_tensor.h"
@@ -50,6 +50,14 @@ struct chunk_t
 {
     int e, p0, n, pad;
 };
+
+// mma_k down: a block's first weight stages loaded before the wait for gate and up. Only where it was measured: B200, Qwen4-35B-A3B's
+// shape, the whole block 0.2 .. 1.1 us shorter at every row and expert count, the same bits
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+constexpr bool k_down_early = true;
+#else
+constexpr bool k_down_early = false;
+#endif
 
 //------------------------------------------------------------
 //Func : cp16 / cp_commit / cp_wait
@@ -206,7 +214,11 @@ __global__ void __launch_bounds__(128) mma_k(const uint8_t * w0, const uint8_t *
 {
     constexpr int NA = GU ? 2 : 1, MR = W ? k_gu_mr : k_mr, BK = W ? k_gu_bk : k_bk, ST = W ? k_gu_st : k_st, NT = MR * 2, RB = BK * 2,
                   CW = BK / 8, CS = W ? 4 : 3, a_b = MR * RB, st_b = NA * a_b + NP * RB;
-    qml_tensor_griddep_wait();
+    // sm_100: a down block reads its chunk (route_k's, complete before gate and up began) and its first weight stages before
+    // the wait for gate and up; their act rows after it
+    constexpr bool EARLY = !GU && k_down_early;
+    if (!EARLY)
+        qml_tensor_griddep_wait();
     extern __shared__ __align__(128) uint8_t sm[];
     // the grid covers G chunks (k_grid_chunks at most): a CTA takes its chunk and every G-th one after it; the chunks'
     // computations are apart, so the bits are those of a CTA per chunk
@@ -232,7 +244,7 @@ __global__ void __launch_bounds__(128) mma_k(const uint8_t * w0, const uint8_t *
         bt[n] = GU ? QML_PTR_CAST(const uint8_t *, xb + QML_CAST(size_t, tok[ck.p0 + (r < ck.n ? r : 0)]) * K) + cc * 16
                    : QML_PTR_CAST(const uint8_t *, bg) + (QML_CAST(size_t, r) * K + cc * 8) * 2;
     }
-    auto load = [&](int s, int kt) {
+    auto load_a = [&](int s, int kt) {
         uint8_t * st = sm + s * st_b;
         const int k0 = kt * BK;
 #pragma unroll
@@ -243,6 +255,10 @@ __global__ void __launch_bounds__(128) mma_k(const uint8_t * w0, const uint8_t *
             if (GU)
                 cp16(st + a_b + so, a1t + QML_CAST(size_t, n) * a_step + k0 * 2);
         }
+    };
+    auto load_b = [&](int s, int kt) {
+        uint8_t * st = sm + s * st_b;
+        const int k0 = kt * BK;
 #pragma unroll
         for (int n = 0; n < NP * CW / NT; n++)
         {
@@ -256,11 +272,24 @@ __global__ void __launch_bounds__(128) mma_k(const uint8_t * w0, const uint8_t *
 #pragma unroll
         for (int q = 0; q < 4; q++)
             acc0[j][q] = 0.0f, acc1[j][q] = 0.0f;
+    const bool early = EARLY && c == QML_CAST(int, blockIdx.x) / tiles;
+    if (early)
+    {
+#pragma unroll
+        for (int s = 0; s < ST - 1; s++)
+            if (s < nk)
+                load_a(s, s);
+        qml_tensor_griddep_wait();
+    }
 #pragma unroll
     for (int s = 0; s < ST - 1; s++)
     {
         if (s < nk)
-            load(s, s);
+        {
+            if (!early)
+                load_a(s, s);
+            load_b(s, s);
+        }
         cp_commit();
     }
     // this lane's ldmatrix rows: A (16 rows of the warp, two 8-value halves), B (8 rows of an n tile, two halves)
@@ -290,7 +319,7 @@ __global__ void __launch_bounds__(128) mma_k(const uint8_t * w0, const uint8_t *
         }
         const int nx = kt + ST - 1;
         if (nx < nk)
-            load(nx % ST, nx);
+            load_a(nx % ST, nx), load_b(nx % ST, nx);
         cp_commit();
     }
     cp_wait<0>();
@@ -314,6 +343,8 @@ __global__ void __launch_bounds__(128) mma_k(const uint8_t * w0, const uint8_t *
         }
     __syncthreads();   // every thread is through with the stages before the next chunk's loads
     }
+    if (EARLY && QML_CAST(int, blockIdx.x) / tiles >= nc)
+        qml_tensor_griddep_wait();                                   // a block without a chunk: the kernel after it may start
 }
 
 // shared-memory bytes of a row's k_q_bk values as stored, from the 16-byte boundary at or before them; mmaq_k's for chunks of NP rows
