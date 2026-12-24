@@ -444,7 +444,7 @@ void job_work(cpu_pool_t * c, uint32_t w)
     const int8_t * xq = QML_PTR_CAST(const int8_t *, b + j->o_xq);
     const float * xd = QML_PTR_CAST(const float *, b + j->o_xd), * xs = QML_PTR_CAST(const float *, b + j->o_xs);
     float * y = QML_PTR_CAST(float *, b + j->o_y);
-    uint32_t gbb, gbv, dbb, dbv;
+    uint32_t gbb = 0, gbv = 1, dbb = 0, dbv = 1;
     block_of(L.gate_type, gbb, gbv), block_of(L.down_type, dbb, dbv);
     uint64_t a, e;
     // gate / up: rows of each pair group
@@ -497,7 +497,7 @@ void job_work(cpu_pool_t * c, uint32_t w)
         {
             const uint32_t nm = std::min<uint32_t>(8, c->g0[g + 1] - m0);
             const int8_t * a8[8];
-            const float * d8[8], * s8[8];
+            const float * d8[8] = {}, * s8[8] = {};
             float v[8];
             for (uint32_t m = 0; m < nm; m++)
             {

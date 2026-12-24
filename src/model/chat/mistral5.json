@@ -18,5 +18,5 @@
   "calls": "none",
   "answer": "none",
   "forced_call": "none",
-  "reasoning": [{ "contains": "[THINK]", "style": "think", "open": "[THINK]", "close": "[/THINK]" }]
+  "reasoning": [{ "style": "think", "open": "[THINK]", "close": "[/THINK]" }]
 }

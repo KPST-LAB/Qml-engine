@@ -368,6 +368,33 @@ def _html(spec, layout):
     return out + "</body></html>"
 
 
+# a picture given inline as a data: URL (the engine puts the caller's own picture files in this way); the only
+# resource a page may name
+_DATA_IMAGE = re.compile(r"data:image/(?:png|jpeg|webp|gif);base64,", re.I)
+MAX_IMAGES = 24 << 20      # characters of data: pictures in one call (not counted in the text limits)
+
+
+def _text_len(s):
+    """
+    in:  s — markdown or HTML that may hold data: pictures
+    out: (its length without the pictures' data, the pictures' data length); raises ToolError when the pictures are
+         over MAX_IMAGES
+    """
+    pics = sum(len(m.group(0)) for m in re.finditer(r"data:image/[\w.+-]+;base64,[A-Za-z0-9+/=\s]*", s))
+    if pics > MAX_IMAGES:
+        raise ToolError("pictures over %d MB" % (MAX_IMAGES >> 20))
+    return len(s) - pics, pics
+
+
+def _pics_named(s):
+    """
+    in:  s — markdown that may hold data: pictures
+    out: the markdown with each picture's data replaced by a note, so a kept source stays short: a later call names the
+         picture again by its file link (/v1/qml/attachments/ID/content)
+    """
+    return re.sub(r"data:image/[\w.+-]+;base64,[A-Za-z0-9+/=]+", "PICTURE-GIVE-ITS-FILE-LINK-AGAIN", s)
+
+
 def _refuse(url, *args, **kwargs):
     """
     in:  url — a resource the HTML names
@@ -385,13 +412,23 @@ try:
         def fetch(self, url, headers=None):
             """
             in:  url — a resource the HTML names; headers — unused
-            out: none (raises)
+            out: a data: picture (the engine put the user's own picture file in as one); anything else raises
             """
+            if _DATA_IMAGE.match(url):
+                return super().fetch(url, headers)
             _refuse(url)
 
     _no_fetch = _NoFetch()
 except ImportError:                                         # older weasyprint: a plain function
-    _no_fetch = _refuse
+    def _no_fetch(url, *args, **kwargs):
+        """
+        in:  url — a resource the HTML names
+        out: a data: picture as weasyprint's default fetcher reads it; anything else raises
+        """
+        if _DATA_IMAGE.match(url):
+            from weasyprint.urls import default_url_fetcher
+            return default_url_fetcher(url, *args, **kwargs)
+        _refuse(url)
 
 
 def _name_of(title, fmt):
@@ -496,6 +533,8 @@ body { font-family: "NanumSquare", "NanumGothic", sans-serif; }
 .lead { font-size: 1.8rem; margin: 0; line-height: 1.4; }
 .content { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: center; font-size: 1.8rem; line-height: 1.5; padding-top: 1.5rem; }
 .content p { margin: 0 0 1rem; } .content li { margin: 0 0 0.6rem; }
+figure.pic { margin: 0 0 1rem; text-align: center; } figure.pic img { max-width: 100%; max-height: 30rem; object-fit: contain; }
+figure.pic figcaption { font-size: 1.3rem; margin-top: 0.4rem; }
 .cards, .kpis, .steps, .cols { display: flex; gap: 1.5rem; margin-bottom: 1rem; }
 .card, .kpi, .step, .col { flex: 1 1 0; min-width: 0; padding: 1.5rem; }
 .card { font-size: 1.55rem; } .card-title { font-size: 2rem; margin: 0 0 0.8rem; }
@@ -561,11 +600,11 @@ TEMPLATE_DOC = (
     "<div class=\"content\"> and <div class=\"page\">. Inside .content: p, ul / ol with li (li.sub nested); "
     ".cards > .card > h3.card-title + content; .steps > .step > span.num + div, with div.arrow between steps; "
     ".kpis > .kpi > div.value + div.label; .chart > div.caption + table (td.bar (td.bar.max for the largest) > "
-    "div.bar-value + div.bar-fill, then td.bar-label); table.data with th / td; .cols > .col. A row of cards, steps or KPI "
+    "div.bar-value + div.bar-fill, then td.bar-label); table.data with th / td; .cols > .col; figure.pic > img + figcaption. A row of cards, steps or KPI "
     "numbers holds 1 to 6 items and has the class n2 .. n6 for 2 to 6: lay it out to fill the width for any count "
     "(e.g. display: flex with flex: 1 1 0 on the items), not a fixed number of columns. The slide is 1600x900 px; "
     "give sizes in rem (1rem = 16px; the tool makes rem smaller when a slide's text does not fit). Fonts NanumSquare, "
-    "NanumGothic; no URLs, images or web fonts")
+    "NanumGothic; no URLs or web fonts; pictures only as the markdown picture lines")
 MAX_TEMPLATE = 60_000       # characters of a template
 MAX_MD = 200_000            # characters of a deck written as markdown
 MAX_SLIDES = 40             # slides in one deck
@@ -683,6 +722,11 @@ def _md_blocks(lines):
             else:
                 bl.extend(_md_blocks(inner))
             continue
+        m = re.fullmatch(r"!\[([^\]]*)\]\((data:image/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+)\)", s, re.I)
+        if m:
+            bl.append(("img", (m.group(1).strip(), m.group(2))))   # a picture of its own line
+            i += 1
+            continue
         if s.startswith("|") and i + 1 < len(lines) and re.fullmatch(r"\|?[\s:|-]+\|?", lines[i + 1].strip()):
             rows = []
             while i < len(lines) and lines[i].strip().startswith("|"):
@@ -773,6 +817,9 @@ def _md_html(blocks):
                                                               for v, l in d))
         elif kind == "cols":
             out.append('<div class="cols">%s</div>' % "".join('<div class="col">%s</div>' % _md_html(c) for c in d))
+        elif kind == "img":
+            out.append('<figure class="pic"><img src="%s" alt="%s">%s</figure>' % (d[1], html.escape(d[0]),
+                       "<figcaption>%s</figcaption>" % _md_inline(d[0]) if d[0] else ""))
         elif kind == "p":
             out.append("<p>%s</p>" % (d if d.startswith("<code>") else _md_inline(d)))
         elif kind in ("h1", "lead"):
@@ -935,6 +982,8 @@ def _md_pandoc(blocks):
             out.append(":::: columns\n\n" + "\n\n".join("::: column\n\n%s\n\n:::" % _md_pandoc(c) for c in d) + "\n\n::::")
         elif kind == "notes":
             out.append("::: notes\n\n%s\n\n:::" % "\n".join(d))
+        elif kind == "img":
+            out.append("![%s](%s)" % (_md_text(d[0]), d[1]))
         elif kind == "p":
             out.append(re.sub(r"</?code>", "`", d).replace("<br>", "\n") if d.startswith("<code>") else _md_text(d))
     return "\n\n".join(out)
@@ -1157,7 +1206,7 @@ def _md_deck(md, fmt, title, template=None):
                                      else "\nCheck of the rendered slides: no problem found")},
            {"type": "resource", "resource": {"uri": "file:///" + name, "mimeType": mime, "blob": base64.b64encode(data).decode()}},
            {"type": "resource", "resource": {"uri": "file:///%s.md" % base, "mimeType": "text/markdown",
-                                             "blob": base64.b64encode(md.encode()).decode()}}]
+                                             "blob": base64.b64encode(_pics_named(md).encode()).decode()}}]
     if template is not None:
         out.append({"type": "resource", "resource": {"uri": "file:///%s_template.html" % base, "mimeType": "text/html",
                                                      "blob": base64.b64encode(template.encode()).decode()}})
@@ -1181,7 +1230,7 @@ def tool_create(a):
             raise ToolError("give markdown (a deck) or html (one slide), not both")
         if not isinstance(md, str) or not md.strip():
             raise ToolError("markdown: the slides, apart by lines of ---")
-        if len(md) > MAX_MD:
+        if _text_len(md)[0] > MAX_MD:
             raise ToolError("markdown over %d characters" % MAX_MD)
         fmt = a.get("format") or "pdf"
         if fmt not in ("pdf", "pptx", "png"):
@@ -1196,7 +1245,7 @@ def tool_create(a):
     if page is not None:
         if not isinstance(page, str) or not page.strip():
             raise ToolError("html: the whole slide as one HTML document")
-        if len(page) > MAX_HTML:
+        if _text_len(page)[0] > MAX_HTML:
             raise ToolError("html over %d characters" % MAX_HTML)
         # the page is one 1600 x 900 slide whatever the document says about its page
         return _render(PAGE_CSS + _tex(page), fmt, _title_of(page), False)
@@ -1281,7 +1330,9 @@ SCHEMA = {
                      "'### heading' + its bullets for each card (cards stand side by side); a numbered list of short items for "
                      "process steps; markdown tables for comparisons; a ```chart block of 'label: value' lines (an optional "
                      "'# caption' line first) for a bar chart; a ```kpi block of 'value | label' lines for big numbers; "
-                     "'::: columns' with '::: column' parts (each closed by ':::') for side-by-side parts; '::: notes' for "
+                     "'::: columns' with '::: column' parts (each closed by ':::') for side-by-side parts; a line of only "
+                     "'![caption](/v1/qml/attachments/ID/content)' for a picture (ID: the label of an attached picture, FILE-n, or "
+                     "the id in the link image__create gave; the server puts the picture itself in); '::: notes' for "
                      "speaker notes. A first slide with only a title and a key sentence is the cover. Content: every point "
                      "carries concrete facts (numbers, names, dates, causes and effects, examples), never a bare label; 3-6 "
                      "points per slide or card; longer explanations in '::: notes'; sources on the last slide; when the chat "
@@ -1295,7 +1346,9 @@ SCHEMA = {
         "title": {"type": "string", "description": "file name (default: the first slide's title)"},
         "html": {"type": "string", "description": "only for ONE slide whose design markdown cannot give: the whole slide as one "
                  "HTML document with an inline <style>; the page is 1600x900 px and everything must fit in it. No external "
-                 "resources: no URLs, images, scripts or web fonts; fonts NanumSquare, NanumGothic. Put the slide's title in <title>"},
+                 "resources: no URLs, scripts or web fonts; a picture only as <img src=\"/v1/qml/attachments/ID/content\"> "
+                 "(ID: FILE-n of an attached picture or the id image__create gave; the server puts it in); fonts NanumSquare, "
+                 "NanumGothic. Put the slide's title in <title>"},
     },
     "additionalProperties": False,
 }

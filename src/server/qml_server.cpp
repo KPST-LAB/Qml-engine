@@ -3179,7 +3179,8 @@ qml_status_t qml_server_create(qml_engine_t * e, const qml_server_params_t * p, 
         const char * t = m && m->ops->chat_template ? m->ops->chat_template(QML_CONST_CAST(qml_model_base_t *, m)) : nullptr;
         // reasoning: the chat format's rule for this template (src/model/chat "reasoning"; by default harmony on
         // "<|channel|>", the Gemma 4 channel on "<|channel>thought", <think> on "</think>")
-        const qml_chat_reasoning_t * rr = t ? qml_chat_reasoning_of(qml_engine_chat(e), t) : nullptr;
+        // a rule without "contains" holds for a model without a template too (Mistral 5: "[THINK]")
+        const qml_chat_reasoning_t * rr = qml_chat_reasoning_of(qml_engine_chat(e), t);
         s->fam = !rr ? FAM_NONE : rr->style == "harmony" ? FAM_HARMONY : rr->style == "channel" ? FAM_CHANNEL : FAM_THINK;
         if (rr && rr->style != "harmony")
         {

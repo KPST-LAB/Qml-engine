@@ -59,13 +59,88 @@ export const engineLabel = id => { const e = engineOf(id); return e.title + (e.m
 export async function fetchFile(engine, id, name, open) {
   const r = await raw(`/v1/qml/attachments/${encodeURIComponent(id)}/content`, { engine });
   if (!r.ok) throw new Error(t('파일을 불러오지 못했습니다 (HTTP ') + r.status + ')');
-  const url = URL.createObjectURL(await r.blob());
+  const blob = await r.blob();
+  const kind = open ? viewKind(name, blob.type) : '';
+  if (kind && kind !== 'tab') return showFile(engine, id, name, blob, kind);
+  const url = URL.createObjectURL(blob);
   if (open) window.open(url, '_blank', 'noopener');
   else { const a = document.createElement('a'); a.href = url; a.download = name || id; a.click(); }
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
-// in: engine id, File, chat id. out: the engine's Attachment object
+// files the browser shows by itself in a tab; text kinds by the file name or the type the engine gave
+const TAB_TYPES = /^(image|video|audio)\/|^application\/pdf\b/;
+const TEXT_EXT = /\.(txt|log|ini|cfg|conf|toml|ya?ml|xml|sql|sh|py|js|mjs|ts|tsx|jsx|c|cc|cpp|h|hpp|cu|cuh|java|go|rs|rb|php|css|scss|tex|srt|vtt)$/i;
+//Func how a file is opened in the browser
+//  in: file name, MIME type of the content. out: 'tab' (the browser shows it), 'html', 'md', 'csv', 'json', 'text' or
+//  'doc' (the engine's text of the file: Office, HWP and other documents)
+function viewKind(name, type) {
+  const n = (name || '').toLowerCase(), ty = (type || '').toLowerCase();
+  if (TAB_TYPES.test(ty) || /\.(png|jpe?g|gif|webp|bmp|svg|pdf|mp4|webm|mov|mp3|wav|ogg|m4a)$/.test(n)) return 'tab';
+  if (/\.html?$/.test(n) || ty.startsWith('text/html')) return 'html';
+  if (/\.(md|markdown)$/.test(n) || ty.startsWith('text/markdown')) return 'md';
+  if (/\.(csv|tsv)$/.test(n) || ty.startsWith('text/csv') || ty.startsWith('text/tab-separated-values')) return 'csv';
+  if (/\.json$/.test(n) || ty.startsWith('application/json')) return 'json';
+  if (TEXT_EXT.test(n) || ty.startsWith('text/')) return 'text';
+  return 'doc';
+}
+
+//Func rows of a CSV / TSV text (quoted fields with commas, quotes and line breaks)
+//  in: text, separator, row limit. out: [[cell]] (at most limit + 1 rows: one more tells there are more)
+function csvRows(tx, sep, limit) {
+  const rows = []; let row = [], cell = '', q = false;
+  for (let i = 0; i < tx.length && rows.length <= limit; i++) {
+    const ch = tx[i];
+    if (q) { if (ch === '"') { if (tx[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += ch; }
+    else if (ch === '"' && cell === '') q = true;
+    else if (ch === sep) { row.push(cell); cell = ''; }
+    else if (ch === '\n' || ch === '\r') { if (ch === '\r' && tx[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; }
+    else cell += ch;
+  }
+  if ((cell !== '' || row.length) && rows.length <= limit) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
+//Func a file shown in a dialog of this page: HTML in a sandboxed frame (its scripts run without this page's origin, so
+//  they cannot read the user's key), Markdown drawn, CSV as a table, JSON indented, text as it is (read as UTF-8), and
+//  other documents by the text the engine read from them; the file can be downloaded from the dialog
+//  in: engine, attachment id, file name, the file content (Blob), kind of viewKind. out: none
+async function showFile(engine, id, name, blob, kind) {
+  const { h, md, dialog } = await import('./ui.js');
+  const dl = () => { const u = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = u; a.download = name || id; a.click(); setTimeout(() => URL.revokeObjectURL(u), 60000); };
+  const pre = tx => h('pre', { class: 'fv-text' }, tx);
+  let body, note = '';
+  if (kind === 'doc') {
+    // the engine reads the text of a new file off the request (202 until then): ask a few times before giving up
+    let r;
+    for (let k = 0; k < 6; k++) {
+      r = await raw(`/v1/qml/attachments/${encodeURIComponent(id)}/text?limit=200000`, { engine });
+      if (r.status !== 202) break;
+      await new Promise(ok => setTimeout(ok, 1500));
+    }
+    const d = r.status === 200 ? await r.json().catch(() => null) : null;
+    if (d && d.text) { body = pre(d.text); if (d.next_offset) note = t('앞부분만 보입니다. 전체는 다운로드하세요.'); }
+    else if (r.status === 202) body = h('p', { class: 'muted' }, t('엔진이 이 파일의 글을 읽는 중입니다. 잠시 뒤 다시 여세요.'));
+    else body = h('p', { class: 'muted' }, t('이 형식은 화면에서 볼 수 없습니다. 다운로드해서 여세요.'));
+  } else {
+    const tx = new TextDecoder('utf-8').decode(await blob.arrayBuffer());
+    if (kind === 'html') body = h('iframe', { class: 'fv-frame', sandbox: 'allow-scripts allow-popups', srcdoc: tx, title: name || id });
+    else if (kind === 'md') body = md(tx);
+    else if (kind === 'json') { let s = tx; try { s = JSON.stringify(JSON.parse(tx), null, 2); } catch (e) { /* as written */ } body = pre(s); }
+    else if (kind === 'csv') {
+      const LIM = 500, rows = csvRows(tx, /\.tsv$/i.test(name || '') || /\t/.test(tx.split('\n')[0]) && !/,/.test(tx.split('\n')[0]) ? '\t' : ',', LIM);
+      if (rows.length > LIM) { rows.length = LIM; note = t('처음 {0}행만 보입니다. 전체는 다운로드하세요.', LIM); }
+      body = h('div', { class: 'md fv-table' }, h('table', {}, h('thead', {}, h('tr', {}, (rows[0] || []).map(c => h('th', {}, c)))),
+        h('tbody', {}, rows.slice(1).map(r => h('tr', {}, r.map(c => h('td', {}, c)))))));
+    } else body = pre(tx);
+  }
+  const d = dialog(name || id, h('div', { class: 'col' }, note ? h('p', { class: 'muted small' }, note) : null, body),
+    [{ label: t('다운로드'), run: () => { dl(); return false; } }, { label: t('닫기'), primary: true }]);
+  const box = [...document.querySelectorAll('.dlg')].pop();
+  if (box) box.classList.add('fv');
+  return d;
+}
+
 export async function upload(engine, file, chatId) {
   const q = new URLSearchParams({ name: file.name });
   if (chatId) q.set('chat_id', chatId);

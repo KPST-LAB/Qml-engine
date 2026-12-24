@@ -123,6 +123,27 @@ __device__ __forceinline__ float dot32_xf4(const float2 * xf, uint4 w)
     }
     return d;
 }
+// a 3-bit block of the store format ds41-expert-3bit-1 (12 bytes: sign bits, 2-bit levels of values 0..15, of 16..31) as
+// the 32 e2m1 codes dot32_xf4 reads (value i in nibble i, low nibble first): level m -> code {0, 1, 2, 4} [m] = m + (m & m >> 1
+// & 1), sign in bit 3
+__device__ __forceinline__ uint32_t w3_word(uint32_t m8, uint32_t s8)
+{
+    uint32_t x = m8 & 0xffffu;
+    x = (x | (x << 8)) & 0x00ff00ffu;
+    x = (x | (x << 4)) & 0x0f0f0f0fu;
+    x = (x | (x << 2)) & 0x33333333u;
+    x += (x >> 1) & x & 0x11111111u;
+    uint32_t g = s8 & 0xffu;
+    g = (g | (g << 12)) & 0x000f000fu;
+    g = (g | (g << 6)) & 0x03030303u;
+    g = (g | (g << 3)) & 0x11111111u;
+    return x | (g << 3);
+}
+__device__ __forceinline__ uint4 w3_nib(const uint8_t * p)
+{
+    const uint32_t sg = *(const uint32_t *)p, m0 = *(const uint32_t *)(p + 4), m1 = *(const uint32_t *)(p + 8);
+    return make_uint4(w3_word(m0, sg), w3_word(m0 >> 16, sg >> 8), w3_word(m1, sg >> 16), w3_word(m1 >> 16, sg >> 24));
+}
 // round to the e2m1 grid, nearest, ties to the even code (x already in [-6, 6])
 __device__ __forceinline__ float fp4_round(float x)
 {
@@ -2069,6 +2090,8 @@ struct expw_t
 constexpr int EU_CN = QML_EU_CN, ED_CN = QML_ED_CN;
 // ord (pair_ord_k, a pass of more pairs than experts): grid (pairs, inter / 8), block x the pair ord[x], so the pairs of one
 // expert run one after another and read its rows from L2 once (a pair's sums unchanged); NULL: grid (inter / 8, pairs)
+// B3: matrices of the 3-bit store format (rows of K / 32 blocks of 12 bytes, w3_nib)
+template <int B3>
 __global__ void exp_up_k(const uint8_t * xq, const float * xs, int D, int I, expw_t ew, const int * idx, const float * wt,
                          int K, float limit, bf16 * act, int elo, int ehi, const int * ord)
 {
@@ -2098,8 +2121,13 @@ __global__ void exp_up_k(const uint8_t * xq, const float * xs, int D, int I, exp
 #pragma unroll
         for (int c = 0; c < EU_CN; c++) {
             long n = n0 + c;
-            a[c] = *(const uint4 *)(eb + ew.o_w1 + n * (D / 2) + kb * 16);
-            b[c] = *(const uint4 *)(eb + ew.o_w3 + n * (D / 2) + kb * 16);
+            if (B3) {
+                a[c] = w3_nib(eb + ew.o_w1 + n * (D / 32 * 12) + kb * 12);
+                b[c] = w3_nib(eb + ew.o_w3 + n * (D / 32 * 12) + kb * 12);
+            } else {
+                a[c] = *(const uint4 *)(eb + ew.o_w1 + n * (D / 2) + kb * 16);
+                b[c] = *(const uint4 *)(eb + ew.o_w3 + n * (D / 2) + kb * 16);
+            }
             s1[c] = e8m0_f(eb[ew.o_s1 + sf_at(n, kb, nb)]);
             s3[c] = e8m0_f(eb[ew.o_s3 + sf_at(n, kb, nb)]);
         }
@@ -2126,7 +2154,8 @@ __global__ void exp_up_k(const uint8_t * xq, const float * xs, int D, int I, exp
         }
     }
 }
-// down projection of a (row, slot) pair: out [T * K][D] bf16; aq / as the act's fp8 values; ord as exp_up_k
+// down projection of a (row, slot) pair: out [T * K][D] bf16; aq / as the act's fp8 values; ord, B3 as exp_up_k
+template <int B3>
 __global__ void exp_down_k(const uint8_t * aq, const float * as, int D, int I, expw_t ew, const int * idx, bf16 * out, int elo, int ehi,
                            const int * ord)
 {
@@ -2154,7 +2183,7 @@ __global__ void exp_down_k(const uint8_t * aq, const float * as, int D, int I, e
 #pragma unroll
         for (int c = 0; c < ED_CN; c++) {
             long n = n0 + c;
-            a[c] = *(const uint4 *)(eb + ew.o_w2 + n * (I / 2) + kb * 16);
+            a[c] = B3 ? w3_nib(eb + ew.o_w2 + n * (I / 32 * 12) + kb * 12) : *(const uint4 *)(eb + ew.o_w2 + n * (I / 2) + kb * 16);
             s2[c] = e8m0_f(eb[ew.o_s2 + sf_at(n, kb, nb)]);
         }
         uint4 x0 = *(const uint4 *)(aq + (long)pr * I + kb * 32), x1 = *(const uint4 *)(aq + (long)pr * I + kb * 32 + 16);
@@ -2184,6 +2213,37 @@ __global__ void __launch_bounds__(1024) pair_ord_k(const int * key, int n, int *
         for (int j = 0; j < n; j++) r += k[j] < ki || (k[j] == ki && j < i);
         ord[r] = i;
     }
+}
+// the pairs of a pass in slot order (ord from pair_ord_k on slot) cut into chunks of up to tcx::TN pairs of one slot, for
+// exp_tc_k: ue [c] slot, np [c] pairs, pp [c * TN + j] pair; *nu chunks. One warp; lane 0 walks the order in shared memory
+template <int TN>
+__global__ void slot_chunks_k(const int * slot, const int * ord, int n, int * ue, int * np, int * pp, int * nu)
+{
+    gd_wait();
+    gd_launch();
+    __shared__ int o[4096], sl[4096];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { o[i] = ord[i]; sl[i] = slot[ord[i]]; }
+    __syncwarp();
+    if (threadIdx.x) return;
+    int c = -1, j = TN;
+    for (int i = 0; i < n; i++) {
+        if (j == TN || sl[i] != sl[i - 1]) {
+            if (c >= 0) np[c] = j;
+            c++, j = 0;
+            ue[c] = sl[i];
+        }
+        pp[c * TN + j++] = o[i];
+    }
+    if (c >= 0) np[c] = j;
+    *nu = c + 1;
+}
+// y [n] bf16 = x [n] fp32 rounded
+__global__ void f32_bf16_k(const float * x, long n, bf16 * y)
+{
+    gd_wait();
+    gd_launch();
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2bfloat16(x[i]);
 }
 // raw half2 words (hardware cvt): two e2m1 (low nibble first) / two e4m3 (low byte first)
 __device__ __forceinline__ uint32_t fp4x2_h2(uint32_t v) { return fp4x2_bits(v); }
@@ -2880,8 +2940,16 @@ struct tcarg_t
     int D, I, K;
     long pst;   // elements of one K part's output (grid z = K parts; part z covers chunks [z nch / KS, (z + 1) nch / KS))
 };
-template <int UP>
-__global__ void __launch_bounds__(128) exp_tc_k(const __grid_constant__ CUtensorMap ma, const __grid_constant__ CUtensorMap mb,
+// B3: weights of the 3-bit store format; ma / mb are byte maps of the 3-bit matrices (tc_map3: 128 rows x 48 bytes, the
+// stage's 128 values) the producer copies into the last 6 KB of the stage's A tile; 256 threads, warps 4..7 unpack it in
+// place (thread r: row r; every row read before any is written) into the layout the fp4 tensor map writes (16-byte pieces
+// of 8 code bytes and 8 zero bytes, 128-byte swizzle). Shared memory as the fp4 kernel's (3 blocks an SM; a separate raw
+// buffer: 2). Plain loads by the unpacking threads instead: 27.7 against 12.5 ms with no load at all (gate / up, 512 rows,
+// 100 experts)
+constexpr int tc_threads(int b3) { return b3 ? 256 : 128; }
+constexpr int RAWB = 128 * 48;   // one stage's raw 3-bit tile, at ABYTES - RAWB in the stage
+template <int UP, int B3 = 0>
+__global__ void __launch_bounds__(tc_threads(B3)) exp_tc_k(const __grid_constant__ CUtensorMap ma, const __grid_constant__ CUtensorMap mb,
                                                    const __grid_constant__ CUtensorMap mx, tcarg_t g, const float * xs,
                                                    const int * ue, const int * np, const int * pp, const int * nu, void * out)
 {
@@ -2907,19 +2975,21 @@ __global__ void __launch_bounds__(128) exp_tc_k(const __grid_constant__ CUtensor
         uint32_t * cs = (uint32_t *)(sfb + NST * 512);
         uint64_t * bar = (uint64_t *)(cs + nch * TN);
         uint32_t * tslot = (uint32_t *)(bar + 2 * NST + 2);
+        uint64_t * rbar = (uint64_t *)(tslot + 2);   // B3: raw tile of stage s copied
         const uint32_t B_SFB = 2 * NST, B_DONE = 2 * NST + 1;
         if (threadIdx.x == 0) {
-            for (int s = 0; s < NST; s++) { mb_init(sa(&bar[s]), 1); mb_init(sa(&bar[NST + s]), 1); }
+            for (int s = 0; s < NST; s++) { mb_init(sa(&bar[s]), B3 ? 2 : 1); mb_init(sa(&bar[NST + s]), 1); }
+            if (B3) for (int s = 0; s < NST; s++) mb_init(sa(&rbar[s]), 1);
             mb_init(sa(&bar[B_SFB]), 2);
             mb_init(sa(&bar[B_DONE]), 1);
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
         }
         // rows of B past the pairs stay zero (TMA writes rows below cnum only); B scale atoms zero
-        for (int i = threadIdx.x; i < NST * 64; i += 128) {
+        for (int i = threadIdx.x; i < NST * 64; i += blockDim.x) {
             int s = i >> 6, r = (i >> 3) & 7, q = i & 7;
             if (r >= cnum) *(uint4 *)(stg + s * STB + ABYTES + r * 128 + q * 16) = make_uint4(0u, 0u, 0u, 0u);
         }
-        for (int i = threadIdx.x; i < NST * 128; i += 128) ((uint32_t *)sfb)[i] = 0u;
+        for (int i = threadIdx.x; i < NST * 128; i += blockDim.x) ((uint32_t *)sfb)[i] = 0u;
         if (warp == 0) {
             asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 32;" ::"r"(sa(tslot)));
             asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
@@ -2941,8 +3011,12 @@ __global__ void __launch_bounds__(128) exp_tc_k(const __grid_constant__ CUtensor
                     if (i >= NST) mb_wait(sa(&bar[NST + s]), ((i / NST) - 1) & 1);
                     uint32_t fb = sa(&bar[s]);
                     uint8_t * st = stg + s * STB;
-                    mb_expect(fb, ABYTES / 2 + 512 + cnum * 128);
-                    tma3(sa(st), mat ? &mb : &ma, c * KC, n0, e, fb);
+                    mb_expect(fb, (B3 ? 0 : ABYTES / 2) + 512 + cnum * 128);
+                    if (B3) {
+                        mb_expect(sa(&rbar[s]), RAWB);
+                        tma3(sa(st + ABYTES - RAWB), mat ? &mb : &ma, c * 48, n0, e, sa(&rbar[s]));
+                    } else
+                        tma3(sa(st), mat ? &mb : &ma, c * KC, n0, e, fb);
                     bulk(sa(sfa + s * 512), eb + (mat ? g.o_sb : g.o_sa) + (((long)(n0 >> 7) * nbt + c) << 9), 512, fb);
                     for (int j = 0; j < cnum; j++) tma2(sa(st + ABYTES + j * 128), &mx, c * KC, rows[j], fb);
                 }
@@ -2968,7 +3042,7 @@ __global__ void __launch_bounds__(128) exp_tc_k(const __grid_constant__ CUtensor
                 }
                 commit(sa(&bar[B_DONE]));
             }
-        } else {   // warps 2, 3: the B scale words of every chunk (K blocks 4 c .. 4 c + 3 of pair row r)
+        } else if (warp < 4) {   // warps 2, 3: the B scale words of every chunk (K blocks 4 c .. 4 c + 3 of pair row r)
             const int i = threadIdx.x - 64;
             for (int w = i; w < nch * TN; w += 64) {
                 int c = w / TN, r = w % TN;
@@ -2983,17 +3057,39 @@ __global__ void __launch_bounds__(128) exp_tc_k(const __grid_constant__ CUtensor
             }
             __syncwarp();
             if (lane == 0) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(sa(&bar[B_SFB])) : "memory");
+        } else if (B3) {   // warps 4..7: the 3-bit tiles, from the raw buffer (its copy came after the stage's MMAs were done)
+            const int r = threadIdx.x - 128;
+            for (int c = c0; c < c1; c++) {
+                const int it = c - c0, s = it % NST;
+                mb_wait(sa(&rbar[s]), (it / NST) & 1);
+                const uint4 * src = (const uint4 *)(stg + s * STB + ABYTES - RAWB + r * 48);
+                const uint4 q0 = src[0], q1 = src[1], q2 = src[2];
+                asm volatile("bar.sync 1, 128;" ::: "memory");   // every raw row read: the tile is written over it
+                const uint32_t v[12] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w, q2.x, q2.y, q2.z, q2.w};
+                uint8_t * row = stg + s * STB + r * 128;
+#pragma unroll
+                for (int b = 0; b < 4; b++) {
+                    const uint32_t sg = v[3 * b], m0 = v[3 * b + 1], m1 = v[3 * b + 2];
+                    *(uint4 *)(row + (((2 * b) ^ (r & 7)) << 4)) = make_uint4(w3_word(m0, sg), w3_word(m0 >> 16, sg >> 8), 0u, 0u);
+                    *(uint4 *)(row + (((2 * b + 1) ^ (r & 7)) << 4)) = make_uint4(w3_word(m1, sg >> 16), w3_word(m1 >> 16, sg >> 24), 0u, 0u);
+                }
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                asm volatile("bar.sync 1, 128;" ::: "memory");
+                if (r == 0) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(sa(&bar[s])) : "memory");
+            }
         }
         __syncwarp();
         mb_wait(sa(&bar[B_DONE]), 0);
         asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
-        float a0[8];
-        ld8(tb + ((uint32_t)(warp * 32) << 16), a0);
-        int m = n0 + warp * 32 + lane;
-        for (int j = 0; j < cnum; j++) {
-            int p = pp[u * TN + j];
-            if (UP) ((float *)out)[blockIdx.z * g.pst + (long)p * 2 * g.I + mat * g.I + m] = a0[j];
-            else ((float *)out)[blockIdx.z * g.pst + (long)p * g.D + m] = a0[j];
+        if (warp < 4) {   // TMEM lanes 32 w .. 32 w + 31: the tile's rows
+            float a0[8];
+            ld8(tb + ((uint32_t)(warp * 32) << 16), a0);
+            int m = n0 + warp * 32 + lane;
+            for (int j = 0; j < cnum; j++) {
+                int p = pp[u * TN + j];
+                if (UP) ((float *)out)[blockIdx.z * g.pst + (long)p * 2 * g.I + mat * g.I + m] = a0[j];
+                else ((float *)out)[blockIdx.z * g.pst + (long)p * g.D + m] = a0[j];
+            }
         }
         asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
         __syncthreads();
@@ -3002,7 +3098,7 @@ __global__ void __launch_bounds__(128) exp_tc_k(const __grid_constant__ CUtensor
     else
         __trap();
 }
-inline int tc_smem(int KD) { return NST * (ABYTES + 1024 + 1024) + KD / KC * TN * 4 + (2 * NST + 2) * 8 + 16; }
+inline int tc_smem(int KD, int b3 = 0) { return NST * (ABYTES + 1024 + 1024) + KD / KC * TN * 4 + (2 * NST + 2) * 8 + 16 + (b3 ? NST * 8 : 0); }
 
 // SwiGLU of the raw gate / up sums (bf16 rounding, clamps, route weight) -> bf16 act values -> fp8 with a power-of-two
 // scale per 32 (as act_qw_k on the act): one warp per 32-value block, one lane per value; act (bf16) optional

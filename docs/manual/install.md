@@ -33,7 +33,7 @@ The main options. TAWT and RIG, the conversation memory, are on by default; the 
 | Network | `--api-key-file F` | none | API keys, one per line |
 | Network | `--auth gateway --gateway-secret-file F` | | behind the web UI in `ui/` (accounts, personal keys) |
 | Large models | `--expert-host on\|lend\|hybrid` | `off` | MoE experts in host memory with a GPU cache: a model larger than the GPU runs |
-| Large models | `--ple-host on\|file` | `off` | per-layer embedding tables (Qwen4: n-gram tables, about 20 GB) in host memory or read from the model file; Qwen4-35B-A3B Q8_0 on a 48 GB GPU needs `on` |
+| Large models | `--ple-host on\|file` | `off` | per-layer embedding tables (Qwen4: n-gram tables, about 20 GB in a Q8_0 file) in host memory or read from the model file; Qwen4-35B-A3B Q8_0 on a 48 GB GPU needs `on` |
 | Large models | `--gpus N` | `1` | the model's layers split over N GPUs |
 | Speed | `--mtp-tokens N` | `0` | tokens proposed per step by the model's own multi-token prediction layer |
 | Speed | `--batch-invariant on\|off` | `on` | `off`: faster kernels; a request's result may then depend on the other requests of its batch |
@@ -94,17 +94,17 @@ These are the default values for `--ctx 4096`: `build/qml_serve --model ... --st
 `bge-m3-f16.gguf` next to the model runs the same way. The start log shows `RIG embedding encoder ...`.
 
 ```
-# 1. a fact; the answer's "qml" object gives the session_id (here 5)
+# 1. a fact; the answer's "qml" object gives the session_id (1 in a new store; use yours below)
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model": "qwen3", "messages": [{"role": "user", "content": "My room code is K-4417."}]}'
 
 # 2. long answers in that session until "qml" shows archived_tokens above 0 (TAWT archived the first turn)
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model": "qwen3", "session_id": "5", "messages": [{"role": "user", "content": "Explain the history of the printing press in 600 words."}]}'
+  -d '{"model": "qwen3", "session_id": "1", "messages": [{"role": "user", "content": "Explain the history of the printing press in 600 words."}]}'
 
 # 3. the archived fact: "qml" shows injected_tokens above 0 and the answer is K-4417 (RIG put the turn back)
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model": "qwen3", "session_id": "5", "messages": [{"role": "user", "content": "What was my room code?"}]}'
+  -d '{"model": "qwen3", "session_id": "1", "messages": [{"role": "user", "content": "What was my room code?"}]}'
 ```
 
 Measured with Qwen3-8B: the fifth long answer showed `archived_tokens` 1,765, the question after it `injected_tokens`
@@ -130,7 +130,7 @@ A response shows what the memory did in its `qml` object: `archived_tokens` (TAW
 `RIG off: ...` in the start log means the embedding model was not found.
 
 Building is in section 1 (step by step) and section 3; how TAWT and RIG work and how to see them work: section 5;
-every option: section 8.
+the options: section 8 (`qml_serve --options` also lists the experimental and compatibility ones).
 
 ## 1. Step by step
 
@@ -186,8 +186,8 @@ ls build/qml_serve                                                          # th
 
 Build from the whole checkout: CMake also reads `docs/qml-openapi.yaml`. A build takes about
 2 minutes on 48 cores and up to 30 minutes on a small machine. With little memory on the machine,
-limit the parallel jobs: `cmake --build build -j 4`. The build prints compiler warnings (most of them
-`-Wuseless-cast`); they are expected. The build succeeded when `build/qml_serve` exists.
+limit the parallel jobs: `cmake --build build -j 4`. The build prints several hundred compiler
+warnings (most of them `-Wold-style-cast`); they are expected. The build succeeded when `build/qml_serve` exists.
 
 ### Step 4. Get a model and the memory model
 
@@ -229,12 +229,12 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
   -d '{"model": "qwen3", "messages": [{"role": "user", "content": "My room code is K-4417."}]}'
 ```
 
-The answer ends with `"qml": {"session_id": "5", ...}` (also in the response header `X-QML-Session`). Send the next turn
+The answer ends with `"qml": {"session_id": "1", ...}` (also in the response header `X-QML-Session`). Send the next turn
 with that session and only the new question:
 
 ```
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model": "qwen3", "session_id": "5", "messages": [{"role": "user", "content": "What is my room code?"}]}'
+  -d '{"model": "qwen3", "session_id": "1", "messages": [{"role": "user", "content": "What is my room code?"}]}'
 ```
 
 The answer knows K-4417: the server keeps the conversation. A client that sends the whole message list every time (most
@@ -429,7 +429,7 @@ Measured (2026-12-12 to 12-16):
 |---|---|---|---|
 | RTX 4090 (62 GB, shared with other containers) | Qwen4-35B-A3B Q8_0, `--expert-host on --ple-host file` | 36 GB after start (experts 35.5 GB pinned), up to 44 GB after long prompts (n-gram table pages) | runs; with other large processes on the host it ran out of memory once |
 | RTX 4090 (62 GB) | Qwen4-35B-A3B Q8_0, `--expert-host hybrid` | 36-37 GB | the recommended setting on this host |
-| RTX 4070 Laptop (31 GB, WSL2) | Qwen4-35B-A3B UD-Q4_K_XL, `--expert-host lend --ple-host file` | about 22.5 GB (experts 21.6 GB pinned); 8.8 GB left | |
+| RTX 4070 Laptop (31 GB, WSL2) | Qwen4-35B-A3B UD-Q4_K_XL, `--expert-host lend --ple-host file --ctx 4096` | about 22.5 GB (experts 21.6 GB pinned); 8.8 GB left | |
 | Jetson AGX Orin (32 GB shared by CPU and GPU) | Qwen4-35B-A3B UD-Q4_K_XL, `--expert-host on --ple-host file` | about 27-29 GB including the GPU's share | the limit; see [devices.md](devices.md) section 4 |
 | 2 x B200 (2.2 TB, container limit 549.8 GB pinned) | Amazon Ergo 1.1T, `--gpus 2 --expert-host on` | 493 GB pinned (the experts not on the GPUs) | |
 | H200 (container limit 256 GiB) | DeepSeek-V4.1-Flash, `--expert-store` | GPU cache, a RAM tier and an SSD store (LMDB, 289 GB of experts); the total host use was not recorded | |
@@ -466,7 +466,7 @@ the libraries found outside the system folders through their run path, so they r
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `QML_SM` | the compute capability `nvidia-smi` reports on the build host (one generation); none seen: the configure step stops | the GPU generation of the build: `61`, `86`, `87`, `89`, `90`, `100`, `110` (section 1.1). It sets `CMAKE_CUDA_ARCHITECTURES` (one value) and the device kind |
+| `QML_SM` | the compute capability `nvidia-smi` reports on the build host (one generation); none seen: the configure step stops | the GPU generation of the build: `61`, `86`, `87`, `89`, `90`, `100`, `110` (section 2.1). It sets `CMAKE_CUDA_ARCHITECTURES` (one value) and the device kind |
 | `CMAKE_CUDA_ARCHITECTURES` | set from `QML_SM` | given alone with one value, it gives `QML_SM` (`100`, `100a`, `90a`, `89` ...); several values stop the configure step |
 | `CMAKE_BUILD_TYPE` | `RelWithDebInfo` | `Release`, `RelWithDebInfo` or `Debug` |
 | `QML_CUDNN_ROOT` | empty | cuDNN 9 folder (with `include/` and `lib/` or `lib64/`). Empty: the `CUDNN_ROOT` environment variable, the CUDA Toolkit and the system folders are searched |
@@ -475,7 +475,7 @@ the libraries found outside the system folders through their run path, so they r
 | `LMDB_LIB`, `LMDB_INCLUDE` | found by CMake | the LMDB library file and the folder of `lmdb.h`, when LMDB is not in a standard place |
 | `QML_CUDA_LINEINFO` | `ON` | source line tables in the GPU code, for profilers. No run-time cost; larger binaries |
 
-The libraries of section 1.3 are found with the standard CMake modules (`OpenSSL`, `SQLite3`, `PostgreSQL`,
+The libraries of section 2.3 are found with the standard CMake modules (`OpenSSL`, `SQLite3`, `PostgreSQL`,
 `CUDAToolkit`); their usual variables such as `OPENSSL_ROOT_DIR` or `CMAKE_PREFIX_PATH` apply.
 
 ### 3.3 Build summary
@@ -484,7 +484,7 @@ At configure time, and again at every build, CMake prints a summary and writes i
 compiler, CUDA Toolkit version, the GPU architectures, which device kinds were built, whether cuDNN was found, and the
 GPU and CPU of the build host. Check it after the first configure:
 
-- `device kinds`: the one device folder of the build (`QML_SM`, its CUDA target, kind and `.so`); it must be your GPU's (section 1.1).
+- `device kinds`: the one device folder of the build (`QML_SM`, its CUDA target, kind and `.so`); it must be your GPU's (section 2.1).
 - `cuDNN`: `found` when cuDNN, its library and the frontend headers were all found.
 - `CPU tiers`: the CPU code is built for several instruction sets (`scalar`, `sse42`, `avx2`, `avx512`); the widest one
   the running CPU supports is chosen at run time.
@@ -518,7 +518,7 @@ The engine is split into one shared library per layer. Each library links only t
 | `libqml_store_pg.so` | metadata in PostgreSQL (only when libpq was found) |
 | `libqml_tensor.so` | tensor kernels: quantized blocks, norms, RoPE, matrix multiplies, experts |
 | `libqml_attention.so` | attention over the KV pool, cuDNN SDPA, encoder attention |
-| `libqml_device_sm<QML_SM>.so` | the kernels of the build's nvcc target: one of `libqml_device_sm110.so`, `libqml_device_sm100.so`, `libqml_device_sm90.so`, `libqml_device_sm89.so`, `libqml_device_sm87.so`, `libqml_device_sm86.so` (section 1.1) |
+| `libqml_device_sm<QML_SM>.so` | the kernels of the build's nvcc target: one of `libqml_device_sm110.so`, `libqml_device_sm100.so`, `libqml_device_sm90.so`, `libqml_device_sm89.so`, `libqml_device_sm87.so`, `libqml_device_sm86.so` (section 2.1) |
 | `libqml_runner.so` | decode steps and prefill passes of a model, layer by layer |
 | `libqml_model.so` | model files, model specs, tokenizers, chat formats |
 | `libqml_rig.so` | conversation memory search |
@@ -531,8 +531,9 @@ copy a build to another folder.
 #### Installing
 
 The build has no install step. Copy the programs and all `libqml_*.so` files of the build folder together to the target
-folder. If the external libraries (cuDNN, LMDB, libevent) are not in system folders on the target host, add their folders
+folder; the programs load the libraries beside them. If the external libraries (cuDNN, LMDB, libevent) are not in system folders on the target host, add their folders
 to `LD_LIBRARY_PATH`.
+
 ## 4. Start
 
 ```
@@ -623,7 +624,7 @@ Any OpenAI client works. Name the user (`X-QML-User`) so that each user's conver
 
 ```
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -H 'X-QML-User: alice' \
-  -d '{"model": "qwen3", "session_id": "5", "messages": [{"role": "user", "content": "What was my room code?"}]}'
+  -d '{"model": "qwen3", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
 ```python
@@ -634,7 +635,8 @@ r = c.chat.completions.create(model="qwen3", messages=[{"role": "user", "content
 print(r.choices[0].message.content)
 ```
 
-- With `session_id` (from the first answer) send only the new message; the history is on the server. A client that
+- With `session_id` (from the first answer) and the same `X-QML-User` send only the new message; the history is on the
+  server, and a session belongs to the user it was made with. A client that
   sends the whole conversation every time (with `chat_id` for each of its chats, as in the Python example) also works:
   the server finds the stored part.
 - With a key file (`--api-key-file`), send `Authorization: Bearer KEY`. Keys, tenants and roles: [accounts.md](accounts.md).
@@ -718,7 +720,7 @@ The four `--kek-pkcs11-*` options go together. `--kek-file` and `--kek-pkcs11-mo
 | `--max-queued N` | `64` | queued requests per tenant at most; `0` = no limit |
 | `--kv-wait-ms N` | `30000` | a request the KV pool cannot hold waits up to N ms, then ends with HTTP 503; `0` = no wait |
 | `--stall-ms N` | `0` | a streamed chat that produced a token and then none for N ms is stopped; `0` = off |
-| `--batch-invariant on\|off` | `on` | `on`: a request's results do not depend on the other requests of its batch; `off`: faster kernels |
+| `--batch-invariant on\|off` | `on` | `on`: kernels with a fixed order of the sums, so that a request's results depend as little as possible on the other requests of its batch; the last bits, and with them now and then a word, can still differ with the GPU and the model; `off`: faster kernels |
 | `--graph-cache N` | `64` | decode-step CUDA graphs kept (1 .. 4096) |
 | `--warm-up on\|off` | `off` | `on`: two internal requests load the kernels before the server takes requests |
 | `--share-scope none\|tenant\|global` | `none` | shared KV prefix (system text) between sessions of the same tenant or of any tenant, for tenants without a stored policy |

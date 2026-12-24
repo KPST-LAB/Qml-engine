@@ -169,14 +169,30 @@ void param_value(const std::string & defs, const std::string & name, const std::
 //the calls of a DeepSeek-V4.1 <｜DSML｜ calls> block (its encoder's parse_tool_calls): per <｜DSML｜ invoke name="NAME"> its
 //<｜DSML｜ parameter name="KEY" string="true|false">VALUE</｜DSML｜ parameter> items as the arguments object, string="true" values
 //as JSON strings, string="false" values as the JSON they are (a value that is no JSON goes in as a string)
-//  in: body — the block's text between its open and close tags; calls (out) — (name, arguments JSON) appended
+//A call whose own end tag the model left out (</｜DSML｜ invoke>; H200 service 2026-12-23) reads too when nothing of it can be missing: the
+//block is closed, the call has parameters, each closed, and right after them comes the next call or the block's end
+//  in: body — the block's text between its open and close tags; closed — the block's close tag was there; calls (out) — (name,
+//      arguments JSON) appended
 // out: true when the block held at least one call and every call read
 //------------------------------------------------------------
-bool dsml_calls(const std::string & body, std::vector<std::pair<std::string, std::string>> & calls)
+bool dsml_calls(const std::string & body, bool closed, std::vector<std::pair<std::string, std::string>> & calls)
 {
     static const std::string inv = "<｜DSML｜ invoke name=\"", inv_end = "</｜DSML｜ invoke>", par = "<｜DSML｜ parameter name=\"",
                              par_end = "</｜DSML｜ parameter>";
     std::vector<std::pair<std::string, std::string>> got;
+    // the first byte that is no white space after the closed parameters from p on; npos without parameters
+    auto after_params = [&](size_t p) {
+        for (bool any = false;; any = true)
+        {
+            p = std::min(body.find_first_not_of(" \t\r\n", p), body.size());
+            if (body.compare(p, par.size(), par) != 0)
+                return any ? p : std::string::npos;
+            const size_t g = body.find("\">", p + par.size()), pe = g == std::string::npos ? g : body.find(par_end, g);
+            if (pe == std::string::npos)
+                return pe;
+            p = pe + par_end.size();
+        }
+    };
     size_t at = 0;
     for (;;)
     {
@@ -184,7 +200,9 @@ bool dsml_calls(const std::string & body, std::vector<std::pair<std::string, std
         if (b == std::string::npos)
             break;
         const size_t q = body.find("\">", b + inv.size());
-        const size_t e = q == std::string::npos ? std::string::npos : body.find(inv_end, q);
+        const size_t s = closed && q != std::string::npos ? after_params(q + 2) : std::string::npos;
+        const bool no_end = s != std::string::npos && (s == body.size() || body.compare(s, inv.size(), inv) == 0);
+        const size_t e = no_end ? s : q == std::string::npos ? std::string::npos : body.find(inv_end, q);
         if (e == std::string::npos)
             return false;
         const std::string name = body.substr(b + inv.size(), q - b - inv.size());
@@ -216,7 +234,7 @@ bool dsml_calls(const std::string & body, std::vector<std::pair<std::string, std
             p = pe + par_end.size();
         }
         got.emplace_back(name, args + "}");
-        at = e + inv_end.size();
+        at = no_end ? e : e + inv_end.size();
     }
     if (got.empty())
         return false;
@@ -670,7 +688,7 @@ void parse_fixed(int kind, const std::string & raw, bool tools, std::string & co
             if (call_open == "<｜DSML｜ calls>")
             {
                 // DeepSeek-V4.1: one block holds every call
-                if (dsml_calls(js, calls))
+                if (dsml_calls(js, e != std::string::npos, calls))
                     rest += content.substr(at, b - at);
                 else
                     rest += content.substr(at, (e == std::string::npos ? content.size() : e + cl) - at);

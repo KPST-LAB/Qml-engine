@@ -88,7 +88,10 @@ archive when:
 
 - The system prefix stays.
 - A tail of recent history stays. It starts at a turn boundary and is at most `--tawt-keep` tokens (default: half the
-  window), leaving room for the new turn and the answer.
+  window), leaving room for the new turn and the answer. When the last exchange alone is longer than that, it stays
+  whole if it fits the window beside the new turn and 128 tokens: an answer that needs more goes on (below), and the
+  exchange leaves then. A last answer that fills most of the window is therefore in the context for the next question,
+  and in the archive for the ones after it.
 - Everything between the prefix and the tail goes to the archive. It stays in the store: the RIG index and the
   `export` API still have it.
 - On the GPU the tail moves down to the end of the prefix, with its positions shifted, so the session does not restart.
@@ -97,7 +100,33 @@ Repair (`--tawt-repair-first 1`, default): the kept tail still carries what it r
 recomputes the tail in place before the next turn, so the turn answers from a repaired tail.
 
 Archive first (`--tawt-archive-first 1`, default): a session that is about to cross the window is archived right after
-its turn, before the next request comes, so the next request does not wait for the cut.
+its turn, before the next request comes, so the next request does not wait for the cut. The reasoning of the last answer,
+which leaves the context at the next turn anyway, is not counted. When no exchange could stay, nothing is cut yet: the
+next turn decides with its real length.
+
+Answer ahead: the next turn takes the reasoning off the last answer, and the rows of the answer after it are computed again.
+When that would take more than half a second at the measured prefill speed, the engine computes them while no request is
+running, in passes of about one second (at least 256 rows), so that a request that comes meanwhile waits for one pass. The
+next turn uses them when it writes the same rows, otherwise it computes its own. The stored session does not change.
+
+An answer that reaches the end of the context goes on. The engine makes room while the answer is written, without a
+request from the client:
+
+1. When the answer proper has begun, its finished reasoning leaves the context. The client has received it already, and it
+   leaves at the next turn anyway.
+2. When that is not enough, the turns before the question go to the archive, the older ones first. The exchange right before
+   the question goes only when nothing else is left, because the question may be about it. The question itself stays.
+3. A reasoning that comes within an eighth of the window of the end is closed when no turn before that last exchange is left to
+   archive, so that the rest of the context holds an answer. A model that was still working the answer out can then
+   give a wrong or partial answer with `finish_reason` `stop`: give reasoning models and pictures a larger `--ctx`.
+
+An answer that starts near the end of the context is left alone until it has used most of its room: a short answer ends by
+itself and nothing moves.
+
+The rows that moved are computed again beside the other requests: the stream pauses once (seconds on a large model) and
+continues where it stopped. An answer still ends with `finish_reason` `length` when it does not fit the context by
+itself, when the request's own `max_tokens` is reached, or with `--window 0`. Requests with `n` above 1 and requests without a
+session are not extended.
 
 The reply's `qml.archived_tokens` gives the tokens moved to the archive before that turn. Log lines:
 
@@ -105,6 +134,9 @@ The reply's `qml.archived_tokens` gives the tokens moved to the archive before t
 |---|---|
 | `TAWT: KV pool holds N tokens for <session> (…): history archived` | archived because the pool was short |
 | `TAWT archive first: session <id> A -> B rows, repair before its next turn` | archive-first step done |
+| `session <id>: room made for its answer: A -> B rows (…), C computed again` | an answer reached the end of the context and goes on |
+| `session <id>: reasoning closed N tokens before the end of the context` | a reasoning that would have filled the context was closed |
+| `session <id>: N rows of its last answer computed ahead of the next turn` | the next question of this session does not wait for them |
 | `TAWT: new session <id> from N rows of history: A archived, K kept with the last message` | a long history sent at once was archived on arrival |
 
 With `--window 0`, TAWT is off: a conversation that outgrows the context gets an error (`context_length_exceeded`).

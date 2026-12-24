@@ -2,13 +2,45 @@
 
 ## Unreleased
 
+- **Memory search and the last answer:** exchanges found by the memory search go in before the last exchange, not between it and
+  the question, so a question about the last answer is no longer answered from an older one.
+- **Nemotron-Labs Cascade-3, long prompts:** better answers from the quantized GGUF file: long prompts now use the same
+  arithmetic as the generated tokens. RTX 4090, 34 questions for the end of a long list: 17 -> 31 right.
+- **A client that sends the whole conversation:** a short question after an answer that filled the context no longer fails
+  with HTTP 400. That answer goes to the archive, so the new answer does not know it.
+- **Copied programs** load the `libqml_*.so` files beside them; before, they looked in the folder of the build.
+- **A model folder without a chat template** is named in a warning at the start: the model would not see a request's tools.
+- **Mistral 5, long reasoning at the end of the context:** the answer starts anew when the engine ends the reasoning; before, it could
+  begin in the middle of a draft.
+- **DeepSeek-V4.1 tool calls:** a call whose end tag the model left out is read when all its parameters and the block are closed.
+- **Answers that reach the end of the context go on:** the engine takes the answer's finished reasoning out of the
+  context, then moves earlier turns to the archive, and continues the same answer; it ended with `finish_reason` `length`
+  before. The stream can pause once while the moved rows are computed again. An answer longer than the context by itself,
+  `max_tokens`, `--window 0`, `n` above 1 and requests without a session end as before ([memory.md](docs/manual/memory.md)
+  section 4.2).
+- **A question about a long last answer:** the last exchange stays in the context when it fits beside the new question; it
+  was archived when it was longer than half the window. When computing that answer again would take more than half a
+  second, the engine does it ahead of the next question, while no request runs.
+- **Mistral 5 Flash Preview, reasoning:** `[THINK]...[/THINK]` now comes out as `reasoning_content`, not in `content`.
+  `"reasoning_format": "none"` in the request gives everything in `content` as before.
+- **DeepSeek-V4.1-Flash on one GPU, long prompts** (`--expert-store`): the experts of long prompts run on the tensor cores.
+  First token: Jetson AGX Thor, 4,968 tokens 138.5 -> 61.1 s; one B200, 5,006 tokens 14.45 -> 5.48 s. Answers to long
+  prompts can be worded differently than before.
+- **Documents and slides with pictures:** the `document` and `slide` tools take attached and generated pictures.
+- **A short question after a long answer** no longer fails with HTTP 400 `context_length_exceeded`, or loses that answer:
+  turns that the memory search puts back into the context take only the room that is left, and a conversation computed
+  again from its start (another reasoning effort, tools or thinking mode) is archived first when it fills the window.
+- **`GET /v1/qml/tenants/{tenant}/tools`** also gives `providers`, the connected tool servers, those without a rule too.
+- **Web UI:** a screen for administrators to allow, ask for approval or block tool groups; files open in a viewer; copying
+  works over plain HTTP.
+- **`GET /v1/qml/sessions/{id}/messages`:** no copies of earlier turns that the memory search put into the context, and a
+  DeepSeek-V4.1 answer with reasoning no longer comes attached to the user's message (also in `export`).
 - **NVIDIA Nemotron-H MoE** (`nemotron_h`, GGUF; tested with Nemotron-Labs Cascade-3 30B-A3B): Mamba2 layers, attention
   without RoPE and gate-less ReLU^2 experts with a sigmoid router. RTX 4090, Q4_0: 3.77 ms/token (265 tokens/s) against
   4.07 for llama.cpp on the same file; two plain-text prompts gave the same 128 tokens as llama.cpp.
   RTX 3080 (10 GB, 16 GB host): 24.8-25.6 ms/token, experts pinned in host memory and read from the model file on a SATA
   SSD. RTX 4070 Laptop (8 GB): 33.3-39.4 ms/token. Jetson AGX Thor: 14.4-14.6 ms/token, 8 users 122-129 tok/s.
-  GGUF only; files with Q4_1 or Q5_0 tensors are converted first ([convert.md](docs/manual/convert.md) section 7). The
-  first token takes longer than in llama.cpp (44-56 ms against 36 ms for a prompt of about 30 tokens).
+  GGUF only; files with Q4_1 or Q5_0 tensors are converted first ([convert.md](docs/manual/convert.md) section 7).
 - **Mistral 5 Flash Preview, multi-token prediction** (`--mtp-tokens 1` with `--gpus 2`): two B200, one user 7.85 -> 5.39
   ms/token, the same answers as without it. The first start with the option writes a weight image of its own (about 240 GB).
 - **Mistral 5 Flash Preview, both GPUs busy at once** (`--gpus 2 --batch-invariant off`): the next step is queued on one
@@ -32,8 +64,8 @@
   a 3,621-token prompt's first token 113 -> 84.5 s.
 - **`--expert-host`, long prompts of Nemotron-H models:** each layer's experts are copied to the GPU once a pass. RTX 4070
   Laptop, 2,662 tokens: 5.5 s to the first token (13.7 s before).
-- **`--batch-invariant on` (default):** on GPUs with cuDNN a prompt's first token could depend on the prompts processed
-  beside it; it no longer does. With this setting answers can be worded differently than
+- **`--batch-invariant on` (default):** on GPUs with cuDNN a prompt's first token depends less on the prompts processed
+  beside it. With this setting answers can be worded differently than
   before. First token: RTX A6000, 385 tokens 244 -> 183 ms; Jetson AGX Orin, 3,643 tokens
   6.24 -> 5.36 s; RTX 4090, 16 tokens 0.34 -> 0.36 s; RTX 4070 Laptop, 21 tokens 0.57 -> 0.67 s; long prompts up to 4%
   slower on other GPUs.

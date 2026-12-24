@@ -11,7 +11,7 @@ import { skillsView } from './skills.js';
 import { usageView } from './usage.js';
 import { monitorView } from './monitor.js';
 import { enginesView } from './engines.js';
-import { loginBox, accountView, adminUsersView, adminMcpView } from './account.js';
+import { loginBox, accountView, adminUsersView, adminMcpView, adminToolsView } from './account.js';
 
 const root = document.getElementById('app');
 let shell = null, sessions = [], filter = '';
@@ -104,6 +104,7 @@ function buildShell() {
     nav('account', 'lock', t('계정 · API key'), '#/account'),
     S.admin ? nav('admin', 'panel', t('사용자 관리'), '#/admin/users') : null,
     S.admin ? nav('mcp', 'tool', t('MCP 연결'), '#/admin/mcp') : null,
+    S.admin ? nav('tools', 'lock', t('도구 권한'), '#/admin/tools') : null,
     h('div', { class: 'lab' }, t('최근 대화')),
     recent,
     h('div', { class: 'foot' }, bell, engine,
@@ -144,6 +145,7 @@ const ROUTES = [
   [/^#\/account$/, 'account', () => accountView()],
   [/^#\/admin\/users$/, 'admin', () => adminUsersView()],
   [/^#\/admin\/mcp$/, 'mcp', () => adminMcpView()],
+  [/^#\/admin\/tools$/, 'tools', () => adminToolsView()],
 ];
 let leave = null;   // cleanup of the current view (stop a stream, a timer)
 

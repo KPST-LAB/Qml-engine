@@ -1566,7 +1566,8 @@ extern "C" qml_status_t qml_gguf_open(const char * path, const qml_model_params_
             b.ftype = QML_CAST(uint16_t, kv.first);
         }
 
-    if (!b.spec)
+    // "bert" is the retrieval encoder: src/rig/qml_embed.cpp reads its keys itself, no spec is needed
+    if (!b.spec && strcmp(g->arch_name, "bert") != 0)
         qml_log(QML_LOG_WARN, "gguf", "no model spec for architecture '%s' in %s (src/model/spec)", g->arch_name, path);
     if (n_unknown)
         qml_log(QML_LOG_INFO, "gguf", "%u tensors without a role in %s", n_unknown, path);

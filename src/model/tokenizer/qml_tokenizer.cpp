@@ -3160,6 +3160,7 @@ extern "C" const qml_chat_spec_t * qml_tokenizer_chat(const qml_tokenizer_t * t)
 bool qml_tokenizer_turn_marks(const qml_tokenizer_t * t, qml_turn_marks_t * out)
 {
     *out = qml_turn_marks_t();
+    std::string gen;
     const qml_chat_spec_t * cs = chat_of(t);
     if (cs && cs->style == "pieces")
     {
@@ -3169,6 +3170,7 @@ bool qml_tokenizer_turn_marks(const qml_tokenizer_t * t, qml_turn_marks_t * out)
             out->head[i] = r[i]->head;
             out->tail[i] = r[i]->tail;
         }
+        gen = cs->generation;
     }
     else if (t->jinja && (!cs || cs->style == "derived"))
     {
@@ -3184,7 +3186,10 @@ bool qml_tokenizer_turn_marks(const qml_tokenizer_t * t, qml_turn_marks_t * out)
         out->tail[2] = p.asst_tail;
         out->head[3] = p.tool_head;
         out->tail[3] = p.tool_tail;
+        gen = p.gen;
     }
+    if (gen.size() < out->head[2].size() && out->head[2].compare(0, gen.size(), gen) == 0)
+        out->gen = gen;
     return !out->head[1].empty() && !out->head[2].empty();
 }
 
@@ -3366,11 +3371,18 @@ extern "C" int qml_template_think_open(const qml_tokenizer_t * t, int think)
 //------------------------------------------------------------
 //Func : qml_template_think_off
 //  in: t — tokenizer
-// out: the rest of the empty reasoning block after the generation prompt (templates without enable_thinking)
+// out: the rest of the empty reasoning block after the generation prompt (templates without enable_thinking); "" for a
+//      model without a template whose format has other markers (Mistral 5 [THINK]: it cannot answer without reasoning)
 //------------------------------------------------------------
 extern "C" const char * qml_template_think_off(const qml_tokenizer_t * t)
 {
     static const std::string full = "<think>\n\n</think>\n\n";
+    if (t->tmpl.empty())
+    {
+        const qml_chat_reasoning_t * rr = qml_chat_reasoning_of(chat_of(t), nullptr);
+        if (rr && rr->open != "<think>")
+            return "";
+    }
     if (!derived(chat_of(t)))
         return full.c_str();                                    // a built-in family's generation prompt opens no block
     const std::string & g = jp(t).gen;

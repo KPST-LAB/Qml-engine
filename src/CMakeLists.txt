@@ -128,6 +128,9 @@ foreach(lib ${LMDB_LIB} ${OPENSSL_CRYPTO_LIBRARY} ${OPENSSL_SSL_LIBRARY} ${SQLit
 endforeach()
 list(REMOVE_DUPLICATES QML_RPATH)
 set(CMAKE_BUILD_RPATH ${QML_RPATH})
+# the engine's own libraries: beside the program ($ORIGIN), so a copied set of programs and libqml_*.so files runs without the build
+# folder (with its absolute path a copy did not start, or loaded the old build's libraries)
+set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
 
 # every binary and library in the build root (scripts and tests run them from there)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})

@@ -86,6 +86,9 @@ qml_status_t answer_rewind(qml_engine * e, req_t * q)
     const slot_t & s = e->slots[QML_CAST(size_t, q->slot)];
     const int32_t R = q->answer_from;
     q->answer_from = -1;
+    if (q->start_flush)
+        qml_persist_flush(e->per, s.owner);
+    q->start_flush = false;
     return e->store->ops->log_rewind(e->store, &s.id, s.epoch, R);
 }
 
@@ -97,13 +100,19 @@ qml_status_t answer_rewind(qml_engine * e, req_t * q)
 //host; nothing moves on the device, the turn's prefill computes the kept rows. Before, such a turn failed with "context full"
 //(400) since tawt_cut needs the KV complete (Qwen4-35B-A3B and RTX 4090, iso.py with --slots 2 --ctx 4096: 11 of 72)
 //  in: e; s — slot (n_kv 0, tail_rows the whole log); q — request; rows (in/out) — the turn's rows; W — window; reserve
+//  in: from — rows of the log from here on stay whatever the plan says (answer_room: the question being answered); 0 = the plan
 // out: QML_OK (cut done or nothing to cut), store errors
 //------------------------------------------------------------
-qml_status_t tawt_cut_log(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_token_rec_t> & rows, uint32_t W, uint32_t reserve)
+qml_status_t tawt_cut_log(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_token_rec_t> & rows, uint32_t W, uint32_t reserve,
+                          uint32_t from = 0)
 {
     const uint32_t n = QML_CAST(uint32_t, s.rows.size());
     uint32_t P = 0, c = 0;
-    if (!qml_window_plan(s.rows.data(), n, W, QML_CAST(uint32_t, rows.size()), reserve, e->p.tawt_keep, &P, &c) || c <= P)
+    const bool plan = qml_window_plan(s.rows.data(), n, W, QML_CAST(uint32_t, rows.size()), reserve,
+                                      from ? reserve : last_reserve_of(q, reserve), e->p.tawt_keep, &P, &c);
+    if (from)
+        c = plan ? std::min(c, from) : from;
+    if ((!plan && !from) || c <= P)
         return QML_OK;                                         // the new turn alone does not fit, or no history to cut
     std::string raw, text;
     char piece[512];
@@ -133,10 +142,12 @@ qml_status_t tawt_cut_log(qml_engine * e, slot_t & s, req_t * q, std::vector<qml
         s.rows[i].pos -= QML_CAST(int32_t, M);
     {
         // recalled turns that left the log may be put in again (as tawt_cut)
+        // recalled turns stand before the exchange they were put in at and have later numbers (recall_first): theirs are compared among themselves
         const int64_t first_turn = s.rows.size() > P ? s.rows[P].turn_no : INT64_MAX;
+        const int64_t first_copy = e->p.rig_keep_blocks ? first_turn : recalled_from(s.rows, P);
         size_t w = 0;
         for (size_t k = 0; k < s.injected.size(); k++)
-            if (k >= s.injected_turn.size() || s.injected_turn[k] >= first_turn)
+            if (k >= s.injected_turn.size() || s.injected_turn[k] >= first_copy)
             {
                 s.injected[w] = s.injected[k];
                 if (k < s.injected_turn.size())
@@ -146,7 +157,7 @@ qml_status_t tawt_cut_log(qml_engine * e, slot_t & s, req_t * q, std::vector<qml
         s.injected.resize(w);
         s.injected_turn.resize(std::min(w, s.injected_turn.size()));
         s.recalled.erase(std::remove_if(s.recalled.begin(), s.recalled.end(), [&](const std::pair<int64_t, std::string> & x) {
-                             return x.first < first_turn;
+                             return x.first < first_copy;
                          }),
                          s.recalled.end());
     }
@@ -224,7 +235,8 @@ qml_status_t tail_fill(qml_engine * e, slot_t & s)
 //  in: e — engine; s — slot (KV complete: n_kv == rows); q — request
 //  in: rows — the new turn rows (positions shifted down with the tail)
 //  in: first — true: TAWT archive first, no request: rows stand for the next turn (archive_first_step); only the window archive, and only where the
-//      kept tail is repaired exactly
+//      kept tail is repaired exactly. The last answer still holds the reasoning the next turn drops (answer_align): those
+//      rows do not count, and a history that would go as a whole is left to the turn, which plans with its real size
 // out: QML_OK (cut done or nothing to cut), QML_ERR_BUSY (fenced), store / exec errors
 //------------------------------------------------------------
 qml_status_t tawt_cut(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_token_rec_t> & rows, bool first = false)
@@ -232,8 +244,17 @@ qml_status_t tawt_cut(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_tok
     uint32_t W = window_of(e, q);
     const uint32_t n = QML_CAST(uint32_t, s.rows.size());
     const uint32_t reserve = reserve_of(e, req_np(e, q->r), W);
-    if (W && !first && n && !s.n_kv && s.tail_rows == n && !s.repair && n + rows.size() + reserve > W)
-        return tawt_cut_log(e, s, q, rows, W, reserve);      // no KV (a REBUILD restore): the log alone is cut
+    uint32_t keep = e->p.tawt_keep, last = last_reserve_of(q, reserve);
+    if (first && W && n + rows.size() + reserve > W)
+    {
+        const uint32_t drop = answer_drop(e, s);
+        keep = (keep ? keep : W / 2) + drop;
+        W += drop;
+    }
+    // no KV (a REBUILD restore, or a session computed again from its first row: another reasoning effort, tools or thinking mode,
+    // where tail_rows did not say so and the turn failed with "context full"): the log alone is cut
+    if (W && !first && n && !s.n_kv && !s.repair && n + rows.size() + reserve > W)
+        return tawt_cut_log(e, s, q, rows, W, reserve);
     if (W && !first && s.n_kv && s.n_kv < n && !s.repair && n + rows.size() + reserve > W)
     {
         // a restore left rows to the request's prefill and the turn needs a cut: those rows first (recurrent states must
@@ -264,14 +285,23 @@ qml_status_t tawt_cut(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_tok
         if (room >= need)
             return QML_OK;
         W = room > k_kv_pad ? QML_CAST(uint32_t, room - k_kv_pad) : 0;
+        last = reserve;                                        // the memory ends there: the answer has no more room to make
         qml_log(QML_LOG_INFO, "engine", "TAWT: KV pool holds %u tokens for %s (session %u + turn %zu): history archived", W,
                 s.id.session_id, n, rows.size());
         if (!W)
             return QML_OK;
     }
     uint32_t P = 0, c = 0;
-    if (!qml_window_plan(s.rows.data(), n, W, QML_CAST(uint32_t, rows.size()), reserve, e->p.tawt_keep, &P, &c))
+    if (q->n_moved)
+    {
+        // the last exchange stands among the turn's rows (recall_first): it is part of what is kept
+        keep = keep ? keep : W / 2;
+        keep -= std::min(q->n_moved, keep - 1);
+    }
+    if (!qml_window_plan(s.rows.data(), n, W, QML_CAST(uint32_t, rows.size()), reserve, last, keep, &P, &c))
         return QML_OK;                                         // the new turn alone does not fit, or no history to cut
+    if (first && c == n)
+        return QML_OK;                                         // nothing would be kept: the turn decides
     if (first && qml_exec_state_bytes(e->x) && !(e->p.tawt_repair_first && (!P || pfx_states_ok(s, P))))
         return QML_OK;                                         // recurrent states without a repair: cut by the turn
     const uint32_t M = c - P, T = n - c;
@@ -342,10 +372,12 @@ qml_status_t tawt_cut(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_tok
         s.rows[i].pos -= QML_CAST(int32_t, M);
     {
         // recalled turns that left the slot may be put in again
+        // recalled turns stand before the exchange they were put in at and have later numbers (recall_first): theirs are compared among themselves
         const int64_t first_turn = s.rows.size() > P ? s.rows[P].turn_no : INT64_MAX;
+        const int64_t first_copy = e->p.rig_keep_blocks ? first_turn : recalled_from(s.rows, P);
         size_t w = 0;
         for (size_t k = 0; k < s.injected.size(); k++)
-            if (k >= s.injected_turn.size() || s.injected_turn[k] >= first_turn)
+            if (k >= s.injected_turn.size() || s.injected_turn[k] >= first_copy)
             {
                 s.injected[w] = s.injected[k];
                 if (k < s.injected_turn.size())
@@ -355,7 +387,7 @@ qml_status_t tawt_cut(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_tok
         s.injected.resize(w);
         s.injected_turn.resize(std::min(w, s.injected_turn.size()));
         s.recalled.erase(std::remove_if(s.recalled.begin(), s.recalled.end(), [&](const std::pair<int64_t, std::string> & x) {
-                             return x.first < first_turn;
+                             return x.first < first_copy;
                          }),
                          s.recalled.end());
     }

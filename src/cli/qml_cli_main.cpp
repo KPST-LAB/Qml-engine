@@ -1064,7 +1064,7 @@ int main(int argc, char ** argv)
     // setting; one that reasons without reading it gets the empty block as prefill when off (qml_engine_think_off)
     const qml_model_base_t * mb = qml_engine_model(e);
     const char * tmpl = mb && mb->ops->chat_template ? mb->ops->chat_template(QML_CONST_CAST(qml_model_base_t *, mb)) : nullptr;
-    const qml_chat_reasoning_t * rr = tmpl ? qml_chat_reasoning_of(qml_engine_chat(e), tmpl) : nullptr;
+    const qml_chat_reasoning_t * rr = qml_chat_reasoning_of(qml_engine_chat(e), tmpl);
     if (rr && rr->style != "harmony" && !rr->open.empty() && !rr->close.empty() && rr->open != "<think>")
         g_open.push_back(rr->open), g_close.push_back(rr->close);
     // a model that reasons: its format's rule says so, or (no rule: no Jinja template, Qwen4's encoding script) its template

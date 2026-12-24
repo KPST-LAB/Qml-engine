@@ -307,6 +307,9 @@ size_t qml_chat_split_turns_marks(const char * text, const qml_turn_marks_t * m,
             continue;
         ms.push_back({ h, trim(m->tail[i].data(), m->tail[i].size()), k_role[i] });
     }
+    // an answer with reasoning opens with the generation prompt alone (the longer head wins where both match)
+    if (!trim(m->gen.data(), m->gen.size()).empty())
+        ms.push_back({ m->gen, trim(m->tail[2].data(), m->tail[2].size()), QML_TURN_ASSISTANT });
     size_t found = 0, at = 0;
     while (!ms.empty())
     {

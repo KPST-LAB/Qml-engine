@@ -1235,6 +1235,9 @@ qml_status_t fill_meta(qml_st_model_t * s, const qml_json_t & cfg_top, const qml
         if (read_text(std::string(s->dir) + "/chat_template.jinja", jt) ||
             read_text(std::string(s->dir) + "/tokenizer-compat/chat_template.jinja", jt))
             s->chat_template = dup_str(jt);
+        else
+            qml_log(QML_LOG_WARN, "model", "%s: no chat template (tokenizer_config.json, chat_template.jinja): a chat model answers in "
+                    "the wrong form and does not see the request's tools", s->dir);
     }
     const qml_json_t * np = cfg.get("_name_or_path");
     const char * base = strrchr(s->dir, '/');
@@ -2693,7 +2696,7 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                     if (std::isfinite(v) && QML_FLOAT_NOT_EQ(qml_cpu_f16_to_f32(qml_cpu_f32_to_f16(v)), v))
                     {
                         qml_log(QML_LOG_WARN, "model", "%s: FP8 x %g is not exact in F16 (code 0x%02x); the table is rounded to F16", kv.first.c_str(),
-                                QML_CAST(double, tsv), c);
+                                QML_CAST(double, tsv), QML_CAST(unsigned, c));
                         break;
                     }
                 }

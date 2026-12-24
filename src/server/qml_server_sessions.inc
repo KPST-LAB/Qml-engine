@@ -724,7 +724,8 @@ void handle_collab_formats(qml_server * s, evhttp_request * req, const qml_princ
 
 //------------------------------------------------------------
 //Func : handle_tenant_tools
-//GET / PUT / DELETE QML_API_TENANT{tenant}/tools: the tenant's tool policy (engine/tools/qml_tool_gate.h)
+//GET / PUT / DELETE QML_API_TENANT{tenant}/tools: the tenant's tool policy (engine/tools/qml_tool_gate.h). GET also gives
+//"providers": the connected tool servers of --mcp-config, those no rule names too, so an administrator can allow them
 //  in: s — server; req; who; tenant; cmd
 // out: none
 //------------------------------------------------------------
@@ -745,6 +746,18 @@ void handle_tenant_tools(qml_server * s, evhttp_request * req, const qml_princip
     };
     if (cmd == EVHTTP_REQ_GET)
     {
+        std::vector<std::string> prov;
+        if (s->mcp)
+            for (const qml_mcp_tool_t & t : qml_mcp_catalog(s->mcp))
+                if (std::find(prov.begin(), prov.end(), t.provider) == prov.end())
+                    prov.push_back(t.provider);
+        std::string pl = ",\"providers\":[";
+        for (size_t i = 0; i < prov.size(); i++)
+        {
+            pl += i ? "," : "";
+            qml_json_escape(pl, prov[i].data(), prov[i].size());
+        }
+        pl += "]}";
         char * doc = nullptr;
         const qml_status_t r = st->ops->tenant_doc_get(st, tenant.c_str(), "tools", &doc);
         if (r != QML_OK)
@@ -752,7 +765,7 @@ void handle_tenant_tools(qml_server * s, evhttp_request * req, const qml_princip
             free(doc);
             if (QML_STATUS_CODE(r) != QML_E_NOT_FOUND)
                 return send_status(req, r);
-            return send_json(req, 200, "{\"stored\":false,\"policy\":" + qml_tool_policy_json(qml_tool_policy_t()) + "}");
+            return send_json(req, 200, "{\"stored\":false,\"policy\":" + qml_tool_policy_json(qml_tool_policy_t()) + pl);
         }
         qml_tool_policy_t p;
         std::string err;
@@ -760,7 +773,7 @@ void handle_tenant_tools(qml_server * s, evhttp_request * req, const qml_princip
         free(doc);
         if (!ok)
             return send_error(req, 500, "stored tool policy does not parse (every tool is denied): " + err, "server_error");
-        return send_json(req, 200, "{\"stored\":true,\"policy\":" + qml_tool_policy_json(p) + "}");
+        return send_json(req, 200, "{\"stored\":true,\"policy\":" + qml_tool_policy_json(p) + pl);
     }
     if (cmd == EVHTTP_REQ_DELETE)
     {

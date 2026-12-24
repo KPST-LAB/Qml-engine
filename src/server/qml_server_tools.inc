@@ -441,6 +441,59 @@ std::string collab_setup(qml_server * s, const qml_json_t & j, const qml_princip
 }
 
 //------------------------------------------------------------
+//Func : own_pictures_in
+//the caller's own picture files named in a call to a tool server of this server's configuration go to it as data: URLs:
+//a tool server reads no file of the engine and fetches nothing, so a document or slide could not show a picture the
+//user attached or image__create made. Each link ".../v1/qml/attachments/ID/content" (ID an id or a label FILE-n as
+//qml__read_attachment takes it; whatever the model wrote before the path: a host, "sandbox:") of a PNG / JPEG / WebP /
+//GIF file the caller may read becomes data:MIME;base64,BYTES;
+//links of other files, of files the caller may not read, and past the size caps stay as they were (the tool refuses them)
+//  in: s; who — the caller; args — the call's arguments (JSON object text)
+// out: args with the pictures put in
+//------------------------------------------------------------
+std::string own_pictures_in(qml_server * s, const qml_principal_t & who, const std::string & args)
+{
+    static const std::string path = "/v1/qml/attachments/", tail = "/content";
+    static const std::string stop = "\"'()<>[] \t\r\n\\";       // ends a link inside a JSON string, markdown or HTML
+    const size_t k_one = 8u << 20, k_all = 16u << 20;           // bytes of one picture, of all pictures of a call
+    qml_attach_t * att = qml_engine_attachments(s->e);
+    if (!att || args.find(path) == std::string::npos)
+        return args;
+    std::string out;
+    size_t at = 0, used = 0;
+    for (size_t p = args.find(path); p != std::string::npos; p = args.find(path, p + path.size()))
+    {
+        size_t id_end = p + path.size();
+        while (id_end < args.size() && (isalnum(QML_CAST(unsigned char, args[id_end])) || args[id_end] == '_' || args[id_end] == '-'))
+            id_end++;
+        if (id_end == p + path.size() || args.compare(id_end, tail.size(), tail) != 0)
+            continue;
+        size_t b = p;                                            // the link's start: what the model wrote before the path
+        while (b > at && stop.find(args[b - 1]) == std::string::npos)
+            b--;
+        size_t e = id_end + tail.size();                         // and after it (a query)
+        while (e < args.size() && stop.find(args[e]) == std::string::npos)
+            e++;
+        qml_attach_meta_t m;
+        std::string data;
+        std::string id;
+        if (qml_attach_resolve(att, &who, args.substr(p + path.size(), id_end - p - path.size()), &id) != QML_OK ||
+            qml_attach_get(att, &who, id, &m, nullptr) != QML_OK ||
+            (m.mime != "image/png" && m.mime != "image/jpeg" && m.mime != "image/webp" && m.mime != "image/gif") ||
+            m.bytes > k_one || used + m.bytes > k_all || qml_attach_get(att, &who, id, &m, &data) != QML_OK)
+            continue;
+        used += data.size();
+        out.append(args, at, b - at);
+        out += "data:" + m.mime + ";base64," + base64(QML_PTR_CAST(const uint8_t *, data.data()), data.size());
+        at = e;
+    }
+    if (out.empty())
+        return args;
+    out.append(args, at, std::string::npos);
+    return out;
+}
+
+//------------------------------------------------------------
 //Func : run_round
 //tool worker: runs a round's calls on their MCP servers, then the session continues with the
 //results as its next turn (same slot: the conversation's KV is not computed again)
@@ -493,7 +546,11 @@ void run_round(qml_server * s, chat_t * c)
             const qml_status_t r = c->collab ? collab_call(s, c, call.second, &text, &is_err, &err)
                                    : ex != c->exposed.end() && ex->second.builtin ? run_builtin(s, c, call.first, call.second, &text, &is_err, &err)
                                                                                   : qml_mcp_call(ex != c->exposed.end() && ex->second.via ? ex->second.via.get() : s->mcp,
-                                                                                                 call.first, call.second, &text, &is_err, &err, &files,
+                                                                                                 call.first,
+                                                                                                 // pictures only to this server's own tool servers, not to a tenant's remote MCP
+                                                                                                 ex != c->exposed.end() && ex->second.via ? call.second
+                                                                                                                                          : own_pictures_in(s, c->owner, call.second),
+                                                                                                 &text, &is_err, &err, &files,
                                                                                                  [c] { return c->gone.load() || c->aborted.load(); });   // an aborted request stops its tool
             if (r != QML_OK)
                 text = "tool call failed: " + err, is_err = true;

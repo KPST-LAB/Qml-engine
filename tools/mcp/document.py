@@ -30,6 +30,7 @@ th, td { border: 1px solid #999; padding: 4pt 6pt; vertical-align: top; }
 th { background: #eee; }
 pre, code { font-family: "D2Coding", "NanumGothicCoding", monospace; font-size: 9pt; }
 pre { background: #f5f5f5; padding: 6pt; white-space: pre-wrap; }
+img { max-width: 100%; height: auto; } figure { margin: 8pt 0; text-align: center; } figcaption { font-size: 9pt; color: #555; }
 """
 
 
@@ -40,6 +41,24 @@ def _name_of(title, fmt):
     """
     base = re.sub(r"[^\w\- ]", "", title or "", flags=re.UNICODE).strip().replace(" ", "_")[:60] or "document"
     return base + "." + fmt
+
+
+# a picture given inline as a data: URL (the engine puts the caller's own picture files in this way); the only
+# resource a page may name
+_DATA_IMAGE = re.compile(r"data:image/(?:png|jpeg|webp|gif);base64,", re.I)
+MAX_IMAGES = 24 << 20      # characters of data: pictures in one call (not counted in the text limits)
+
+
+def _text_len(s):
+    """
+    in:  s — markdown or HTML that may hold data: pictures
+    out: (its length without the pictures' data, the pictures' data length); raises ToolError when the pictures are
+         over MAX_IMAGES
+    """
+    pics = sum(len(m.group(0)) for m in re.finditer(r"data:image/[\w.+-]+;base64,[A-Za-z0-9+/=\s]*", s))
+    if pics > MAX_IMAGES:
+        raise ToolError("pictures over %d MB" % (MAX_IMAGES >> 20))
+    return len(s) - pics, pics
 
 
 def _refuse(url, *args, **kwargs):
@@ -59,13 +78,23 @@ try:
         def fetch(self, url, headers=None):
             """
             in:  url — a resource the HTML names; headers — unused
-            out: none (raises)
+            out: a data: picture (the engine put the user's own picture file in as one); anything else raises
             """
+            if _DATA_IMAGE.match(url):
+                return super().fetch(url, headers)
             _refuse(url)
 
     _no_fetch = _NoFetch()
 except ImportError:                                         # older weasyprint: a plain function
-    _no_fetch = _refuse
+    def _no_fetch(url, *args, **kwargs):
+        """
+        in:  url — a resource the HTML names
+        out: a data: picture as weasyprint's default fetcher reads it; anything else raises
+        """
+        if _DATA_IMAGE.match(url):
+            from weasyprint.urls import default_url_fetcher
+            return default_url_fetcher(url, *args, **kwargs)
+        _refuse(url)
 
 
 def _pandoc(args, src, sandbox=True):
@@ -98,7 +127,7 @@ def tool_create(a):
     title = (a.get("title") or "").strip()[:200]
     if not isinstance(md, str) or not md.strip():
         raise ToolError("markdown required")
-    if len(md) > MAX_MARKDOWN:
+    if _text_len(md)[0] > MAX_MARKDOWN:
         raise ToolError("markdown over %d characters" % MAX_MARKDOWN)
     if fmt not in MIME:
         raise ToolError("format: pdf or docx")
@@ -137,7 +166,8 @@ def tool_create(a):
 SCHEMA = {
     "type": "object",
     "properties": {
-        "markdown": {"type": "string", "description": "the whole document in markdown (headings, lists, tables, code)"},
+        "markdown": {"type": "string", "description": "the whole document in markdown (headings, lists, tables, code). A picture "
+                     "goes in as ![caption](/v1/qml/attachments/ID/content) where ID is the label of an attached picture (FILE-n) or the id in the link image__create gave: the server puts the picture itself in. No other image links"},
         "format": {"enum": ["pdf", "docx"], "description": "pdf (default) or docx (Word)"},
         "title": {"type": "string", "description": "the document's title, also its file name"},
     },

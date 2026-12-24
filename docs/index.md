@@ -80,8 +80,8 @@ conditions of every row are in [devices.md](manual/devices.md) section 5.
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s |
 | Jetson AGX Thor | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 | 14.4-14.6 ms (69 tok/s) | 8: 122-129 tok/s |
 
-The full table, with more models and the vLLM numbers on the same devices, is in the
-[README](https://github.com/KPST-LAB/Qml-engine#3-devices-models-and-speed).
+The full table, with more models and the vLLM numbers on the same devices, is in
+[devices.md](manual/devices.md) section 5.
 
 ## Quick start
 

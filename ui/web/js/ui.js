@@ -104,6 +104,27 @@ export function toast(msg, bad) {
   setTimeout(() => tx.remove(), bad ? 6000 : 3000);
 }
 
+//Func text to the clipboard. navigator.clipboard exists only on HTTPS or localhost; on plain http (a server reached
+//  by its address) the text goes through a hidden text box and the browser's copy command instead
+//  in: text. out: Promise, resolved when copied, rejected when the browser refused
+export function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  return new Promise((ok, no) => {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0';
+    document.body.append(ta); ta.select(); ta.setSelectionRange(0, text.length);
+    let done = false;
+    try { done = document.execCommand('copy'); } catch (e) { done = false; }
+    ta.remove();
+    done ? ok() : no(new Error('copy refused'));
+  });
+}
+// in: text, label of the button. out: a small copy button that tells the result
+export function copyBtn(text, label) {
+  return h('button', { class: 'ib s', 'aria-label': label, title: t('복사'),
+    onclick: () => copyText(text).then(() => toast(t('복사했습니다')), () => toast(t('복사하지 못했습니다'), true)) }, icon('copy'));
+}
+
 // in: title, body node, buttons [{label, primary, danger, run}] (run returning false keeps it open).
 // out: {close}
 export function dialog(title, body, buttons = []) {

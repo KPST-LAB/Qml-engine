@@ -14,14 +14,17 @@
 //------------------------------------------------------------
 //Func : qml_window_plan
 //the cut of a history of n rows for a new turn: the system prefix [0, P) stays, the tail [c, n) stays and starts at a
-//turn (the first turn start inside the last `keep` rows that still leave room for the new turn and the reserve), the
-//rows [P, c) go to the archive
+//turn (the first turn start inside the last `keep` rows that still leave room for the new turn and the reserve; when the
+//last exchange alone is longer than `keep`, its start, as long as it leaves room for the new turn and last_reserve), the rows
+//[P, c) go to the archive
 //  in: rows, n — the slot's rows; window — tokens of the window; n_new — rows of the new turn; reserve — rows kept
-//      for the answer and the closing suffix; keep — rows of history kept (0 = window / 2); pfx, cut (out) — P and c
+//      for the answer and the closing suffix; last_reserve — the same beside a last exchange longer than `keep` (at most reserve:
+//      an answer that can go on past the end of the context needs less); keep — rows of history kept (0 = window / 2)
+//  in: pfx, cut (out) — P and c
 // out: true when there are rows to archive (c > P); false: nothing to cut (the new turn alone does not fit, or no
 //      history before the tail)
 //------------------------------------------------------------
-QML_API bool qml_window_plan(const qml_token_rec_t * rows, uint32_t n, uint32_t window, uint32_t n_new, uint32_t reserve, uint32_t keep,
-                     uint32_t * pfx, uint32_t * cut);
+QML_API bool qml_window_plan(const qml_token_rec_t * rows, uint32_t n, uint32_t window, uint32_t n_new, uint32_t reserve, uint32_t last_reserve,
+                     uint32_t keep, uint32_t * pfx, uint32_t * cut);
 
 #endif // QML_WINDOW_H

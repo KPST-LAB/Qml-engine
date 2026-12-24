@@ -24,6 +24,21 @@ int repair_slot(qml_engine * e, const std::vector<req_t *> & running)
     return -1;
 }
 
+const uint32_t k_repair_rows = 1024;    // rows of an idle repair pass on a slow device (RTX 4090, Qwen4 Q8_0, --expert-host on, 3,329 rows: one
+                                        // pass 1.17 s, passes of 1,024 rows 1.83 s, of 512 2.41 s: each reads the experts again)
+
+//------------------------------------------------------------
+//Func : repair_waits
+//no request runs and one is being prepared (retrieval): the idle repair starts no further pass. That request's start computes the rest,
+//after recall_first put the recalled turns in their place
+//  in: e (mu held); running — requests on the engine thread
+// out: true when the repair waits
+//------------------------------------------------------------
+bool repair_waits(const qml_engine * e, const std::vector<req_t *> & running)
+{
+    return running.empty() && e->n_prepare > 0;
+}
+
 //------------------------------------------------------------
 //Func : repair_step
 //recomputes the next rows of one slot's TAWT repair in place (rows below
@@ -35,10 +50,21 @@ int repair_slot(qml_engine * e, const std::vector<req_t *> & running)
 //------------------------------------------------------------
 bool repair_step(qml_engine * e, const std::vector<req_t *> & running)
 {
+    {
+        std::lock_guard<std::mutex> g(e->mu);
+        if (repair_waits(e, running))
+            return false;
+    }
     const int i = repair_slot(e, running);
     if (i < 0)
         return false;
-    repair_pass(e, i, running.empty() ? std::max(e->p.n_batch, e->p.n_batch_prefill) : std::max<uint32_t>(16, e->p.tawt_repair_chunk));
+    // idle: one pass where the whole repair is short, else passes of k_repair_rows, so that a request that comes meanwhile waits for one of
+    // them only and recall_first finds rows that are still to be computed (RTX 3080, experts in host memory, 3,339 rows: the question
+    // waited about 90 s for the pass, and then the recalled turns stayed in front of it)
+    const slot_t & s = e->slots[QML_CAST(size_t, i)];
+    const uint32_t left = s.n_kv - s.repair_from;
+    const uint32_t most = QML_CAST(double, left) * rate_near(e->rate_pf, left) > k_recall_ns ? k_repair_rows : std::max(e->p.n_batch, e->p.n_batch_prefill);
+    repair_pass(e, i, running.empty() ? most : std::max<uint32_t>(16, e->p.tawt_repair_chunk));
     return true;
 }
 

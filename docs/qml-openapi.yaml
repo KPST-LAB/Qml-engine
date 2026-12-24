@@ -3616,6 +3616,10 @@ components:
       properties:
         stored: {type: boolean}
         policy: {$ref: "#/components/schemas/ToolPolicy"}
+        providers:
+          type: array
+          items: {type: string}
+          description: GET only. The connected tool servers of --mcp-config, those that no rule names too
     ChatResponse:
       type: object
       properties:

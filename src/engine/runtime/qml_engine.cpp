@@ -231,6 +231,11 @@ struct req_t
     std::vector<qml_token_rec_t> gen_rows;       // generated (+ closing) rows, logged at the end
     bool                         closing = false;
     bool                         prefilled = false;
+    bool                         refill = false;     // rows of a running answer are computed again as a prompt (answer_room)
+    bool                         room_seen = false;  // answer_room_step looked at this answer: again at the end of the context
+    bool                         ahead = false;      // the slot's ahead_rows are this turn's answer_tail (answer_ahead_take)
+    uint32_t                     room_from = 0;      // tokens the context left the answer when it started, or after room was made; 0 not looked at
+    bool                         room_end = false;   // no room left to make: the answer ends at the context
     uint32_t                     n_predict = 0;
     int64_t                      turn = 0;
     qml_sampler_t *              smp = nullptr;
@@ -264,7 +269,10 @@ struct req_t
     // end-of-turn commit) while the engine thread goes on to the GPU work
     std::vector<qml_token_rec_t> start_rows;
     int32_t                      start_keep = -1;     // rows the log goes back to before start_rows (answer_align); -1: as it is
+    bool                         start_flush = false; // captures reach past that place: they are written before it (recall_first)
+    uint32_t                     n_moved = 0;         // rows of the last exchange among the turn's rows (recall_first)
     bool                         start_async = false;
+    std::atomic<bool>            start_done { false };  // the shard wrote them (answer_room writes the log after it)
     qml_status_t                 start_st = QML_OK; // written and read on the session's commit shard
     qml_status_t                 final_st = QML_OK; // how generation ended (cancel / error) when it waits for start_rows
     std::string                  err;            // the error detail of a failed forward pass (set again on the thread of on_done)
@@ -413,6 +421,11 @@ struct slot_t
     int32_t                      arch_np = 0;
     uint32_t                     arch_n0 = 0;
     uint32_t                     arch_archived = 0;
+    // the last answer without its reasoning, computed while the session is idle (answer_ahead_step): the rows from ahead_from
+    // on as the next turn writes them, ahead_done of them computed; ahead = still to look at, or being computed
+    bool                         ahead = false;
+    uint32_t                     ahead_from = 0, ahead_done = 0;
+    std::vector<qml_token_rec_t> ahead_rows;
     // recurrent layers: host copy of the states at the system prefix end (a TAWT repair and the shared
     // prefix start there); st_pfx_pos 0 = none, st_pfx_hash = tokens [0, st_pfx_pos) they belong to
     std::vector<uint8_t>         st_pfx;
@@ -505,6 +518,23 @@ static void rate_add(rate_tab_t & t, uint32_t n, int64_t us)
 static uint32_t rate_get(const rate_tab_t & t, uint32_t n)
 {
     return t.ns[rate_bucket(n)].load();
+}
+
+//------------------------------------------------------------
+//Func : rate_near
+//  in: t — table; n — tokens
+// out: ns per token at that length, or at the nearest length measured (the shorter ones first); 0 = none measured
+//------------------------------------------------------------
+static uint32_t rate_near(const rate_tab_t & t, uint32_t n)
+{
+    const int b = rate_bucket(n);
+    for (int i = b; i >= 0; i--)
+        if (const uint32_t x = t.ns[i].load())
+            return x;
+    for (int i = b + 1; i < k_rate_nb; i++)
+        if (const uint32_t x = t.ns[i].load())
+            return x;
+    return 0;
 }
 
 //------------------------------------------------------------
@@ -1653,6 +1683,22 @@ uint32_t reserve_of(const qml_engine * e, int32_t np, uint32_t W)
     return std::min<uint32_t>(QML_CAST(uint32_t, std::max(np, 1)), W / 4) + 2 + QML_CAST(uint32_t, e->close_suffix.size());
 }
 
+const uint32_t k_room_min = 256;      // answer_room: less room than this is not worth computing the rows again
+
+//------------------------------------------------------------
+//Func : last_reserve_of
+//the tokens kept free for the answer beside the last exchange (qml_window_plan). An answer that reaches the end of the context
+//goes on (answer_room, which archives that exchange when nothing else is left), so a little room is enough to keep what the
+//question most likely asks about. With the whole reserve, a quarter of the window, an answer that filled 9 tenths of the window was
+//archived by the next question (Qwen4-35B-A3B, 4,608 tokens: 4,210 rows and a question of 57)
+//  in: q — request; reserve — reserve_of
+// out: tokens; the whole reserve for a request whose answer ends at the context
+//------------------------------------------------------------
+uint32_t last_reserve_of(const req_t * q, uint32_t reserve)
+{
+    return q->raw_session || q->sibling || q->peer_len || q->r.n_choices > 1 ? reserve : std::min(reserve, k_room_min / 2);
+}
+
 //------------------------------------------------------------
 //Func : logits_finite
 //a draw's logits hold no NaN and no +inf (-inf is a mask: grammar, ignore_eos); a forward that produced them (a kernel
@@ -2184,6 +2230,9 @@ qml_status_t restore_slot(qml_engine * e, slot_t & s, req_t * q, bool leave_tail
     return QML_OK;
 }
 
+void         slot_back(qml_engine * e, slot_t & s, uint32_t to);
+qml_status_t answer_rewind(qml_engine * e, req_t * q);
+
 //------------------------------------------------------------
 //Func : history_cut
 //TAWT for a new session that starts from a client's message list (prefix caching found no session: Open WebUI sends
@@ -2192,7 +2241,10 @@ qml_status_t restore_slot(qml_engine * e, slot_t & s, req_t * q, bool leave_tail
 //(at most tawt_keep / half the window) and the new turn. Before, such a request failed with "context full" (400)
 //although the same conversation held as a session would have kept going. No KV exists yet, so nothing moves on the
 //device: the rows are logged, the log is trimmed, and the kept rows are computed by this turn.
-//  in: e; s — slot (new session: no rows); q — request; rows (in/out) — the new session's rows
+//Also for a session whose last messages are written again (conv_align): they are rows of the turn, which tawt_cut does not cut. When
+//they do not fit even without the rest of the session, that rest goes with them. Before, a question of 20 tokens after an answer that
+//had filled the context failed with "context full" (Orin, 3,584 tokens: 115 rows + the answer). Turns recalled for the question stay
+//  in: e; s — slot (new session: no rows; else its KV goes back to the system part); q — request; rows (in/out) — the turn's rows
 // out: QML_OK (cut done or nothing to cut; a last message that alone does not fit is left to the context check),
 //      store errors
 //------------------------------------------------------------
@@ -2200,28 +2252,53 @@ qml_status_t history_cut(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_
 {
     const uint32_t W = window_of(e, q);
     const uint32_t reserve = reserve_of(e, req_np(e, q->r), W);
-    const size_t n = rows.size();
-    if (!W || !s.rows.empty() || n + reserve <= W)
+    size_t n = rows.size();
+    const size_t n0 = s.rows.size();                           // a session's rows before the turn's
+    if (!W || (!n0 && n + reserve <= W))
         return QML_OK;
-    uint32_t P = 0;
-    while (P < n && (rows[P].flags & QML_TOK_SYSTEM_PFX))
+    uint32_t P = n0 ? prefix_rows(s.rows) : 0;
+    while (!n0 && P < n && (rows[P].flags & QML_TOK_SYSTEM_PFX))
         P++;
+    if (n0 && (q->realign_from < 0 || q->peer_len || P + n + last_reserve_of(q, reserve) <= W))
+        return QML_OK;                                         // tawt_cut makes the room
+    const size_t lo = n0 ? 0 : P;                              // the first row of the turn's that may go
     // the last message (the question, or the tool results) starts at the last turn start that is not the answer's
     size_t cur = n;
-    for (size_t i = n; i-- > P;)
+    for (size_t i = n; i-- > lo;)
         if ((rows[i].flags & QML_TOK_TURN_START) && rows[i].role != QML_TURN_ASSISTANT)
         {
             cur = i;
             break;
         }
-    if (cur == n || cur <= P || (q->peer_len && q->peer_from < cur))
+    if (cur == n || cur <= lo || (q->peer_len && q->peer_from < cur))
         return QML_OK;
-    const int64_t left = QML_CAST(int64_t, W) - P - QML_CAST(int64_t, n - cur) - reserve;
+    int64_t left = QML_CAST(int64_t, W) - P - QML_CAST(int64_t, n - cur) - reserve;
     if (left < 0)
         return QML_OK;                                         // the last message alone does not fit: context check
+    // the turns recalled for this question stay in front of what is kept, when they fit
+    std::vector<qml_token_rec_t> rec;
+    if (n0)
+    {
+        for (size_t i = lo; i < cur; i++)
+            if (rows[i].flags & QML_TOK_RECALLED)
+                rec.push_back(rows[i]);
+        if (QML_CAST(int64_t, rec.size()) > left)
+        {
+            q->res.n_injected -= std::min(q->res.n_injected, QML_CAST(uint32_t, rec.size()));
+            rec.clear();
+            s.injected.clear(), s.injected_turn.clear(), s.recalled.clear();   // not in the context: they may be recalled again
+        }
+        rows.erase(std::remove_if(rows.begin(), rows.begin() + QML_CAST(std::ptrdiff_t, cur), [](const qml_token_rec_t & x) { return (x.flags & QML_TOK_RECALLED) != 0; }),
+                   rows.begin() + QML_CAST(std::ptrdiff_t, cur));
+        cur -= n - rows.size();
+        n = rows.size();
+        left -= QML_CAST(int64_t, rec.size());
+        for (size_t i = 0; i < n; i++)
+            rows[i].pos = QML_CAST(int32_t, n0 + i);
+    }
     const uint32_t keep = std::min<uint32_t>(e->p.tawt_keep ? e->p.tawt_keep : W / 2, QML_CAST(uint32_t, left));
     size_t c = cur;                                            // the kept history starts at a turn start
-    for (size_t i = std::max<size_t>(P + 1, cur > keep ? cur - keep : 0); i < cur; i++)
+    for (size_t i = std::max<size_t>(n0 ? 0 : P + 1, cur > keep ? cur - keep : 0); i < cur; i++)
         if (rows[i].flags & QML_TOK_TURN_START)
         {
             c = i;
@@ -2229,34 +2306,53 @@ qml_status_t history_cut(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_
         }
     std::string raw, text;
     char piece[512];
-    for (size_t i = P; i < c; i++)
+    for (size_t i = P; i < n0 + c; i++)
     {
-        if (rows[i].flags & QML_TOK_RECALLED)
+        const qml_token_rec_t & x = i < n0 ? s.rows[i] : rows[i - n0];
+        if (x.flags & QML_TOK_RECALLED)
             continue;                                          // a recalled copy: its source is in the archive already
-        int32_t k = qml_token_piece(e->tok, rows[i].token_id, 0, piece, sizeof piece);
+        int32_t k = qml_token_piece(e->tok, x.token_id, 0, piece, sizeof piece);
         if (k > 0)
             raw.append(piece, QML_CAST(size_t, k));
     }
     qml_utf8_sanitize(QML_PTR_CAST(const uint8_t *, raw.data()), raw.size(), text);
-    qml_status_t r = append_rows(e, s, rows.data(), c);
+    qml_status_t r = QML_OK;
+    if (n0)
+    {
+        // as tawt_cut: captures planned on the old rows and a rewind left for the commit shard go first
+        qml_persist_flush(e->per, s.owner);
+        r = answer_rewind(e, q);
+        qml_kv_l2_drop(e->l2, s.owner);
+        slot_back(e, s, P);
+    }
     if (r == QML_OK)
-        r = e->store->ops->log_trim_to_archive(e->store, &s.id, s.epoch, QML_CAST(int32_t, c), text.c_str());
+        r = append_rows(e, s, rows.data(), c);
+    if (r == QML_OK)
+        r = e->store->ops->log_trim_to_archive(e->store, &s.id, s.epoch, QML_CAST(int32_t, n0 + c), text.c_str());
     if (r != QML_OK)
     {
         qml_log(QML_LOG_WARN, "engine", "TAWT archive of the history of %s failed: %s", s.id.session_id, qml_last_error_detail());
         return r;
     }
-    const uint32_t M = QML_CAST(uint32_t, c - P);
+    const uint32_t M = QML_CAST(uint32_t, n0 + c - P);
     s.rows.resize(P);
     rows.erase(rows.begin(), rows.begin() + QML_CAST(std::ptrdiff_t, c));
     for (qml_token_rec_t & x : rows)
         x.pos -= QML_CAST(int32_t, M);
+    if (n0)
+    {
+        rows.insert(rows.begin(), rec.begin(), rec.end());
+        for (size_t i = 0; i < rows.size(); i++)
+            rows[i].pos = QML_CAST(int32_t, P + i);
+        s.tail_rows = P - s.n_kv;
+        q->n_moved = 0;
+    }
     if (q->peer_len)
         q->peer_from -= QML_CAST(uint32_t, c);
     q->res.n_archived += M;
     qml_tm_event(e->tm, QML_TM_EV_TAWT, &s.id, M, QML_CAST(int64_t, rows.size()));
-    qml_log(QML_LOG_INFO, "engine", "TAWT: new session %s from %zu rows of history: %u archived, %zu kept with the last message",
-            s.id.session_id, n, M, rows.size());
+    qml_log(QML_LOG_INFO, "engine", "TAWT: %s session %s from %zu rows of history: %u archived, %zu kept with the last message",
+            n0 ? "aligned" : "new", s.id.session_id, n0 + n, M, rows.size());
     return QML_OK;
 }
 
@@ -2271,6 +2367,24 @@ int32_t req_np(const qml_engine * e, const qml_request_t & r)
 {
     return r.sampling.n_predict > 0 ? r.sampling.n_predict : e->p.n_predict_default ? QML_CAST(int32_t, e->p.n_predict_default) : INT32_MAX;
 }
+
+uint32_t answer_drop(qml_engine * e, const slot_t & s);
+void     answer_ahead_take(qml_engine * e, req_t * q, slot_t & s, bool keep);
+
+//------------------------------------------------------------
+//Func : recalled_from
+//  in: rows; from — first row looked at
+// out: lowest turn number of the recalled turns from there on (their numbers grow with their place), INT64_MAX without one
+//------------------------------------------------------------
+int64_t recalled_from(const std::vector<qml_token_rec_t> & rows, size_t from)
+{
+    int64_t m = INT64_MAX;
+    for (size_t i = from; i < rows.size(); i++)
+        if ((rows[i].flags & QML_TOK_RECALLED) && rows[i].turn_no < m)
+            m = rows[i].turn_no;
+    return m;
+}
+bool     answer_ahead_drop(qml_engine * e, slot_t & s);
 
 #include "engine/runtime/qml_engine_window.inc"
 
@@ -3116,6 +3230,18 @@ size_t answer_form(qml_engine * e, const slot_t & s, std::vector<qml_token_rec_t
 }
 
 //------------------------------------------------------------
+//Func : answer_drop
+//  in: e; s — slot
+// out: rows the next turn takes off the last answer (its reasoning: answer_form, answer_align), 0 when none
+//------------------------------------------------------------
+uint32_t answer_drop(qml_engine * e, const slot_t & s)
+{
+    std::vector<qml_token_rec_t> tail;
+    const size_t n = s.rows.size(), m = answer_form(e, s, &tail) + tail.size();
+    return m < n ? QML_CAST(uint32_t, n - m) : 0;
+}
+
+//------------------------------------------------------------
 //Func : answer_align
 //session mode (the client sends the new message only): the last answer in the template's history form before the next
 //turn (answer_form). llama.cpp / vLLM render the list again and see it so; the session saw every earlier answer with
@@ -3139,9 +3265,13 @@ qml_status_t answer_align(qml_engine * e, slot_t & s, req_t * q)
         return QML_OK;
     const int64_t T = s.rows[n - 1].turn_no;
     const uint32_t slot = QML_CAST(uint32_t, &s - e->slots.data());
+    // computed while the session was idle (answer_ahead_step): the slot stands there already
+    q->ahead = s.ahead_done && s.ahead_from == R && s.n_kv == R && s.ahead_rows.size() == q->answer_tail.size();
+    for (size_t k = 0; q->ahead && k < s.ahead_done; k++)
+        q->ahead = s.ahead_rows[k].token_id == q->answer_tail[k].token_id;
     // states that cannot go back (recurrent layers): the answer stays as generated; a sliding-window ring goes back
     // within its margin (gpt-oss), as conv_align does
-    if (qml_exec_state_bytes(e->x) &&
+    if (!q->ahead && qml_exec_state_bytes(e->x) &&
         qml_exec_state_rewind(e->x, slot, QML_CAST(int32_t, std::min<uint32_t>(s.n_kv, QML_CAST(uint32_t, R))), s.owner) != QML_OK)
     {
         q->answer_tail.clear();
@@ -3219,6 +3349,134 @@ qml_status_t turn_rows(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_to
     if (q->peer_len && q->peer_from > 0)
         q->peer_from--;
     return r;
+}
+
+const double k_recall_ns = 2e9;    // measured prefill cost up to which rows are computed again for the place of recalled turns, and a repair is one pass
+
+//------------------------------------------------------------
+//Func : recall_first
+//the exchanges recalled for this turn (RIG) go in front of the last exchange, where they were said, instead of between it and the question:
+//there the model took a recalled one for the last answer ("the last number you wrote?" after 1 to 850: "400", a number of the recalled
+//turn; gpt-oss-20b, Cascade-3, Qwen4). Without marks or text. The rows of the last exchange are computed again after them; most models drop
+//that answer's reasoning here and compute it again anyway. When that takes longer than k_recall_ns and is more than the turn computes
+//anyway (the rest of a repair, its own rows, all of them after a cut), or when the exchange holds images, they stay in front of the question
+//  in: e; s — slot; q — request; rows (in/out) — the turn's rows, those of the last exchange with them when it moved (req_t.n_moved)
+// out: QML_OK, a store status
+//------------------------------------------------------------
+qml_status_t recall_first(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_token_rec_t> & rows)
+{
+    size_t a = 0, b = 0;
+    while (a < rows.size() && !(rows[a].flags & QML_TOK_RECALLED))
+        a++;
+    for (b = a; b < rows.size() && (rows[b].flags & QML_TOK_RECALLED);)
+        b++;
+    if (a == b || q->ephemeral)
+        return QML_OK;
+    const size_t n = s.rows.size();
+    auto asks = [](const qml_token_rec_t & r) {
+        return (r.flags & QML_TOK_TURN_START) && r.role == QML_TURN_USER && !(r.flags & (QML_TOK_RECALLED | QML_TOK_SYSTEM_PFX));
+    };
+    size_t x = n + a;
+    while (x > 0 && !asks(x > n ? rows[x - 1 - n] : s.rows[x - 1]))
+        x--;
+    if (!x)
+        return QML_OK;                                          // no exchange before the question
+    x--;
+    if (x < n)
+    {
+        const uint32_t P = prefix_rows(s.rows), kv = s.repair ? s.repair_from : s.n_kv + (q->ahead ? s.ahead_done : 0);
+        const bool states = qml_exec_state_bytes(e->x) != 0;
+        // states that do not go back to x: from the system part
+        const size_t from = states && !(e->model->hparams.n_swa && e->model->hparams.swa_ring) ? P : x;
+        const double ns = kv > from ? QML_CAST(double, kv - from) * rate_near(e->rate_pf, QML_CAST(uint32_t, kv - from)) : 0;
+        bool image = false;
+        for (size_t i = x; i < n; i++)
+            image |= (s.rows[i].flags & QML_TOK_IMAGE) != 0;
+        // what the turn computes anyway: the rows without KV, its own, and everything kept when tawt_cut is about to cut the session and
+        // repair the rest
+        const uint32_t W = window_of(e, q);
+        const bool cut = e->p.tawt_repair_first && W && n + rows.size() + reserve_of(e, req_np(e, q->r), W) > W;
+        const size_t anyway = n - std::min<size_t>(kv, n) + rows.size();
+        if (x < P || image || (ns > k_recall_ns && !cut && kv - from > anyway))
+            return QML_OK;
+        if (s.ahead_done)
+        {
+            answer_ahead_take(e, q, s, false);
+            q->ahead = false;
+        }
+        // captures planned on the old rows are written before the log goes back, as in answer_align, but the commit shard waits for
+        // them: here every such turn would (H200 Qwen3-30B-A3B: 214 ms of a first token of 366 ms)
+        q->start_flush = s.cap_end > x;
+        if (e->t_commit && !e->p.sync_start)
+            q->answer_from = QML_CAST(int32_t, x);              // before answer_align's place, if that waits
+        else
+        {
+            if (q->start_flush)
+                qml_persist_flush(e->per, s.owner);
+            q->start_flush = false;
+            const qml_status_t r = e->store->ops->log_rewind(e->store, &s.id, s.epoch, QML_CAST(int32_t, x));
+            if (r != QML_OK)
+                return r;
+        }
+        qml_kv_l2_drop(e->l2, s.owner);
+        if (s.repair)
+        {
+            // the kept tail of a cut waits to be computed again: this turn's passes do it, from where the repair stands
+            s.n_kv = s.repair_from;
+            set_repair(e, s, false);
+            qml_kv_pool_set_used(e->pool, QML_CAST(uint32_t, &s - e->slots.data()), s.n_kv);
+        }
+        if (s.n_kv > x)
+            slot_back(e, s, QML_CAST(uint32_t, x));
+        rows.insert(rows.begin(), s.rows.begin() + QML_CAST(std::ptrdiff_t, x), s.rows.end());
+        a += n - x, b += n - x;
+        if (q->peer_len)
+            q->peer_from += QML_CAST(uint32_t, n - x);
+        s.rows.resize(x);
+        s.tail_rows = QML_CAST(uint32_t, x) - s.n_kv;
+        q->res.n_realigned += QML_CAST(uint32_t, n - x);
+        q->n_moved = QML_CAST(uint32_t, n - x);
+        x = 0;
+    }
+    else
+        x -= n;
+    std::rotate(rows.begin() + QML_CAST(std::ptrdiff_t, x), rows.begin() + QML_CAST(std::ptrdiff_t, a), rows.begin() + QML_CAST(std::ptrdiff_t, b));
+    for (size_t i = 0; i < rows.size(); i++)
+        rows[i].pos = QML_CAST(int32_t, s.rows.size() + i);
+    return QML_OK;
+}
+
+//------------------------------------------------------------
+//Func : recall_room
+//the rows recalled exchanges (RIG) may take in this turn: the window less what the turn cannot do without, i.e. the
+//system part, the last exchange (as long as it fits), the messages written again (conv_align: tawt_cut does not cut the turn's own
+//rows), the question and the room its answer starts with. Before, an exchange recalled beside an answer of 3,300 rows made the question
+//after it fail with "context full" (Qwen3-30B-A3B, 4,096 tokens, a client that sends the whole conversation), or sent that answer to the archive
+//  in: e; s — slot; q — request; out — the turn's rows so far
+// out: rows, 0 or less: none
+//------------------------------------------------------------
+int64_t recall_room(const qml_engine * e, const slot_t & s, const req_t * q, const std::vector<qml_token_rec_t> & out)
+{
+    const uint32_t cap = ctx_cap(e, q), W = window_of(e, q) ? std::min(window_of(e, q), cap) : cap;
+    const size_t n = s.rows.size(), all = n + out.size();
+    auto at = [&](size_t i) -> const qml_token_rec_t & { return i < n ? s.rows[i] : out[i - n]; };
+    size_t P = 0, x = all;
+    while (P < all && (at(P).flags & QML_TOK_SYSTEM_PFX))
+        P++;
+    for (size_t i = all; i-- > P && x == all;)
+        if ((at(i).flags & QML_TOK_TURN_START) && at(i).role == QML_TURN_USER && !(at(i).flags & QML_TOK_RECALLED))
+            x = i;
+    // the question's turn and the answer's head as the template writes them, the other blocks of the turn, and the answer's first room (as
+    // tawt_cut plans it)
+    std::string text = q->user_text + q->kn_block + q->shared_block + q->prefill;
+    for (const msg_t & m : q->turns)
+        text += m.text;
+    std::vector<qml_token_rec_t> h(std::min<size_t>(k_max_turn_rows, 4096 + text.size() * 2));
+    const int32_t nu = qml_context_new_turn(e->tok, QML_TURN_USER, QML_SRC_USER, text.c_str(), 1, 0, h.data(), QML_CAST(int32_t, h.size()), nullptr);
+    const int32_t na = qml_context_new_turn(e->tok, QML_TURN_ASSISTANT, QML_SRC_ENGINE, nullptr, 1, 0, h.data(), QML_CAST(int32_t, h.size()), nullptr);
+    const int64_t left = QML_CAST(int64_t, W) - std::max(nu, 0) - std::max(na, 0) - 8 - last_reserve_of(q, reserve_of(e, req_np(e, q->r), W));
+    const int64_t fixed = QML_CAST(int64_t, n ? std::min(P, n) + out.size() : P), last = QML_CAST(int64_t, P + (all - x));
+    return left - (last <= left ? std::max(last, fixed) : fixed);
 }
 
 //------------------------------------------------------------
@@ -3439,22 +3697,36 @@ qml_status_t turn_rows_build(qml_engine * e, slot_t & s, req_t * q, std::vector<
         // counted as turns again; TAWT archives them with the history when the window fills (they are stored already:
         // their rows only leave the slot). The reference data block after them is for this turn only (transient)
         const size_t mem_from = out.size();
-        size_t k_id = 0;
+        size_t k_id = 0, n_in = 0;
+        int64_t room = q->memory_turns.empty() ? 0 : recall_room(e, s, q, out);
         for (const auto & mt : q->memory_turns)
         {
             buf.resize(std::min<size_t>(k_max_turn_rows, buf.size() + (mt.first.size() + mt.second.size()) * 2 + 64));
-            turn++;
             const size_t at = out.size();
+            const int64_t turn0 = turn;
+            const int32_t pos0 = pos;
+            turn++;
             int32_t n = qml_context_new_turn(e->tok, QML_TURN_USER, QML_SRC_RETRIEVAL, mt.first.c_str(), turn, pos, buf.data(),
                                              QML_CAST(int32_t, buf.size()), nullptr);
             if ((r = put(n)) != QML_OK)
                 return r;
-            s.recalled.emplace_back(turn, rows_key(e, out.data() + at, out.size() - at));
+            const std::string key = rows_key(e, out.data() + at, out.size() - at);
             turn++;
             n = qml_context_new_turn(e->tok, QML_TURN_ASSISTANT, QML_SRC_RETRIEVAL, mt.second.c_str(), turn, pos, buf.data(),
                                      QML_CAST(int32_t, buf.size()), nullptr);
             if ((r = put(n)) != QML_OK)
                 return r;
+            if (QML_CAST(int64_t, out.size() - at) > room)
+            {
+                // it does not fit beside the last exchange: left in the archive
+                out.resize(at);
+                turn = turn0, pos = pos0;
+                k_id++;
+                continue;
+            }
+            room -= QML_CAST(int64_t, out.size() - at);
+            n_in++;
+            s.recalled.emplace_back(turn - 1, key);
             if (k_id < q->memory_ids.size())
             {
                 s.injected.push_back(q->memory_ids[k_id++]);
@@ -3489,8 +3761,8 @@ qml_status_t turn_rows_build(qml_engine * e, slot_t & s, req_t * q, std::vector<
                 out[k].flags |= QML_TOK_TRANSIENT;
         }
         q->res.n_injected = QML_CAST(uint32_t, out.size() - mem_from);
-        if (!q->memory_turns.empty())
-            stat(e, ST_RIG_INJECTED, QML_CAST(int64_t, q->memory_turns.size()));
+        if (n_in)
+            stat(e, ST_RIG_INJECTED, QML_CAST(int64_t, n_in));
     }
     if (!q->shared_block.empty() && q->raw.empty())
     {
@@ -4340,6 +4612,11 @@ void commit_fn(void * user, const qml_msg_t * m)
         const slot_t & s = e->slots[QML_CAST(size_t, q->slot)];
         const int64_t t0 = now_us();
         // the last answer's stored tail leaves first (answer_align)
+        if (q->start_flush)
+        {
+            qml_persist_flush(e->per, s.owner);
+            qml_kv_l2_drop(e->l2, s.owner);                    // what those captures left there
+        }
         qml_status_t r = q->start_keep >= 0 ? e->store->ops->log_rewind(e->store, &s.id, s.epoch, q->start_keep) : QML_OK;
         if (r == QML_OK)
             r = e->store->ops->log_append(e->store, &s.id, s.epoch, q->start_rows.data(), q->start_rows.size());
@@ -4348,6 +4625,7 @@ void commit_fn(void * user, const qml_msg_t * m)
         if (r != QML_OK && q->start_st == QML_OK)
             q->start_st = r;
         stat(e, ST_START_LOG_ASYNC, now_us() - t0);
+        q->start_done.store(true);
         return;                                   // the end-of-turn message follows on this shard
     }
     if (cm.kind == COMMIT_TURN_REST)
@@ -4381,7 +4659,7 @@ void commit_fn(void * user, const qml_msg_t * m)
 }
 
 int64_t live_min_turn(const std::vector<qml_token_rec_t> & rows);
-int64_t live_after_cut(const qml_engine * e, const req_t * q, const std::vector<qml_token_rec_t> & rows);
+int64_t live_after_cut(qml_engine * e, const req_t * q, const std::vector<qml_token_rec_t> & rows, const slot_t * s = nullptr, int64_t * copy = nullptr);
 
 //------------------------------------------------------------
 //Func : rows_key
@@ -4461,10 +4739,11 @@ void prepare_fn(void * user, const qml_msg_t * m)
                 q->pre_rows.assign(recs, recs + n);
                 std::vector<std::pair<int64_t, std::string>> rc;     // recalled turns the log holds: not put in again
                 recalled_of(e, q->pre_rows, rc);
-                const int64_t live = live_after_cut(e, q, q->pre_rows);   // copies this turn's TAWT cut archives may come again
+                int64_t copy = 0;
+                live_after_cut(e, q, q->pre_rows, nullptr, &copy);   // copies this turn's TAWT cut archives may come again
                 q->skip_text.clear();
                 for (const auto & x : rc)
-                    if (x.first >= live)
+                    if (x.first >= copy)
                         q->skip_text.push_back(x.second);
             }
             free(recs);
@@ -4670,12 +4949,15 @@ int64_t live_min_turn(const std::vector<qml_token_rec_t> & rows)
 //layers keep TAWT archive first from cutting ahead (Qwen4), a question asked in the turn that crosses the window found
 //none of its archived rows (4090: injected 0 for "my cat's name" asked as the window filled; one turn later
 //the same row is found, cosine 0.728)
-//  in: e; q — the request (its window, answer limit, new text); rows — the session's rows before the turn
+//  in: e; q — the request (its window, answer limit, new text); rows — the session's rows before the turn; s — its slot when resident (engine
+//      thread): the reasoning the turn takes off the last answer does not count (answer_drop)
 // out: turn number (live_min_turn of the rows the cut keeps), INT64_MAX when none is left
 //------------------------------------------------------------
-int64_t live_after_cut(const qml_engine * e, const req_t * q, const std::vector<qml_token_rec_t> & rows)
+int64_t live_after_cut(qml_engine * e, const req_t * q, const std::vector<qml_token_rec_t> & rows, const slot_t * s, int64_t * copy)
 {
     const int64_t live = live_min_turn(rows);
+    if (copy)
+        *copy = recalled_from(rows, 0);
     const uint32_t W = window_of(e, q);
     if (!W || rows.empty() || !e->tok)
         return live;
@@ -4692,13 +4974,19 @@ int64_t live_after_cut(const qml_engine * e, const req_t * q, const std::vector<
     const uint64_t n = rows.size();
     if (n + QML_CAST(uint64_t, n_new) + reserve <= W)
         return live;                                           // no cut by the window this turn
+    const uint32_t drop = s ? answer_drop(e, *s) : 0;
+    if (n + QML_CAST(uint64_t, n_new) + reserve <= QML_CAST(uint64_t, W) + drop)
+        return live;
     uint32_t P = 0, c = 0;
-    if (!qml_window_plan(rows.data(), QML_CAST(uint32_t, n), W, QML_CAST(uint32_t, std::min<int64_t>(n_new, W)), reserve, e->p.tawt_keep, &P, &c))
+    if (!qml_window_plan(rows.data(), QML_CAST(uint32_t, n), W + drop, QML_CAST(uint32_t, std::min<int64_t>(n_new, W)), reserve,
+                         last_reserve_of(q, reserve), (e->p.tawt_keep ? e->p.tawt_keep : W / 2) + drop, &P, &c))
         return live;
     int64_t m = INT64_MAX;
     for (size_t i = c; i < rows.size(); i++)
         if (rows[i].role == QML_TURN_USER && rows[i].turn_no < m)
             m = rows[i].turn_no;
+    if (copy)
+        *copy = recalled_from(rows, c);
     return m;
 }
 
@@ -5008,18 +5296,30 @@ int start(qml_engine * e, req_t * q)
     std::vector<qml_token_rec_t> rows;
     const int64_t t_tr = now_us();
     r = turn_rows(e, s, q, rows);
+    if (r == QML_OK)
+        r = recall_first(e, s, q, rows);
     stat(e, ST_START_ROWS, now_us() - t_tr); q->tr[TR_ROWS] = now_us() - t_tr;
     if (r != QML_OK)
         return fail(r);
-    if (!q->ephemeral && !n_hist && (r = history_cut(e, s, q, rows)) != QML_OK)
+    if (!q->ahead)
+        answer_ahead_take(e, q, s, false);                     // a turn that writes other rows than were computed ahead
+    if (!q->ephemeral && (!n_hist || q->realign_from >= 0) && (r = history_cut(e, s, q, rows)) != QML_OK)
         return fail(r);
+    if (q->ahead)
+    {
+        // a cut moves the rows: what was computed ahead is given up before it
+        const uint32_t W = window_of(e, q);
+        const uint64_t need = s.rows.size() + rows.size() + reserve_of(e, req_np(e, q->r), W);
+        if (W && (need > W || kv_room(e, QML_CAST(uint32_t, si), need + k_kv_pad) < need + k_kv_pad))
+            answer_ahead_take(e, q, s, false);
+    }
     if (!q->ephemeral && (r = tawt_cut(e, s, q, rows)) != QML_OK)
         return fail(r);
     q->res.n_archived += s.arch_archived;                      // archived after the last turn (archive_first_step)
     s.arch_archived = 0;
     s.arch_cap = q->ephemeral ? 0 : ctx_cap(e, q);
     s.arch_np = req_np(e, q->r);
-    s.arch_n0 = QML_CAST(uint32_t, s.rows.size());
+    s.arch_n0 = QML_CAST(uint32_t, s.rows.size()) + q->n_moved;     // the turn's own rows start after them
     // the answer of this turn sees the repaired tail: in prefill-sized passes (the engine's kernels; in passes of n_batch
     // a 20K-row tail took 3.2 s on B200 and held every session, the memory test on the real path at the first window cut)
     if (e->p.tawt_repair_first && s.repair)
@@ -5102,6 +5402,8 @@ int start(qml_engine * e, req_t * q)
         s.images[im.first] = im.second;
     q->new_images.clear();
     q->res.n_prompt = QML_CAST(uint32_t, rows.size());
+    answer_ahead_take(e, q, s, true);
+    s.ahead = !q->ephemeral && !q->raw_session && !q->conv && !q->peer_len;   // conv: the client's messages decide (conv_align)
     prompt_dump(e, s, q, n_hist);
     // system prefix KV shared between sessions (recurrent layers: with the states at the prefix end)
     // (stored KV is thinking-on KV: a thinking-off request of a model with mode steering computes its rows, think_align)
@@ -5812,6 +6114,8 @@ void logprob_cb(qml_engine * e, req_t * q, int32_t tok)
 // prefill cut grid (positions): the chunk size of the qml chunked kernels (tensor, qml_tensor_gdn_aligned)
 constexpr uint32_t k_prefill_align = 64;
 
+#include "engine/runtime/qml_engine_answer.inc"
+
 //------------------------------------------------------------
 //Func : gpu_draw_allowed
 //a request whose decode steps may choose their tokens on the GPU: it draws by temperature / top-k / top-p / min-p alone
@@ -5859,7 +6163,7 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
     // budget: n_batch when a request decodes in this pass, n_batch_prefill (larger) when the pass is prefill only
     bool decoding = false;
     for (const req_t * q : running)
-        decoding = decoding || (q->prefilled && q->pending.size() > q->n_fed && !(q->paused.load() && !q->closing && !q->cancel.load()));
+        decoding = decoding || (q->prefilled && !q->refill && q->pending.size() > q->n_fed && !(q->paused.load() && !q->closing && !q->cancel.load()));
     const uint32_t full = decoding ? e->p.n_batch : std::max(e->p.n_batch, e->p.n_batch_prefill);
     uint32_t budget = full;
     // tokens chosen on the GPU by every decoding request: a turn's closing rows go one a step as rows of the decode step
@@ -5874,7 +6178,7 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
             const size_t left = q->pending.size() - q->n_fed;
             if (!left || !budget || (q->paused.load() && !q->closing && !q->cancel.load()))
                 continue;
-            const bool is_decode = q->prefilled;
+            const bool is_decode = q->prefilled && !q->refill;
             if ((pass == 0) != is_decode)
                 continue;
             if (q->cancel.load() && !q->closing && q->prefilled)
@@ -6171,6 +6475,7 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
         if (seqs[k].want_logits)
         {
             draw_t & d = dv[di++];
+            q->refill = false;                                 // the answer goes on with this token
             if (d.bad)
             {
                 qml_log(QML_LOG_WARN, "engine", "non-finite logits (NaN or +inf) for session %s at row %zu: the request fails and "
@@ -6351,6 +6656,8 @@ qml_status_t ctl_slot_cmd(qml_engine * e, const qml_control_cmd_t & c)
     slot_t * s = i >= 0 ? &e->slots[QML_CAST(size_t, i)] : nullptr;
     if (s && s->active)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_CONTROL, QML_E_BUSY), "session %s has a running request", id.session_id);
+    if (s && answer_ahead_drop(e, *s))
+        s = nullptr;
     switch (c.cmd_type)
     {
     case QML_CMD_PURGE_CACHE:
@@ -6696,7 +7003,7 @@ void engine_main(qml_engine * e)
                     __atomic_store_n(&te->background_active, na, __ATOMIC_RELAXED);
                 }
                 stopping = e->stop;
-                bool runnable = !deferred.empty() || repair_slot(e, running) >= 0;
+                bool runnable = !deferred.empty() || (!repair_waits(e, running) && repair_slot(e, running) >= 0) || (!stopping && answer_ahead_slot(e, running) >= 0);
                 for (req_t * q : running)
                     if (q->pending.size() > q->n_fed && (!q->paused.load() || q->closing || q->cancel.load()))
                         runnable = true;
@@ -6744,7 +7051,10 @@ void engine_main(qml_engine * e)
                 if (rs_slot >= 0)
                 {
                     const slot_t & s = e->slots[QML_CAST(size_t, rs_slot)];
-                    q->live_min_turn = live_after_cut(e, q, s.rows);
+                    int64_t copy = 0;
+                    q->live_min_turn = live_after_cut(e, q, s.rows, &s, &copy);
+                    if (e->p.rig_keep_blocks)
+                        copy = q->live_min_turn;
                     // rows injected in the last turns are left out of the next block; older ones may come again
                     // (the model hardly uses a block several turns back). A copy this turn's TAWT cut archives
                     // is not in the context any more (live_after_cut): its row may come again
@@ -6752,11 +7062,11 @@ void engine_main(qml_engine * e)
                     q->skip_mem.clear();
                     for (size_t k = 0; k < s.injected.size(); k++)
                         if ((!e->p.rig_keep_blocks || k >= s.injected_turn.size() || now_turn < s.injected_turn[k] + k_rig_reinject_turns) &&
-                            (k >= s.injected_turn.size() || !s.injected_turn[k] || s.injected_turn[k] >= q->live_min_turn))   // 0: the system turn
+                            (k >= s.injected_turn.size() || !s.injected_turn[k] || s.injected_turn[k] >= copy))   // 0: the system turn
                             q->skip_mem.push_back(s.injected[k]);     // turn mode: every recalled turn still in the slot
                     q->skip_text.clear();
                     for (const auto & rc : s.recalled)
-                        if (rc.first >= q->live_min_turn)
+                        if (rc.first >= copy)
                             q->skip_text.push_back(rc.second);
                 }
                 {
@@ -6778,10 +7088,11 @@ void engine_main(qml_engine * e)
         }
         if (!starting.empty())
             stat(e, ST_START, now_us() - t_st);
+        answer_room_step(e, running);
         step(e, running);
         // repairs also run while stopping: an archived session's stored KV is STALE until its repaired KV is captured
-        if (!repair_step(e, running) && !stopping)
-            archive_first_step(e, running);
+        if (!repair_step(e, running) && !stopping && !archive_first_step(e, running))
+            answer_ahead_step(e, running);
         if (stopping && running.empty() && deferred.empty() && repair_slot(e, running) < 0)
         {
             std::lock_guard<std::mutex> g(e->mu);
@@ -7028,10 +7339,10 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
         memcpy(e->vocab_fp, vti.fingerprint, sizeof e->vocab_fp);
         e->test_nan_at = qml_env_int(QML_ENV_TEST_LOGITS_NAN, 0);
     }
-    if (r == QML_OK && e->model->ops->chat_template)
+    if (r == QML_OK)
     {
         // the think markers of the model's reasoning rule (chat spec): how answers are split for memory and hashes
-        const qml_chat_reasoning_t * rr = qml_chat_reasoning_of(qml_tokenizer_chat(e->tok), e->model->ops->chat_template(e->model));
+        const qml_chat_reasoning_t * rr = qml_chat_reasoning_of(qml_tokenizer_chat(e->tok), e->model->ops->chat_template ? e->model->ops->chat_template(e->model) : nullptr);
         if (rr && rr->style == "think")
         {
             e->r_open = rr->open;
@@ -9428,6 +9739,8 @@ qml_status_t qml_engine_kv_import(qml_engine_t * e, const qml_principal_t * who,
         req_t guard;
         auto load = [&](const qml_identity_t & id, int * out_i) -> qml_status_t {
             int i = resident_slot_index(e, id.hash);
+            if (i >= 0 && answer_ahead_drop(e, e->slots[QML_CAST(size_t, i)]))
+                i = -1;
             if (i >= 0)
             {
                 if (e->slots[QML_CAST(size_t, i)].active)
@@ -9914,6 +10227,11 @@ qml_status_t turn_pieces(qml_engine * e, const qml_identity_t * id, const conv_s
         while (j < rows.size() && rows[j].turn_no == rows[i].turn_no)
             j++;
         const int64_t t = rows[i].turn_no;
+        if (rows[i].flags & QML_TOK_RECALLED)                  // a recalled copy is not a message of the conversation (each_stored_turn)
+        {
+            i = j;
+            continue;
+        }
         int32_t k0 = 0;
         if (part == 1 && sp.split && t == sp.last[0])
         {

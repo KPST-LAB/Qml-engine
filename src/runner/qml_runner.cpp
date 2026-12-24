@@ -4778,7 +4778,7 @@ qml_tensor_status_t record(qml_runner * d, uint32_t S, uint32_t rows, const std:
 //  in: w — wide block rows (freed, cleared)
 // out: none
 //------------------------------------------------------------
-void wide_free(wide_rows_t & w)
+static void wide_free(wide_rows_t & w)
 {
     for (size_t i = 0; i < wide_rows_t::n_bufs; i++)
         cudaFree(w.all()[i]), w.all()[i] = nullptr;
@@ -6449,7 +6449,7 @@ qml_status_t step_chk(qml_runner_t * d, const qml_runner_seq_t * seqs, uint32_t 
 //  in: d
 // out: none
 //------------------------------------------------------------
-void pass_return(qml_runner * d)
+static void pass_return(qml_runner * d)
 {
     if (!(d->xc_lend.users & 2u))
         return;
@@ -7500,6 +7500,9 @@ const uint32_t k_pf_i8_rows = 128;
 // Qwen3.5-35B-A3B Q3_K_M (Q8_0 dense weights), first token ms, bf16 path / int8 up to 4,096 rows: 123 tokens 66 / 63, 203
 // 70 / 68, 385 81 / 80, 735 105 / 106, 1,295 152 / 160, 2,635 282 / 287
 const uint32_t k_pf_i8_rows_cc8 = 256;
+// rows of a call of a Mamba2 layer's output projection (pf_mamba_out). RTX 4090, Cascade-3, prompts of 2,400 to 3,500 tokens: bf16 path
+// 5,880 tokens/s, int8 calls of 64 rows 5,558, 256 5,833, 1,024 5,904; the decode step's matvec 5,072
+const uint32_t k_pf_mamba_rows = 256;
 
 // shortest passes: weight matmuls of at most this many rows on the decode step's matvec (one read of the weights for all rows,
 // no 64-row tile). H200 pass compute, int8 kernel against matvec: 2 rows 7.7 / 6.1 ms (Llama-3.1-8B Q8_0), 8.2 / 5.1
@@ -7822,11 +7825,12 @@ bool pf_grow(qml_runner * d, uint32_t T)
         d->pf_g = d->pf_u = nullptr;
         ok = cudaMalloc(&d->pf_g, QML_CAST(size_t, cap) * d->ff * 4) == cudaSuccess && cudaMalloc(&d->pf_u, QML_CAST(size_t, cap) * d->ff * 4) == cudaSuccess;
     }
-    if (ok && !d->pf_i8q && d->dev && d->dev->i8_gemm)
+    if (ok && !d->pf_i8q && ((d->dev && d->dev->i8_gemm) || m.mamba_p))
     {
         // short passes' int8 input rows, the widest input of a matmul, once
-        d->pf_i8_k = std::max(std::max(E, OD), d->ff);
-        const uint32_t R = d->dev->i8_rows(std::max(k_pf_i8_rows, is_cc8() ? k_pf_i8_rows_cc8 : 0u));
+        const uint32_t most = std::max(std::max(k_pf_i8_rows, is_cc8() ? k_pf_i8_rows_cc8 : 0u), m.mamba_p ? k_pf_mamba_rows : 0u);
+        d->pf_i8_k = std::max(std::max(std::max(E, OD), d->ff), m.mamba_p ? m.rec.Hv * m.mamba_p : 0u);
+        const uint32_t R = d->dev && d->dev->i8_gemm ? d->dev->i8_rows(most) : most;
         if (cudaMalloc(&d->pf_i8q, QML_CAST(size_t, R) * d->pf_i8_k) != cudaSuccess || cudaMalloc(&d->pf_i8d, QML_CAST(size_t, R) * d->pf_i8_k / 32 * 4) != cudaSuccess ||
             cudaMalloc(&d->pf_i8s, QML_CAST(size_t, R) * d->pf_i8_k / 32 * 4) != cudaSuccess || cudaMemset(d->pf_i8q, 0, QML_CAST(size_t, R) * d->pf_i8_k) != cudaSuccess ||
             cudaMemset(d->pf_i8d, 0, QML_CAST(size_t, R) * d->pf_i8_k / 32 * 4) != cudaSuccess)
@@ -8578,6 +8582,50 @@ qml_tensor_status_t attn_gdn_pass(pass_t & c, uint32_t l)
 }
 
 //------------------------------------------------------------
+//Func : pf_mamba_out
+//the Mamba2 layer's output projection of a pass, out[t] = W in[t], from int8 codes of the rows for every number of rows, as the decode
+//step (and llama.cpp) computes it: a quantized Nemotron-H answers well only that way. Cascade-3 Q4_0 / Q8_0, "1 to N" and the question for
+//the last number, 34 lengths: 17 right with the bf16 path, 32 with the decode step's matvec, 31 with the int8 kernel; llama.cpp 34, and 18 of 31
+//with this one product computed in fp32. The device kind's int8 kernel, else the decode step's matvec. The choice does not depend on the
+//rows of the pass
+//  in: d; w; in — [T][k] fp32 rows; k; T; out (out) — [T][w.ne1]
+// out: status
+//------------------------------------------------------------
+qml_tensor_status_t pf_mamba_out(qml_runner * d, const qml_runner_w_t & w, const float * in, uint32_t k, uint32_t T, float * out)
+{
+    if (!quantized(w) || !d->pf_i8q || k > d->pf_i8_k)
+        return pf_mm(d, w, in, k, k, T, out, w.ne1, false, QML_TENSOR_T_F32);
+    const bool dev = d->dev && d->dev->i8_gemm && d->dev->i8_supported && d->dev->i8_supported(w.type, w.ne1, k) &&
+                     (w.type != QML_TENSOR_T_Q8_0 || (w.nb1 % 16 == 0 && QML_PTR_CAST(uintptr_t, w.data) % 16 == 0));
+    const uint32_t piece = dev ? k_pf_mamba_rows : QML_TENSOR_MV_MAX_S;
+    for (uint32_t off = 0; off < T; off += piece)
+    {
+        const uint32_t n = std::min(piece, T - off);
+        float * o = out + QML_CAST(size_t, off) * w.ne1;
+        qml_tensor_quant_t q{};
+        q.x = in + QML_CAST(size_t, off) * k, q.x_rs = k, q.S = n, q.K = k, q.q = d->pf_i8q, q.d = d->pf_i8d, q.s = d->pf_i8s;
+        qml_tensor_status_t r = qml_tensor_quant_rows(&q, d->st);
+        if (r != QML_TENSOR_OK)
+            return r;
+        if (dev)
+        {
+            qml_device_i8_gemm_t g{ w.type, w.data, w.nb1, w.ne1, k, d->pf_i8q, d->pf_i8d, n, o, w.ne1, d->pf_i8s, 0u };
+            r = d->dev->i8_gemm(&g, d->st);
+        }
+        else
+        {
+            qml_tensor_mv_t p{};
+            p.w_type = w.type, p.w = w.data, p.nb1 = w.nb1, p.n_out = w.ne1, p.K = k, p.S = n, p.out = o, p.out_rs = w.ne1, p.op = QML_TENSOR_MV_STORE;
+            p.xq = d->pf_i8q, p.xd = d->pf_i8d, p.xs = d->pf_i8s, p.mma_min_s = d->m.mv_mma_min_s, p.mma_order = d->m.mv_mma_order;
+            r = qml_tensor_matvec(&p, d->st);
+        }
+        if (r != QML_TENSOR_OK)
+            return r;
+    }
+    return QML_TENSOR_OK;
+}
+
+//------------------------------------------------------------
 //Func : attn_mamba2_pass
 //the prefill pass's Mamba2 layer of l (Nemotron-H; as attn_mamba2_step): the projections of the normed rows, the causal conv
 //from the slot's history (zero at position 0), the scan token by token (the decode step's sums), the gated group norm, the
@@ -8609,7 +8657,7 @@ qml_tensor_status_t attn_mamba2_pass(pass_t & c, uint32_t l)
     if ((r = qml_tensor_conv(&cv, c.rseq.data(), c.n_seqs, d->st)) != QML_TENSOR_OK || (r = qml_tensor_ssm_scan(&sc, c.rseq.data(), c.n_seqs, d->st)) != QML_TENSOR_OK ||
         (r = qml_tensor_ssm_norm(d->pf_o, DI, d->pf_rz, DI, T, G, DI / G, QML_PTR_CAST(const float *, y.ssm_norm.data), m.eps, d->pf_rc, DI, QML_TENSOR_T_F32,
                                  d->st)) != QML_TENSOR_OK ||
-        (r = pf_mm(d, y.ssm_out, d->pf_rc, DI, DI, T, d->pf_t, E, false, QML_TENSOR_T_F32)) != QML_TENSOR_OK)
+        (r = pf_mamba_out(d, y.ssm_out, d->pf_rc, DI, T, d->pf_t)) != QML_TENSOR_OK)
         return pf_fail(d, __LINE__, r);
     return QML_TENSOR_OK;
 }
@@ -10613,6 +10661,8 @@ qml_status_t xlend_set(qml_runner * d, uint32_t user, bool lend)
     const qml_runner::xcache_t * c0 = nullptr;
     for (const qml_runner::xcache_t & c : d->xc)
         c0 = c.slot ? &c : c0;
+    if (!c0)
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "expert cache lend: no layer has slots");
     int32_t * table = c0->slot - c0->key0, * keys = c0->expert;
     uint32_t * stamp = c0->stamp;
     const size_t n_tab = d->xc.size() * QML_CAST(size_t, d->m.n_expert);

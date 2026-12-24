@@ -534,7 +534,8 @@ QML_API int qml_template_think_open(const qml_tokenizer_t * t, int think);
 // out: the text that follows the generation prompt for an answer without reasoning: the rest of the empty
 //      block "<think>\n\n</think>\n\n" (what a reasoning template renders with enable_thinking false); the
 //      whole block when the generation prompt does not open one (built-in families too). The caller decides
-//      whether the template reasons at all (its text has "</think>")
+//      whether the template reasons at all (its text has "</think>"). "" for a model without a template whose
+//      format has other markers (Mistral 5: no answer without reasoning)
 //------------------------------------------------------------
 QML_API const char * qml_template_think_off(const qml_tokenizer_t * t);
 
@@ -603,6 +604,8 @@ struct qml_turn_marks_t
 {
     std::string head[4];
     std::string tail[4];
+    std::string gen;       // the generation prompt when the assistant head goes on past it: an answer with reasoning starts
+                           // with it alone (DeepSeek-V4.1: head "<｜Assistant｜></think>", such an answer "<｜Assistant｜><think>"); "" = none
 };
 
 //------------------------------------------------------------

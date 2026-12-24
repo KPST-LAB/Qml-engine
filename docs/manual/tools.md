@@ -77,8 +77,14 @@ from the network or the server's files.
 
 Notes:
 
-- `weasyprint` versions 66 and later and older versions are both handled by `document.py` and `slide.py`.
+- Use Python 3.10 or later with `weasyprint` 66 or later (tested with 70). With `weasyprint` 61 on Python 3.8 `slide.py` made no
+  deck, and `document.py` needed `pydyf` below 0.11 for PDF.
 - The `image` model loads when the server starts; a call made before that waits.
+- Pictures in documents and slides: the model names a picture as `/v1/qml/attachments/ID/content` (ID: the label
+  FILE-n of an attached picture, or the id of a picture `image__create` made). Before calling a tool server of
+  the server's own configuration, `qml_serve` puts each such picture the caller may read (PNG, JPEG, WebP or GIF,
+  at most 8 MB, 16 MB in one call) into the arguments as a `data:` URL; `document` and `slide` accept only these
+  `data:` pictures and still fetch nothing else. A tenant's remote MCP connection never gets the pictures.
 - `pip install --target` into a separate folder and `PYTHONPATH` in the server's `env` (section 3) keeps tool
   packages apart from the system Python.
 
@@ -161,7 +167,8 @@ Every other server (API keys, gateway, JWT, trusted identity headers) needs a te
 ## 5. Tenant tool policy
 
 `GET`, `PUT` and `DELETE /v1/qml/tenants/{t}/tools` read, store and remove the policy of tenant `t` (tenant
-administrator or root; [accounts.md](accounts.md)). A change applies on every server within 10 seconds.
+administrator or root; [accounts.md](accounts.md)). A change applies on every server within 10 seconds. `GET` also gives
+`providers`: the names of the connected tool servers of `--mcp-config`, those that no rule names too.
 
 ```json
 {"rules": [{"effect": "allow", "provider": "weather"}, {"effect": "allow", "provider": "news"},

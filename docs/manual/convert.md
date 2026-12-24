@@ -105,6 +105,8 @@ qml_serve --model DENSE_DIR --expert-store STORE_DIR --engram eng.bin [--expert-
 
 `--expert-store-cpu N`: N CPU threads compute the experts that are in host memory instead of copying them to the GPU.
 
+An experimental 3-bit expert store (one GPU, tested on one device only) is described in `test/ds41/README.md`.
+
 ## 5. Large models that do not fit in GPU memory
 
 Converting does not decide where the weights live at run time; the run options do. For a model larger than the GPU

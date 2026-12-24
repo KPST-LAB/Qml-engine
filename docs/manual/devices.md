@@ -5,7 +5,7 @@ Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 # Devices
 
 The machines the engine is built and tested on, how to build for each, and the options that fit them. Speeds by model
-are in the README (section 3); building is in [install.md](install.md), models larger than GPU memory in
+are in section 5; building is in [install.md](install.md), models larger than GPU memory in
 [multi-gpu.md](multi-gpu.md).
 
 ## 1. Hardware
@@ -57,6 +57,28 @@ The conversation memory (TAWT and RIG) is on with the option sets above: give th
 `--embed-model bge-m3-f16.gguf` or put it next to the model ([install.md](install.md) section 5). The Jetson AGX Orin
 32 GB has no memory left for the embedding model (section 4): TAWT stays on there, RIG needs the 64 GB model.
 
+### Commands to start from
+
+`MODEL` is the model file or folder, `STORE` an existing folder for the sessions, `bge-m3-f16.gguf` the path of the embedding
+model. With `--embed-model` the memory search (RIG) is on; the archive (TAWT) is on by itself.
+
+| Device | Model | Command | Memory search |
+|---|---|---|---|
+| B200, many users | Qwen4-35B-A3B BF16 | `QML_DEC_BF16_MMA=1 qml_serve --model MODEL --store STORE --slots 64 --ctx 4096 --batch 8192 --batch-invariant off` | off |
+| 2 x B200, 8 users | Mistral 5 Flash Preview 422B | `qml_serve --model MODEL --store STORE --gpus 2 --slots 8 --ctx 16384 --batch 2048 --prefill-batch 2048 --image-dtype q8_0 --embed-model bge-m3-f16.gguf` | on |
+| H200, many users | Qwen4-35B-A3B BF16 | `QML_DEC_BF16_MMA=1 qml_serve --model MODEL --store STORE --slots 8 --ctx 16384 --batch 8192 --ple-host on --block-char-china on --batch-invariant off --embed-model bge-m3-f16.gguf` | on |
+| H200, up to 8 users | Qwen3-30B-A3B Q4_K_M | `qml_serve --model MODEL --store STORE --slots 8 --ctx 4096 --embed-model bge-m3-f16.gguf` | on |
+| RTX A6000 | Qwen4-35B-A3B Q8_0 | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4608 --ple-host on --embed-model bge-m3-f16.gguf` | on |
+| RTX 4090 | Qwen4-35B-A3B Q8_0 | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4096 --expert-host on --ple-host file --embed-model bge-m3-f16.gguf` | on |
+| RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4096 --batch 256 --prefill-batch 1024 --expert-host lend --ple-host file --embed-model bge-m3-f16.gguf` | on |
+| RTX 3080 (16 GB host) | Qwen4-35B-A3B Q8_0 | `qml_serve --model MODEL --store STORE --slots 1 --ctx 5120 --batch 256 --prefill-batch 1024 --expert-host hybrid --embed-model bge-m3-f16.gguf` | on |
+| Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4096 --embed-model bge-m3-f16.gguf` | on |
+| Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | `qml_serve --model MODEL --store STORE --slots 1 --ctx 4096 --batch 256 --prefill-batch 512 --expert-host on --ple-host file --embed-model none` | off (section 4) |
+
+`--batch-invariant` is `on` when it is not given: a request's results depend as little as possible on the requests
+beside it ([install.md](install.md), `--batch-invariant`). With many users at once `--batch-invariant off` is faster. The speeds of section 5 were measured with the
+options listed there, not with this table's.
+
 ## 4. Jetson AGX Orin 32 GB: memory limits
 
 The GPU and the CPU share 32 GB. Qwen4-35B-A3B UD-Q4_K_XL needs about 27.3 GB whatever the expert mode (experts 21.9 GB,
@@ -79,7 +101,38 @@ one user, 256-token answers):
 The NVMe disk of the test device sometimes loses a completion until its 30 s timeout (`nvme ... I/O tag ... timeout,
 completion polled` in the kernel log); with `--ple-host file` an answer that meets one takes those 30 s longer.
 
-## 5. How the speeds in the README were measured
+## 5. Speeds and how they were measured
+
+One user = time per generated token; concurrent = tokens per second of all requests.
+
+| Device | Model | 1 user | Concurrent | vLLM, same device |
+|---|---|---|---|---|
+| 2 x B200 | Amazon Ergo 1.1T (experts mostly in host memory) | 23.7-23.9 ms (42 tok/s) | 4, different prompts: 42-45 tok/s | |
+| 2 x B200 | Amazon Ergo 1.1T, dense matrices as Q8_0 at load (`--image-dtype q8_0`; answers differ from BF16, off by default) | 19.6-20.0 ms (50 tok/s) | 4, different prompts: 47-50 tok/s | |
+| B200 | Qwen4-35B-A3B BF16 | 3.54 ms (282 tok/s) | 64: 5,727-5,737 tok/s | 6,013-6,245 tok/s |
+| 2 x B200 | Mistral 5 Flash Preview 422B, dense matrices as Q8_0 at load (`--image-dtype q8_0`), multi-token prediction (`--mtp-tokens 1`), `--batch-invariant off` | 5.37 ms (186 tok/s) | 8: 12.30 ms a token (650 tok/s) | |
+| 2 x B200 | DeepSeek-V4.1-Flash | 5.63 ms; 3.29-3.53 ms with speculative decoding | | 5.50 ms |
+| B200 | Llama 3.1 70B Q4_K_M | 19.43 ms (51.5 tok/s) | | |
+| 2 x H200 | Mistral 5 Flash Preview 422B, `--image-dtype q8_0`, `--batch-invariant off` | 8.49 ms (118 tok/s); 5.75 ms (174 tok/s) with `--mtp-tokens 1` | 8: 15.0 ms a step (533 tok/s); 11.9 ms a token (672 tok/s) with `--mtp-tokens 1` | |
+| 2 x H200 | Amazon Ergo 1.1T | 53.4 ms (18.7 tok/s) | 4, one prompt: 25.9 tok/s | |
+| H200 | Qwen4-35B-A3B BF16, multi-token prediction | 2.64 ms (379 tok/s) | 32: 3,630 tok/s | 3,784 tok/s |
+| H200 | DeepSeek-V4.1-Flash (GPU, host memory, SSD) | 12.74 ms; 11.1 ms with CPU expert threads | | |
+| H200 | Gemma 4 31B BF16 | 16.91 ms (59.1 tok/s) | | |
+| RTX A6000 | Qwen4-35B-A3B Q8_0 | 8.41 ms (119 tok/s) | 8: 313-316 tok/s | |
+| RTX 4090 | Qwen4-35B-A3B Q8_0 (38 GB on 24 GB) | 9.00 ms (111 tok/s) | 8: 140.6 tok/s | |
+| RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF (the same text as llama.cpp, 18.24 ms) | 17.84 ms (56 tok/s) | | |
+| RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF, DFlash-2 drafter (`--draft-model`, `--mtp-tokens 15`) | 6.12 ms (163 tok/s), mean of 4 prompts, the same tokens as without the drafter | | |
+| RTX 4090 | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](convert.md); llama.cpp on the same file: 4.07 ms) | 3.77 ms (265 tok/s), 4 prompts | | |
+| RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | 31 tok/s English, 38 tok/s Korean | | |
+| RTX 4070 Laptop | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](convert.md); most experts in host memory) | 38.4-39.4 ms English, 33.3-34.0 ms Korean (25-30 tok/s) | | |
+| Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | 27.0 ms (37 tok/s) | | |
+| Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s | |
+| Jetson AGX Thor | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](convert.md)) | 14.4-14.6 ms (69 tok/s) | 8: 122-129 tok/s | |
+| RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q4_K_XL (experts read from the model file) | 65.5 ms English, 40.3 ms Korean (15-25 tok/s) | | |
+| RTX 3080 (16 GB host, SATA SSD) | Qwen3-30B-A3B Q4_K_M (experts read from the model file) | 48.4 ms English, 25.7 ms Korean (21-39 tok/s) | | |
+| RTX 3080 (16 GB host, SATA SSD) | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](convert.md); experts read from the model file) | 24.8-24.9 ms English, 25.6 ms Korean (39-40 tok/s) | | |
+
+### How they were measured
 
 One user: one request with a fixed prompt and a fixed answer length, the decode time divided by the generated tokens
 after the first (the engine's own `qml.decode_ms`). Concurrent: that many requests at once, all generated tokens divided
@@ -90,7 +143,7 @@ by the time until the last one ends. Temperature 0 unless named; the engine runs
 | 2 x B200 | Amazon Ergo 1.1T | `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096 --slots 4 --ctx 4096 --batch-invariant off` | 1 user; 4 users with 4 different prompts; 256-token answers | 2026-12-18 |
 | 2 x B200 | Amazon Ergo 1.1T, dense Q8_0 | the options above with `--image-dtype q8_0` (dense matrices as Q8_0 at load; answers differ from BF16: on 6 prompts the top token matched at 167 of 173 positions before the first difference) | 1 user (median of 3 runs), 4 users with 4 different prompts; 256-token answers | 2026-12-18 |
 | 2 x H200 | Amazon Ergo 1.1T | `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096 --slots 4 --ctx 4096 --batch-invariant off`; host memory limit 480 GiB; built without the cuDNN frontend | streamed completions, temperature 0, 256-token answers to a 465-token prompt; 1 user: the median time between tokens; 4 users: the same prompt with only a request number different (not 4 different prompts) | 2026-12-17 |
-| B200 | Qwen4-35B-A3B BF16 | `QML_DEC_BF16_MMA=1`; `--slots 64 --ctx 4096 --batch 8192 --batch-invariant off` | 1, 32 and 64 users | 2026-12-16 |
+| B200 | Qwen4-35B-A3B BF16 | `QML_DEC_BF16_MMA=1`; `--slots 64 --ctx 4096 --batch 8192 --batch-invariant off` | 1, 32 and 64 users; vLLM with the same client and 64 users | 2026-12-16; vLLM 2026-12-09 |
 | 2 x B200 | Mistral 5 Flash Preview 422B | `--gpus 2 --slots 8 --ctx 4096 --batch 2048 --prefill-batch 2048 --image-dtype q8_0 --mtp-tokens 1 --batch-invariant off` | 1 user and 8 users, greedy, 256-token answers, mean time per token; a 7-turn chat 7 / 7 and two users on one slot 2 / 2 | 2026-12-22 |
 | 2 x H200 | Mistral 5 Flash Preview 422B | `--gpus 2 --image-dtype q8_0 --batch-invariant off --slots 8 --batch 1024 --prefill-batch 1024 --ctx 32768`; `--mtp-tokens 1` for the second values | 1 user and 8 users, greedy; 256-token answers | 2026-12-22 |
 | 2 x B200 | DeepSeek-V4.1-Flash | `--expert-store … --engram … --gpus 2 --slots 8 --ctx 32768`; speculative decoding `--mtp-tokens 5` | 1 user, English and Korean prompts | 2026-12-16 |
@@ -107,9 +160,9 @@ by the time until the last one ends. Temperature 0 unless named; the engine runs
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | section 4 | 1 user, 256-token answers | 2026-12-16 |
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | RIG off (`--embed-model none`); 8 users: `--slots 8 --ctx 4096`; all weights in the shared memory | 1 user, 400-token answers (the range of runs at different times); 8 users, 256-token answers | 2026-12-17 |
 | Jetson AGX Thor | Nemotron-Labs Cascade-3 30B-A3B GGUF Q4_0, its Q4_1 and Q5_0 tensors as Q4_0 and Q8_0 ([convert.md](convert.md) section 7) | `--slots 1 --ctx 4096 --embed-model none --date-line off`, no environment variables; 8 users: `--slots 8 --ctx 4096`; all weights in the shared memory | 1 user, 256-token chat answers in English and Korean (thinking on), temperature 0, three measurements; first token 0.18 s (27-token prompt) and 0.22 s (34 tokens); 8 users at once, 256-token answers, two runs | 2026-12-22 |
-| RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q4_K_XL | `--slots 1 --ctx 4096 --batch 256 --prefill-batch 1024 --expert-host hybrid --embed-model none --date-line off`, no environment variables | 1 user, 256-token answers in English and Korean, temperature 0, the second of two runs | 2026-12-18 |
-| RTX 3080 (16 GB host, SATA SSD) | Qwen3-30B-A3B Q4_K_M | `--slots 1 --ctx 8192 --batch 256 --prefill-batch 1024 --expert-host hybrid --embed-model none --date-line off`, no environment variables (`--ctx 8192`: the long prompt is 5,425 tokens with this tokenizer) | 1 user, 256-token answers in English and Korean, temperature 0, the second of two runs | 2026-12-18 |
-| RTX 3080 (16 GB host, SATA SSD) | Nemotron-Labs Cascade-3 30B-A3B GGUF Q4_0, its Q4_1 and Q5_0 tensors as Q4_0 and Q8_0 ([convert.md](convert.md) section 7) | `--slots 1 --ctx 4096 --batch 256 --prefill-batch 512 --expert-host hybrid --embed-model none --date-line off`, no environment variables | 1 user, 256-token chat answers in English and Korean (thinking on), temperature 0, two measurements; first token 1.12 s (27-token prompt), 1.37-1.38 s (34 tokens) and 23.0-24.0 s (2,548 tokens) | 2026-12-23 |
+| RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q4_K_XL | `--slots 1 --ctx 4096 --batch 256 --prefill-batch 1024 --expert-host hybrid --embed-model none --date-line off`, no environment variables; built without the cuDNN frontend | 1 user, 256-token answers in English and Korean, temperature 0, the second of two runs | 2026-12-18 |
+| RTX 3080 (16 GB host, SATA SSD) | Qwen3-30B-A3B Q4_K_M | `--slots 1 --ctx 8192 --batch 256 --prefill-batch 1024 --expert-host hybrid --embed-model none --date-line off`, no environment variables (`--ctx 8192`: the long prompt is 5,425 tokens with this tokenizer); built without the cuDNN frontend | 1 user, 256-token answers in English and Korean, temperature 0, the second of two runs | 2026-12-18 |
+| RTX 3080 (16 GB host, SATA SSD) | Nemotron-Labs Cascade-3 30B-A3B GGUF Q4_0, its Q4_1 and Q5_0 tensors as Q4_0 and Q8_0 ([convert.md](convert.md) section 7) | `--slots 1 --ctx 4096 --batch 256 --prefill-batch 512 --expert-host hybrid --embed-model none --date-line off`, no environment variables; built without the cuDNN frontend | 1 user, 256-token chat answers in English and Korean (thinking on), temperature 0, two measurements; first token 1.12 s (27-token prompt), 1.37-1.38 s (34 tokens) and 23.0-24.0 s (2,548 tokens) | 2026-12-23 |
 
 With the model's own sampling (temperature 1.0 and its top_p / top_k) one user decodes 0.2-0.3 ms a token slower on
 the GPUs above (the token is chosen on the GPU). Models whose defaults give no top_k (Amazon Ergo: top_p 0.99, top_k 0)

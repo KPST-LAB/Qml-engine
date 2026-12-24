@@ -39,4 +39,4 @@ A chat format follows the model's template, not its architecture. It is therefor
 | `answer` | Answer parser: `harmony_channels` / `channel_or_tag` / `qwen_tag` / `llama3_json` / `ergo_ctrl` (JSON calls inside `<ctrl3>` … `<ctrl4>`) / `dsml` (the DeepSeek-V4.1 `<｜DSML｜ calls>` block) / `none` |
 | `call_markers` | Tools are enabled only when one of these texts is in the template (derived) |
 | `forced_call` | Grammar for a forced call: `tag_json` / `json_params` / `dsml` / `none` |
-| `reasoning` | List of reasoning marker rules of the answer: `{ "contains", "style": think / channel / harmony, "open", "close" }`. The first rule whose `contains` is in the template is used; otherwise the common rules (`<|channel|>` harmony, `<|channel>thought` channel, `</think>` think) |
+| `reasoning` | List of reasoning marker rules of the answer: `{ "contains", "style": think / channel / harmony, "open", "close" }`. The first rule whose `contains` is in the template is used (a rule without `contains` always holds, also for a model without a template: Mistral 5); otherwise the common rules (`<|channel|>` harmony, `<|channel>thought` channel, `</think>` think) |

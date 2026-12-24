@@ -105,7 +105,7 @@ const opt_t k_opts[] = {
     {"--slots", "N", "4", OPER, "sessions resident on the GPU at once", "4"},
     {"--ctx", "N", "the model's trained length", OPER, "context length of a session", "8192"},
     {"--batch", "N", "8192 on GPUs of 80 GiB or more (--prefill-batch when given, at least 512), else 512", OPER, "tokens per pass while sessions decode", "512"},
-    {"--prefill-batch", "N", "8192 on GPUs of 80 GiB or more, else 2048", OPER, "tokens per pass while nothing decodes", "2048"},
+    {"--prefill-batch", "N", "8192 on GPUs of 80 GiB or more, else 4096 with --expert-host, else 2048", OPER, "tokens per pass while nothing decodes", "2048"},
     {"--io-threads", "N", "2", OPER, "HTTP threads", "2"},
     {"--system", "TEXT", "none", OPER, "system text of sessions whose requests bring none (up to 1023 bytes)", "be brief"},
     {"--price-file", "F", "none", OPER, "prices of GET /v1/qml/sessions/{id}/cost: a JSON file {in_per_mtok, out_per_mtok, gpu_per_hour} (per million input / output tokens, per GPU hour); without it the cost is null", "price"},
@@ -123,7 +123,7 @@ const opt_t k_opts[] = {
     {"--restore-min-ms", "N", "150", OPER, "no stored KV for a session the measured prefill computes within N ms, 0 = every session keeps its KV", "150"},
     {"--store-budget-mb", "N", "0", OPER, "stored session KV in the store at most N MiB (the store's blob budget): past it the KV of the sessions used least recently and not in use is removed, their token log, archive and keys kept; such a session's next turn computes it again from its log; 0 = no limit (0..67108864)", "204800"},
     {"--window", "N", "at --ctx and when KV memory runs short", OPER, "TAWT: archive past N tokens, 0 = off", "8192"},
-    {"--tawt-keep", "N", "0 (half the window)", OPER, "TAWT: tokens kept in the context after archiving", "0"},
+    {"--tawt-keep", "N", "0 = half the window", OPER, "TAWT: tokens kept in the context after archiving", "0"},
     {"--tawt-repair-first", "0|1", "1", OPER, "TAWT: repair the context before the turn", "1"},
     {"--tawt-archive-first", "0|1", "1", OPER, "TAWT: a session about to cross the window is archived after its turn, before the next one comes (needs --tawt-repair-first 1)", "1"},
     {"--embed-model", "F|none", "bge-m3-f16.gguf next to the model", OPER, "embedding model of RIG (conversation memory search); none = RIG off", "none"},
@@ -143,7 +143,7 @@ const opt_t k_opts[] = {
     {"--expert-peer", "on|off", "off", OPER, "with --expert-host and --gpus 2 or more: the next GPU reads half of the experts a GPU's cache lacks from host memory over its own PCIe and writes them into that GPU's cache over NVLink (two PCIe links for one GPU's copies; same answers)", "on"},
     {"--expert-store", "PATH", "", OPER, "DeepSeek-V4.1 (--model = its dense safetensors folder): the LMDB store of its routed experts; the model runs on its own executor (engine/deepseek41): experts in GPU slots and a pinned RAM tier filled from the store; with --expert-store-cpu N, N CPU workers compute the experts in RAM; needs --engram", "/tmp/ds41h/store"},
     {"--engram", "PATH", "", OPER, "DeepSeek-V4.1: its engram hash table (eng.bin); needs --expert-store", "/tmp/ds41h/eng.bin"},
-    {"--ple-host", "on|off|file", "off", OPER, "the tables of a per-layer n-gram embedding (Qwen4: 38 GiB) in pinned host memory; the GPU reads the rows it needs over PCIe and the device memory goes to the KV pool and other GPU processes (same answers); file: they stay in the model file's mapping (no pinned memory: the OS keeps the pages it can) and the host gathers the rows a pass needs", "off"},
+    {"--ple-host", "on|off|file", "off", OPER, "the tables of a per-layer n-gram embedding (Qwen4-35B-A3B: 20 GiB in a Q8_0 file, 38 GiB in BF16) in pinned host memory; the GPU reads the rows it needs over PCIe and the device memory goes to the KV pool and other GPU processes (same answers); file: they stay in the model file's mapping (no pinned memory: the OS keeps the pages it can) and the host gathers the rows a pass needs", "off"},
     {"--graph-cache", "N", "64", OPER, "decode step CUDA graphs kept (one per step size, sampling kernel and attention rows; about 1.5-2 MB of host memory each), the least recently used dropped past it (1..4096)", "64"},
     {"--kv-wait-ms", "N", "30000", OPER, "a request the KV pool cannot hold beside the running requests waits up to N ms for them to leave room, then ends with HTTP 503 (0 = no wait: it starts at once and fails with HTTP 500 when the pool is taken)", "30000"},
     {"--weight-cache-mb", "N", "0", OPER, "GPU memory (MiB) for the BF16 form of quantized weights the prefill weight matmuls convert, kept after the first conversion instead of converting at every call (the same results; 0 = off; weights past the limit are converted per call; the KV pool is sized without this memory)", "1024"},
@@ -339,7 +339,7 @@ int main(int argc, char ** argv)
             return list_options();
         const opt_t * od = opt_find(a);                       // every option is in k_opts
         if (!od)
-            return a == "--help" || a == "-h" ? usage(argv[0]) : (usage(argv[0]), refuse("unknown option " + a));
+            return a == "--help" || a == "-h" ? (usage(argv[0]), 0) : (usage(argv[0]), refuse("unknown option " + a));
         const char * v = nullptr;
         if (*od->value && !(v = i + 1 < argc ? argv[++i] : nullptr))
             return refuse(a + ": needs a value (" + od->value + ")");

@@ -285,3 +285,16 @@ button.filechip:hover{border-color:var(--b2);background:var(--soft2)}
 .sk-md{margin:0;padding:12px 14px;background:var(--soft2);border:1px solid var(--b1);border-radius:var(--r);font-family:var(--mono);font-size:12.5px;line-height:1.6;letter-spacing:0;color:var(--t1);white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal;max-height:340px;overflow:auto}
 .sk-file{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px dashed var(--b2);border-radius:var(--r);background:var(--soft2);color:var(--t3);min-width:0}
 textarea.in.mono{font-size:12.5px;line-height:1.6}
+
+/* file viewer dialog (api.js showFile) */
+.dlg.fv{max-width:min(1100px,96vw);width:96vw;height:90vh}
+.dlg.fv>.col{flex:1;min-height:0;display:flex;flex-direction:column}
+.fv-frame{flex:1;width:100%;min-height:60vh;border:1px solid var(--b1);border-radius:8px;background:#fff}
+.fv-text{flex:1;margin:0;padding:12px 14px;background:var(--soft);border:1px solid var(--b3);border-radius:8px;overflow:auto;font-family:var(--mono);font-size:12.5px;white-space:pre-wrap;overflow-wrap:anywhere}
+.fv-table{flex:1;overflow:auto}
+.fv-table table{display:table}
+.fv-table th{position:sticky;top:0;background:var(--soft)}
+
+/* the user's message: its copy button shows on hover (always on touch screens) */
+.m-user-act{opacity:0;transition:opacity .15s}.m-user:hover .m-user-act,.m-user:focus-within .m-user-act{opacity:1}
+@media (hover:none){.m-user-act{opacity:1}}

@@ -244,7 +244,11 @@ struct layer_t
     int maxc = 0;
 };
 static const long EW1 = (long)INTER * D / 2, ES1 = (long)INTER * D / 32, EW2 = (long)D * INTER / 2, ES2 = (long)D * INTER / 32;
-static const long ESTRIDE = 2 * EW1 + 2 * ES1 + EW2 + ES2;
+// the store's expert block: ds41-h200-expert-1 (fp4) or ds41-expert-3bit-1 (E3: 32 values in 12 bytes, ds41_store_3bit); set by
+// store_format
+static const long BW1 = (long)INTER * D / 32 * 12, BW2 = (long)D * INTER / 32 * 12;
+static long ESTRIDE = 2 * EW1 + 2 * ES1 + EW2 + ES2;
+static bool E3 = false;
 
 struct gpu_t
 {
@@ -330,6 +334,9 @@ static bool EXPERT_TP = true;
 // value 4,080 pad bytes + the payload on a 4 KB boundary of data.mdb), read by O_DIRECT; --model is then the store's dense
 // folder. The store's experts are already in the kernels' layout (scales in sf_at order).
 static bool STORE = false;
+// routed experts on tensor cores (exp_tc_k): passes of up to tcx::TN rows with TP; with the store, passes of more pairs than
+// experts, from the GPU slots; --no-tc-exp: the per-pair kernels
+static bool USE_TC_EXP = true;
 static std::string STORE_DIR;
 struct store_t
 {
@@ -354,6 +361,23 @@ static uintptr_t store_map_base(const std::string & file)
     if (m) fclose(m);
     return best;
 }
+// a meta value of an open store ("" when absent)
+static std::string store_meta(MDB_txn * t, const char * key)
+{
+    MDB_dbi d;
+    MDB_val k{strlen(key), (void *)key}, v;
+    if (mdb_dbi_open(t, "meta", 0, &d) || mdb_get(t, d, &k, &v)) return std::string();
+    return std::string((const char *)v.mv_data, v.mv_size);
+}
+// the expert block of the store from its meta "format": ds41-h200-expert-1 (fp4) or ds41-expert-3bit-1 (E3); "estride" must
+// match
+static void store_format(MDB_txn * t)
+{
+    const std::string f = store_meta(t, "format"), es = store_meta(t, "estride");
+    if (f.rfind("ds41-expert-3bit-1", 0) == 0) E3 = true, ESTRIDE = 2 * BW1 + 2 * ES1 + BW2 + ES2;
+    else if (f.rfind("ds41-h200-expert-1", 0) != 0) { fprintf(stderr, "expert store %s: format '%s' is not one of the executor's\n", STORE_DIR.c_str(), f.c_str()); exit(1); }
+    if (es != std::to_string(ESTRIDE)) { fprintf(stderr, "expert store %s: estride '%s', the format's is %ld\n", STORE_DIR.c_str(), es.c_str(), ESTRIDE); exit(1); }
+}
 static void store_open()
 {
     int rc;
@@ -364,6 +388,8 @@ static void store_open()
         fprintf(stderr, "expert store %s: %s\n", STORE_DIR.c_str(), mdb_strerror(rc));
         exit(1);
     }
+    store_format(SS.rt);
+    if (E3) { fprintf(stderr, "expert store %s: the 3-bit store runs on one GPU (its experts in the GPU / store tiers)\n", STORE_DIR.c_str()); exit(1); }
     SS.base = store_map_base(STORE_DIR + "/data.mdb");
     SS.dfd = open((STORE_DIR + "/data.mdb").c_str(), O_RDONLY | O_DIRECT);
     SS.bfd = open((STORE_DIR + "/data.mdb").c_str(), O_RDONLY);
@@ -467,6 +493,20 @@ static CUtensorMap tc_map4(const uint8_t * base, int Kv, int N, int E, long estr
     if (r != CUDA_SUCCESS) { fprintf(stderr, "tc_map4: %d\n", (int)r); exit(1); }
     return m;
 }
+// the 3-bit store's matrix [N][K / 32 blocks of 12 bytes] of every slot as bytes, 48 bytes (one stage's 128 values) x 128
+// rows per copy, no swizzle (exp_tc_k B3 unpacks it)
+static CUtensorMap tc_map3(const uint8_t * base, int Kv, int N, int E, long estr)
+{
+    CUtensorMap m;
+    const cuuint64_t rb = (cuuint64_t)Kv / 32 * 12;
+    cuuint64_t dim[3] = {rb, (cuuint64_t)N, (cuuint64_t)E};
+    cuuint64_t str[2] = {rb, (cuuint64_t)estr};
+    cuuint32_t box[3] = {48, 128, 1}, es[3] = {1, 1, 1};
+    CUresult r = cuTensorMapEncodeTiled(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, (void *)base, dim, str, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                        CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (r != CUDA_SUCCESS) { fprintf(stderr, "tc_map3: %d\n", (int)r); exit(1); }
+    return m;
+}
 static CUtensorMap tc_map8(const uint8_t * base, int Kv, int rows)
 {
     CUtensorMap m;
@@ -529,14 +569,15 @@ struct tier_dev_t
 };
 struct tier_t
 {
-    MDB_env * env = nullptr;
-    MDB_txn * rt = nullptr;
+    MDB_env * env = nullptr, * genv = nullptr;   // genv: the store of the engram tables when meta "engram.store" names one
+    MDB_txn * rt = nullptr, * grt = nullptr;
     MDB_dbi de, dg;
     uintptr_t base = 0;
     int dfd = -1;
     uint8_t * gpool = nullptr, * hpool = nullptr, * hpool_d = nullptr, * plan_h = nullptr;
     int nslot = 0, nram = 0, nspare = 32;
     bool ssd = false;
+    CUtensorMap tm_w1, tm_w3, tm_w2;   // exp_tc_k: the experts' matrices in the GPU slots (fp4 tc_map4, 3-bit tc_map3)
     std::vector<size_t> off;   // ssd: every expert's file offset (key order)
     tier_dev_t d{};
     // engram (layers 1, 14): chunk pointers of embed.weight / embed.scale in the mapping; compact rows of a pass
@@ -982,9 +1023,26 @@ static void tier_open()
     int rc;
     if ((rc = mdb_env_create(&TIER.env)) || (rc = mdb_env_set_mapsize(TIER.env, 640ull << 30)) || (rc = mdb_env_set_maxdbs(TIER.env, 4)) ||
         (rc = mdb_env_open(TIER.env, STORE_DIR.c_str(), MDB_RDONLY | MDB_NOTLS | MDB_NOLOCK, 0600)) ||
-        (rc = mdb_txn_begin(TIER.env, nullptr, MDB_RDONLY, &TIER.rt)) || (rc = mdb_dbi_open(TIER.rt, "expert", 0, &TIER.de)) ||
-        (rc = mdb_dbi_open(TIER.rt, "engram", 0, &TIER.dg))) {
+        (rc = mdb_txn_begin(TIER.env, nullptr, MDB_RDONLY, &TIER.rt)) || (rc = mdb_dbi_open(TIER.rt, "expert", 0, &TIER.de))) {
         fprintf(stderr, "expert store %s: %s\n", STORE_DIR.c_str(), mdb_strerror(rc));
+        exit(1);
+    }
+    store_format(TIER.rt);
+    if (E3 && CX_WORKERS) { fprintf(stderr, "expert store %s: --expert-store-cpu computes fp4 experts, not the 3-bit store's\n", STORE_DIR.c_str()); exit(1); }
+    // the engram tables: in this store, or in the one its meta "engram.store" names (ds41_store_3bit leaves them in the source)
+    const std::string gs = store_meta(TIER.rt, "engram.store");
+    MDB_txn * gt = TIER.rt;
+    if (!gs.empty()) {
+        if ((rc = mdb_env_create(&TIER.genv)) || (rc = mdb_env_set_mapsize(TIER.genv, 640ull << 30)) || (rc = mdb_env_set_maxdbs(TIER.genv, 4)) ||
+            (rc = mdb_env_open(TIER.genv, gs.c_str(), MDB_RDONLY | MDB_NOTLS | MDB_NOLOCK, 0600)) ||
+            (rc = mdb_txn_begin(TIER.genv, nullptr, MDB_RDONLY, &TIER.grt))) {
+            fprintf(stderr, "expert store %s: engram store %s: %s\n", STORE_DIR.c_str(), gs.c_str(), mdb_strerror(rc));
+            exit(1);
+        }
+        gt = TIER.grt;
+    }
+    if ((rc = mdb_dbi_open(gt, "engram", 0, &TIER.dg))) {
+        fprintf(stderr, "expert store %s: engram tables: %s\n", gs.empty() ? STORE_DIR.c_str() : gs.c_str(), mdb_strerror(rc));
         exit(1);
     }
     TIER.base = map_base_of(STORE_DIR + "/data.mdb");
@@ -997,7 +1055,7 @@ static void tier_open()
             for (int c = 0;; c++) {
                 uint8_t k[5] = {(uint8_t)(l >> 8), (uint8_t)l, (uint8_t)part, (uint8_t)(c >> 8), (uint8_t)c};
                 MDB_val kk{5, k}, vv;
-                if (mdb_get(TIER.rt, TIER.dg, &kk, &vv)) break;
+                if (mdb_get(gt, TIER.dg, &kk, &vv)) break;
                 (part ? TIER.esc[li] : TIER.ew[li]).push_back((const uint8_t *)vv.mv_data + 4080);
                 if (!TIER.echunk) TIER.echunk = vv.mv_size - 4080;
             }
@@ -1050,6 +1108,15 @@ static void tier_fill()
     }
     const int nphys = TIER.nslot + NS;
     TIER.gpool = (uint8_t *)dalloc((size_t)nphys * ESTRIDE);
+    if (USE_TC_EXP && qml_dk_has_tcgen05 && !E3) {
+        TIER.tm_w1 = tc_map4(TIER.gpool, D, INTER, nphys, ESTRIDE);
+        TIER.tm_w3 = tc_map4(TIER.gpool + EW1 + ES1, D, INTER, nphys, ESTRIDE);
+        TIER.tm_w2 = tc_map4(TIER.gpool + 2 * EW1 + 2 * ES1, INTER, D, nphys, ESTRIDE);
+    } else if (USE_TC_EXP && qml_dk_has_tcgen05) {
+        TIER.tm_w1 = tc_map3(TIER.gpool, D, INTER, nphys, ESTRIDE);
+        TIER.tm_w3 = tc_map3(TIER.gpool + BW1 + ES1, D, INTER, nphys, ESTRIDE);
+        TIER.tm_w2 = tc_map3(TIER.gpool + 2 * BW1 + 2 * ES1, INTER, D, nphys, ESTRIDE);
+    }
     {
         // 2 MB pages (transparent huge pages), then pinned and mapped: the CPU reads an expert at 212 against 139 GB/s with the
         // 4 KB pages of cudaHostAlloc (22 threads, 18.8 MB at random slots); the GPU copies from it at the same 54.9 GB/s
@@ -1634,15 +1701,19 @@ static void alloc_gpu(gpu_t & g, int dev, int rows = 0)   // rows: pass rows the
     CK(cudaFuncSetAttribute(attn_mma_k<64, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)attn_mma_smem<64, 16>()));
     CK(cudaFuncSetAttribute(attn_mma_k<32>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)attn_mma_smem<32>()));
     CK(cudaMemset(g.hcc, 0, T * 4));
-    if (TP) {
-        const int np = tcx::TN * TOPE;   // pairs of a pass of up to TN rows
-        g.tc_ue = I(np); g.tc_np = I(np); g.tc_pp = I(np * tcx::TN); g.tc_nu = I(1);
-        g.tc_gu = F((size_t)2 * np * 2 * INTER); g.tc_eo = F((size_t)np * D);
+    if (TP || (STORE && USE_TC_EXP && qml_dk_has_tcgen05 && T * TOPE > NE)) {
+        // TP: passes of up to TN rows, two K parts of gate / up; the store (one GPU): passes of more pairs than experts, the
+        // pairs of an expert in chunks of up to TN (np / TN + NE chunks at most), one K part
+        const int np = TP ? tcx::TN * TOPE : (int)(T * TOPE), nch = TP ? np : np / tcx::TN + NE + 1;
+        g.tc_ue = I(nch); g.tc_np = I(nch); g.tc_pp = I((size_t)nch * tcx::TN); g.tc_nu = I(1);
+        g.tc_gu = F((size_t)(TP ? 2 : 1) * np * 2 * INTER); g.tc_eo = F((size_t)np * D);
         g.tm_xq = tc_map8(g.xq, D, (int)T);
         g.tm_xq3 = tc_map8(g.xq3, INTER, (int)(T * TOPE));
         g.tm_xq3h = tc_map8(g.xq3, INTER / 2, (int)(T * TOPE));
         CK(cudaFuncSetAttribute(tcx::exp_tc_k<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, tcx::tc_smem(D)));
         CK(cudaFuncSetAttribute(tcx::exp_tc_k<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, tcx::tc_smem(INTER)));
+        CK(cudaFuncSetAttribute(tcx::exp_tc_k<1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, tcx::tc_smem(D, 1)));
+        CK(cudaFuncSetAttribute(tcx::exp_tc_k<0, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, tcx::tc_smem(INTER, 1)));
     }
     auto rb = rope_table(C.maxctx + 8, false), rc = rope_table(C.maxctx + 8, true);
     g.rope_base = (float2 *)dalloc(rb.size() * 8);
@@ -1704,7 +1775,6 @@ static eng_hash_t EH;
 // off, --ab-pdl measures the decode again with it off
 static bool USE_PDL = true;
 // routed experts of passes of up to tcx::TN rows (TP) on tensor cores (exp_tc_k); --no-tc-exp: the per-pair kernels
-static bool USE_TC_EXP = true;
 static bool USE_KS_OLD = false;   // test (--pb-switch ks-old): lin_mma_k's K split by the rule before 12-11
 // attention in one kernel (attn_fused_k; a softmax max per 64-key chunk, other rounding than the three kernels: tokens
 // 16/16 and the same logits error against the official code; pass bench 8.98 -> 8.72 ms); --no-attn-fuse: the three
@@ -2092,18 +2162,42 @@ static void moe(gpu_t & g, int l, int T)
         tier_resident(g, l, T, tope);
         if (l + 1 < NL) tier_prefetch(g, l, T, tope, lay(g, l + 1));
         ew.base = TIER.gpool, xi = g.eslot, xlo = 0, xhi = TIER.d.nphys;
+        if (E3) ew = expw_t{TIER.gpool, ESTRIDE, 0, BW1, BW1 + ES1, 2 * BW1 + ES1, 2 * BW1 + 2 * ES1, 2 * BW1 + 2 * ES1 + BW2};
+    }
+    const int np = T * tope;
+    if (STORE && l < NL && !TP && USE_TC_EXP && qml_dk_has_tcgen05 && np > ne && np <= 4096 && !CX_WORKERS) {
+        // a pass of more pairs than experts on tensor cores, from the GPU slots: the pairs in slot order (pair_ord_k), cut into
+        // chunks of up to TN pairs of one expert (slot_chunks_k); gate / up in one K part, SwiGLU + fp8 of the act, down; the
+        // down sums rounded to bf16 into eo as exp_down_k writes them
+        const int nch = np / tcx::TN + ne + 1;
+        kl(pair_ord_k, 1, 1024, 0, g.st, (const int *)g.eslot, np, g.pord);
+        kl(slot_chunks_k<tcx::TN>, 1, 32, 0, g.st, (const int *)g.eslot, (const int *)g.pord, np, g.tc_ue, g.tc_np, g.tc_pp, g.tc_nu);
+        // the 3-bit store (E3): the kernel unpacks the weights itself (exp_tc_k B3, TIER's tc_map3 maps)
+        const long s1 = E3 ? BW1 : EW1, s3 = E3 ? 2 * BW1 + ES1 : 2 * EW1 + ES1, s2 = E3 ? 2 * BW1 + 2 * ES1 + BW2 : 2 * EW1 + 2 * ES1 + EW2;
+        tcx::tcarg_t au{TIER.gpool, ESTRIDE, s1, s3, D, eI, tope, (long)np * 2 * eI};
+        kl(E3 ? tcx::exp_tc_k<1, 1> : tcx::exp_tc_k<1>, dim3(2 * eI / 128, nch, 1), tcx::tc_threads(E3), tcx::tc_smem(D, E3), g.st, TIER.tm_w1, TIER.tm_w3, g.tm_xq, au, (const float *)g.xs,
+           (const int *)g.tc_ue, (const int *)g.tc_np, (const int *)g.tc_pp, (const int *)g.tc_nu, (void *)g.tc_gu);
+        kl(tcx::swiglu_qw_k, nb((long)np * eI, 256), 256, 0, g.st, (const float *)g.tc_gu, 1, au.pst, eI, np, (const float *)g.ew, 10.f,
+           g.xq3, g.xs3, (bf16 *)nullptr);
+        tcx::tcarg_t ad{TIER.gpool, ESTRIDE, s2, s2, D, eI, tope, (long)np * D};
+        kl(E3 ? tcx::exp_tc_k<0, 1> : tcx::exp_tc_k<0>, dim3(D / 128, nch, 1), tcx::tc_threads(E3), tcx::tc_smem(eI, E3), g.st, TIER.tm_w2, TIER.tm_w2, g.tm_xq3, ad, (const float *)g.xs3,
+           (const int *)g.tc_ue, (const int *)g.tc_np, (const int *)g.tc_pp, (const int *)g.tc_nu, (void *)g.tc_eo);
+        kl(f32_bf16_k, nb((long)np * D, 256), 256, 0, g.st, (const float *)g.tc_eo, (long)np * D, g.eo);
+        dbg(g, l, "eo", g.eo, (size_t)T * tope * D * 2);
+        join2(g);
+        kl(moe_sum_k, nb((long)T * D, 256), 256, 0, g.st, g.eo, g.eidx, tope, g.so, T, D, g.mo);
+        return;
     }
     // a pass of more pairs than experts: the pairs of one expert one after another (its rows read from L2 for all of them;
     // each pair's sums unchanged)
-    const int np = T * tope;
     const int * ord = np > ne && np <= 4096 ? g.pord : nullptr;
     if (ord) kl(pair_ord_k, 1, 1024, 0, g.st, xi, np, g.pord);
-    if (ord) kl(exp_up_k, dim3(np, eI / (8 * EU_CN)), 256, 0, g.st, g.xq, g.xs, D, eI, ew, xi, g.ew, tope, 10.f, g.eact, xlo, xhi, ord);
-    else kl(exp_up_k, dim3(eI / (8 * EU_CN), np), 256, 0, g.st, g.xq, g.xs, D, eI, ew, xi, g.ew, tope, 10.f, g.eact, xlo, xhi, ord);
+    if (ord) kl(E3 ? exp_up_k<1> : exp_up_k<0>, dim3(np, eI / (8 * EU_CN)), 256, 0, g.st, g.xq, g.xs, D, eI, ew, xi, g.ew, tope, 10.f, g.eact, xlo, xhi, ord);
+    else kl(E3 ? exp_up_k<1> : exp_up_k<0>, dim3(eI / (8 * EU_CN), np), 256, 0, g.st, g.xq, g.xs, D, eI, ew, xi, g.ew, tope, 10.f, g.eact, xlo, xhi, ord);
     dbg(g, l, "eact", g.eact, (size_t)T * tope * eI * 2);
     kl(act_qw_k, nb((long)T * tope * eI / 32, 8), 256, 0, g.st, (const bf16 *)g.eact, eI, T * tope, eI, g.xq3, g.xs3);
-    if (ord) kl(exp_down_k, dim3(np, D / (8 * ED_CN)), 256, 0, g.st, g.xq3, g.xs3, D, eI, ew, xi, g.eo, xlo, xhi, ord);
-    else kl(exp_down_k, dim3(D / (8 * ED_CN), np), 256, 0, g.st, g.xq3, g.xs3, D, eI, ew, xi, g.eo, xlo, xhi, ord);
+    if (ord) kl(E3 ? exp_down_k<1> : exp_down_k<0>, dim3(np, D / (8 * ED_CN)), 256, 0, g.st, g.xq3, g.xs3, D, eI, ew, xi, g.eo, xlo, xhi, ord);
+    else kl(E3 ? exp_down_k<1> : exp_down_k<0>, dim3(D / (8 * ED_CN), np), 256, 0, g.st, g.xq3, g.xs3, D, eI, ew, xi, g.eo, xlo, xhi, ord);
     if (STORE && l < NL && CX_WORKERS && T * tope <= CX_DEC_MAX && T <= CX_DEC_TMAX) {
         kl(cx_wait_k, 1, 512, 0, g.st, g.cxj, (const cx_dev_t *)g.cxd, g.eo);
     } else if (STORE && l < NL && CX_WORKERS && CX_PREFILL && T * tope <= CX_MAX && T <= CX_TMAX) {

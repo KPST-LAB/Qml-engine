@@ -3,7 +3,7 @@
 // Chat screen: new chat (private option, suggestions), streaming answers with the agent's steps,
 // made files, tool approval, attachments and knowledge DB choice.
 import { t, lang } from './lang.js';
-import { h, set, icon, toast, dialog, confirmDo, md, fmtBytes, fileIcon, toggle } from './ui.js';
+import { h, set, icon, toast, dialog, confirmDo, md, fmtBytes, fileIcon, toggle, copyBtn } from './ui.js';
 import { S, api, raw, defaultEngine, engineOf, engineLabel, fetchFile, upload, toolProviders } from './api.js';
 import { refreshSessions, sessionInfo, setTitle, chatHref } from './app.js';
 import { loadSkills, skillText } from './skills.js';
@@ -261,7 +261,8 @@ export async function chatView(engineId, sessionId, agent = '') {
         ? h('button', { class: 'filechip', title: f.name + t(' 열기'), onclick: () => fetchFile(c.engine, f.id, f.name, true).catch(e => toast(e.message, true)) },
           icon(fileIcon(f.name), 14), h('span', { class: 'ell' }, f.name))
         : h('span', { class: 'filechip' }, icon(fileIcon(f.name), 14), h('span', { class: 'ell' }, f.name))),
-      m.text ? h('div', { class: 'bubble' }, m.text) : null);
+      m.text ? h('div', { class: 'bubble' }, m.text) : null,
+      m.text ? h('div', { class: 'row m-user-act' }, copyBtn(m.text, t('질문 복사'))) : null);
   }
   // in: o — a made file {id, name, mime}. out: the image itself in a line of its own (loaded from the engine with the user's key), or null
   function outPic(o) {
@@ -288,6 +289,7 @@ export async function chatView(engineId, sessionId, agent = '') {
     if (!g.id) return h('div', { class: 'muted small' }, g.decision !== 'deny' ? t('tool {0}: 승인이 필요한 tool이라 이 답에서는 사용하지 않았습니다', g.name)
       : policy ? t('tool {0}: 정책으로 사용할 수 없습니다', g.name) : t('tool {0} 호출이 실행되지 않았습니다: {1}', g.name, g.reason));
     if (g.decision === 'deny') return h('div', { class: 'note' }, t('tool {0} 실행이 정책으로 막혔습니다. {1}', g.name, g.reason || ''));
+    if (g.decision === 'allow') return h('div', { class: 'muted small' }, `tool ${g.name}: ${t('허용함')}`);
     if (m.gateRes[g.id]) return h('div', { class: 'muted small' }, `tool ${g.name}: ${m.gateRes[g.id].ok ? t('허용함') : t('거부함')}`);
     return h('div', { class: 'gate', role: 'group', 'aria-label': t('tool 실행 승인') },
       h('div', { class: 'row' }, icon('tool'), h('b', { class: 'grow' }, t('{0} 실행을 허용할까요?', g.name))),
@@ -338,8 +340,7 @@ export async function chatView(engineId, sessionId, agent = '') {
     if (m.error) kids.push(h('div', { class: 'note' }, m.error));
     if (m.cut && !m.error) kids.push(h('div', { class: 'note' }, m.cut));
     if (!m.busy && m.text) {
-      kids.push(h('div', { class: 'row' }, h('button', { class: 'ib s', 'aria-label': t('답 복사'), title: t('복사'),
-        onclick: () => navigator.clipboard.writeText(m.text).then(() => toast(t('복사했습니다')), () => toast(t('복사하지 못했습니다'), true)) }, icon('copy'))));
+      kids.push(h('div', { class: 'row' }, copyBtn(m.text, t('답 복사'))));
     }
     return h('div', { class: 'm-asst' }, kids);
   }
@@ -935,13 +936,39 @@ export async function chatView(engineId, sessionId, agent = '') {
     }
     await run(body, am);
   }
+  // in: approval id of the engine. out: the approval once it is decided and its call has run (asked every second)
+  async function approvalDone(id) {
+    for (;;) {
+      const a = await api('/v1/qml/approvals/' + encodeURIComponent(id), { engine: c.engine });
+      if (a.state !== 'pending' && (a.state !== 'approved' || a.content != null)) return a;
+      await new Promise(ok => setTimeout(ok, 1000));
+    }
+  }
   // in: assistant message, gate item, user's decision. out: none; when every approval of the answer
-  // is decided, the tool results go back to the session and the answer continues
+  // is decided, the tool results go back to the session and the answer continues.
+  // A call with an approval_id waits in the engine (policy "approval": "wait"): the decision goes to its approval, asked
+  // without the agent (an agent does not approve its own calls), and the engine puts the recorded result into the message
   async function decide(m, g, ok) {
     if (m.gateRes[g.id]) return;
     m.gateRes[g.id] = { ok, content: 'The user denied this tool call.' };
     draw();
-    if (ok) {
+    const made = tx => { for (const f of madeFiles(tx || '')) if (!m.outputs.some(x => x.id === f.id)) m.outputs.push(f); };
+    if (g.approval_id) {
+      try {
+        const a = await api(`/v1/qml/approvals/${encodeURIComponent(g.approval_id)}/${ok ? 'approve' : 'reject'}`, { engine: c.engine, json: {} });
+        if (ok) { m.gateRes[g.id].content = a.content || ''; made(a.content); }
+      } catch (e) {
+        // decided elsewhere (409; 403 where only an administrator decides, who may have done so by now) or no longer known
+        // (404): the answer goes on with the recorded result; otherwise the user can press again
+        let a = null;
+        if (e.status === 403 || e.status === 409) a = await api('/v1/qml/approvals/' + encodeURIComponent(g.approval_id), { engine: c.engine }).catch(() => null);
+        if (e.status !== 404 && (!a || a.state === 'pending')) {
+          toast((ok ? t('tool을 실행하지 못했습니다: ') : '') + e.message, true);
+          delete m.gateRes[g.id]; draw(); return;
+        }
+        if (a) m.gateRes[g.id].ok = a.state === 'approved';
+      }
+    } else if (ok) {
       const call = m.calls.find(x => x.id === g.id) || { function: {} };
       let args = {};
       try { args = JSON.parse(call.function.arguments || '{}'); } catch (e) { args = {}; }
@@ -952,9 +979,17 @@ export async function chatView(engineId, sessionId, agent = '') {
         for (const f of r.outputs || []) if (!m.outputs.some(x => x.id === f.id)) m.outputs.push(f);
       } catch (e) { m.gateRes[g.id].content = 'Tool call failed: ' + e.message; toast(t('tool을 실행하지 못했습니다: ') + e.message, true); }
     }
-    const need = m.gate.filter(x => x.id && x.decision === 'approve');
-    if (need.some(x => !m.gateRes[x.id]) || m.cont) return;
+    if (m.gate.some(x => x.id && x.decision === 'approve' && !m.gateRes[x.id]) || m.cont) return;
     m.cont = true;
+    // calls beside it that the policy allowed or refused have an approval too: their results go back with it
+    const need = m.gate.filter(x => x.id && (x.decision === 'approve' || x.approval_id));
+    for (const x of need) if (x.approval_id) {
+      try {
+        const a = await approvalDone(x.approval_id);
+        if (!m.gateRes[x.id]) m.gateRes[x.id] = { ok: a.state === 'approved', content: a.content || '' };
+        if (a.state === 'approved') made(a.content);
+      } catch (e) { if (!m.gateRes[x.id]) m.gateRes[x.id] = { ok: false, content: 'Tool call failed: ' + e.message }; }
+    }
     const am = { role: 'assistant', text: '', think: '', steps: [], seen: new Set(), outputs: [], gate: [], gateRes: {}, calls: [], busy: true };
     c.msgs.push(am);
     draw();
