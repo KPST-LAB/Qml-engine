@@ -111,7 +111,7 @@ One user = time per generated token; concurrent = tokens per second of all reque
 |---|---|---|---|---|
 | 2 x B200 | Amazon Ergo 1.1T (experts mostly in host memory) | 23.7-23.9 ms (42 tok/s) | 4, different prompts: 42-45 tok/s | |
 | 2 x B200 | Amazon Ergo 1.1T, dense matrices as Q8_0 at load (`--image-dtype q8_0`; answers differ from BF16, off by default) | 19.6-20.0 ms (50 tok/s) | 4, different prompts: 47-50 tok/s | |
-| B200 | Qwen4-35B-A3B BF16 | 3.54 ms (282 tok/s) | 64: 5,727-5,737 tok/s | 6,013-6,245 tok/s |
+| B200 | Qwen4-35B-A3B BF16 | 291 tok/s, the time to the first token included | 32: 4,056 tok/s; 64: 5,891 tok/s | 1: 275-286 tok/s; 32: 4,013-4,340 tok/s; 64: 6,013-6,245 tok/s |
 | 2 x B200 | Mistral 5 Flash Preview 422B, dense matrices as Q8_0 at load (`--image-dtype q8_0`), multi-token prediction (`--mtp-tokens 1`), `--batch-invariant off` | 5.37 ms (186 tok/s) | 8: 12.30 ms a token (650 tok/s) | |
 | 2 x B200 | DeepSeek-V4.1-Flash | 5.63 ms; 3.29-3.53 ms with speculative decoding | | 5.50 ms |
 | B200 | Llama 3.1 70B Q4_K_M | 19.43 ms (51.5 tok/s) | | |
@@ -146,7 +146,7 @@ by the time until the last one ends. Temperature 0 unless named; the engine runs
 | 2 x B200 | Amazon Ergo 1.1T | `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096 --slots 4 --ctx 4096 --batch-invariant off` | 1 user; 4 users with 4 different prompts; 256-token answers | 2026-12-18 |
 | 2 x B200 | Amazon Ergo 1.1T, dense Q8_0 | the options above with `--image-dtype q8_0` (dense matrices as Q8_0 at load; answers differ from BF16: on 6 prompts the top token matched at 167 of 173 positions before the first difference) | 1 user (median of 3 runs), 4 users with 4 different prompts; 256-token answers | 2026-12-18 |
 | 2 x H200 | Amazon Ergo 1.1T | `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096 --slots 4 --ctx 4096 --batch-invariant off`; host memory limit 480 GiB; built without the cuDNN frontend | streamed completions, temperature 0, 256-token answers to a 465-token prompt; 1 user: the median time between tokens; 4 users: the same prompt with only a request number different (not 4 different prompts) | 2026-12-17 |
-| B200 | Qwen4-35B-A3B BF16 | `QML_DEC_BF16_MMA=1`; `--slots 64 --ctx 4096 --batch 8192 --batch-invariant off` | 1, 32 and 64 users; vLLM with the same client and 64 users | 2026-12-16; vLLM 2026-12-09 |
+| B200 | Qwen4-35B-A3B BF16 | `--slots 64 --ctx 4096 --batch 8192 --embed-model none --date-line off`, no environment variables | 1, 32 and 64 users, 256-token answers, all generated tokens divided by the time from the send to the last token; vLLM with the same client | 2026-12-26; vLLM 2026-12-09 |
 | 2 x B200 | Mistral 5 Flash Preview 422B | `--gpus 2 --slots 8 --ctx 4096 --batch 2048 --prefill-batch 2048 --image-dtype q8_0 --mtp-tokens 1 --batch-invariant off` | 1 user and 8 users, greedy, 256-token answers, mean time per token; a 7-turn chat 7 / 7 and two users on one slot 2 / 2 | 2026-12-22 |
 | 2 x H200 | Mistral 5 Flash Preview 422B | `--gpus 2 --image-dtype q8_0 --batch-invariant off --slots 8 --batch 1024 --prefill-batch 1024 --ctx 32768`; `--mtp-tokens 1` for the second values | 1 user and 8 users, greedy; 256-token answers | 2026-12-22 |
 | 2 x B200 | DeepSeek-V4.1-Flash | `--expert-store … --engram … --gpus 2 --slots 8 --ctx 32768`; speculative decoding `--mtp-tokens 5` | 1 user, English and Korean prompts | 2026-12-16 |

@@ -109,9 +109,7 @@ One build per GPU generation (`QML_SM`). Hardware details and options per device
 
 In progress: A100, V100, TITAN Xp. Inputs: text, images and video into the same session.
 
-![Experts of a mixture-of-experts model in GPU memory, host RAM and SSD, with four measured devices](media/qml-expert-tiers.png)
-
-*Models larger than the GPU: the GPU keeps the recently used experts, the others wait in host RAM or on the SSD.*
+Models larger than the GPU: the GPU keeps the recently used experts, the others wait in host RAM or on the SSD.
 
 Speed (one user = time per generated token; concurrent = tokens per second of all requests; conditions in
 [`docs/manual/devices.md`](docs/manual/devices.md) section 5):
@@ -120,7 +118,7 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 |---|---|---|---|---|
 | 2 x B200 | Amazon Ergo 1.1T (experts mostly in host memory) | 23.7-23.9 ms (42 tok/s) | 4, different prompts: 42-45 tok/s | |
 | 2 x B200 | Amazon Ergo 1.1T, dense matrices as Q8_0 at load (`--image-dtype q8_0`; answers differ from BF16, off by default) | 19.6-20.0 ms (50 tok/s) | 4, different prompts: 47-50 tok/s | |
-| B200 | Qwen4-35B-A3B BF16 | 3.54 ms (282 tok/s) | 64: 5,727-5,737 tok/s | 6,013-6,245 tok/s |
+| B200 | Qwen4-35B-A3B BF16 | 291 tok/s, the time to the first token included | 32: 4,056 tok/s; 64: 5,891 tok/s | 1: 275-286 tok/s; 32: 4,013-4,340 tok/s; 64: 6,013-6,245 tok/s |
 | 2 x B200 | Mistral 5 Flash Preview 422B, dense matrices as Q8_0 at load (`--image-dtype q8_0`), multi-token prediction (`--mtp-tokens 1`), `--batch-invariant off` | 5.37 ms (186 tok/s) | 8: 12.30 ms a token (650 tok/s) | |
 | 2 x B200 | DeepSeek-V4.1-Flash | 5.63 ms; 3.29-3.53 ms with speculative decoding | | 5.50 ms |
 | B200 | Llama 3.1 70B Q4_K_M | 19.43 ms (51.5 tok/s) | | |
