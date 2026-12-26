@@ -8,6 +8,39 @@ Everything needed to build qml-engine, start it and use it: requirements (with h
 build, the first start, the conversation memory (TAWT, RIG) and its defaults, the first requests, and every option of
 `qml_serve`. The other manuals explain single features in more depth (see [README.md](README.md)).
 
+## Install with pip
+
+```
+python3 -m venv qml              # Ubuntu: apt install python3-venv; "uv venv qml" and "uv pip install" work as well
+qml/bin/pip install qml-engine
+qml/bin/qml_setup
+```
+
+| | |
+|---|---|
+| System | Linux x86-64 with glibc 2.35 or newer (Ubuntu 22.04 or newer, also under WSL2) |
+| GPU | RTX 30 and RTX 40 series, RTX A6000, H100, H200, B200; Jetson and other GPUs: build from source (section 1) |
+| Driver | 580 or newer |
+| Disk | about 2 GB, and the model |
+
+`qml_setup` asks for the language, the screen (web UI, command line, API only), the use (one person or several), characters to
+keep out of answers, the conversation memory (RIG), the model and the tools. It works out the rest (GPUs, MoE placement,
+sessions, context length, ports), prints the engine command and starts. It finds models in `~/.qml/models`, `./models` and the
+current folder.
+
+| Command | What it does |
+|---|---|
+| `qml_setup` | the questions, then the start |
+| `qml_setup start` | starts with the kept answers, until Ctrl-C |
+| `qml_setup show` | prints the kept answers as an engine command |
+| `qml_serve`, `qml_cli`, `qml_convert` | the engine's programs, with every option of this manual |
+
+- The answers, the sessions and downloaded models are in `~/.qml`.
+- The web UI asks for a login, also for one person; the command line and the API of a personal set-up do not.
+- H100, H200 and B200 have no video encoder: `qml_setup` offers to download OpenH264 from Cisco for generated videos. Videos
+  made with the pip package have no sound track; a build from source with FFmpeg has it.
+- A newer version: `qml/bin/pip install -U qml-engine`.
+
 ## Run: options and examples
 
 ```

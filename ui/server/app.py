@@ -520,13 +520,13 @@ def default_tool_policy():
             if st != 200:
                 print("tool policy of %s: GET %d (left as it is)" % (e["id"], st), flush=True)
             continue
-        pol = {"rules": [{"effect": "allow", "provider": p} for p in DEFAULT_TOOLS + DEFAULT_ALLOW],
-               "server_tools": list(DEFAULT_TOOLS)}
+        tools = tuple(CFG.get("tools", DEFAULT_TOOLS))
+        pol = {"rules": [{"effect": "allow", "provider": p} for p in tools + DEFAULT_ALLOW], "server_tools": list(tools)}
         try:
             st, _ = engine_json(e, ADMIN, "PUT", uri, pol, timeout=10)
         except OSError:
             st = 0
-        print("tool policy of %s: none stored, default (%s) put: %d" % (e["id"], ", ".join(DEFAULT_TOOLS), st), flush=True)
+        print("tool policy of %s: none stored, default (%s) put: %d" % (e["id"], ", ".join(tools), st), flush=True)
 
 
 def scheduler():
@@ -635,6 +635,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.err(404, "not_found", "없는 경로입니다")
         with open(full, "rb") as f:
             raw = f.read()
+        if rel == "index.html" and CFG.get("lang") == "ko":      # the screen language until the user picks one
+            raw = raw.replace(b'<html lang="en">', b'<html lang="ko">', 1)
         ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype.endswith("javascript"):
             ctype += "; charset=utf-8"

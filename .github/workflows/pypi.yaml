@@ -1,0 +1,51 @@
+# Puts the pip packages of a release on PyPI. Started by hand: Actions, "PyPI", Run workflow, the tag of the release.
+# The packages are the .whl files attached to that release. PyPI knows this file, the repository and the environment names
+# (trusted publishing): there is no password or token.
+name: PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, for example 0.1.4"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency: pypi
+
+jobs:
+  programs:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        gpu: [sm86-sm89, sm90-sm100]
+    environment: pypi-${{ matrix.gpu }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Get the package from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          GPU: ${{ matrix.gpu }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern "qml_engine_${GPU/-/_}-${TAG}-*.whl"
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086   # v1.14.3
+
+  # last: it requires the two packages above in its own version
+  qml-engine:
+    needs: programs
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Get the package from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern "qml_engine-${TAG}-*.whl"
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086   # v1.14.3

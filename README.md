@@ -13,6 +13,7 @@ multi-tenant workloads** — LLM, VLM, VLA and generation models behind an OpenA
 
 | Date | Update |
 |---|---|
+| 2026-12-27 | **Release 0.1.4:** `pip install qml-engine` and the set-up command `qml_setup`; nothing is compiled ([release notes](CHANGELOG.md)) |
 | 2026-12-27 | **Release 0.1.3:** the updates below in one version ([release notes](CHANGELOG.md)) |
 | 2026-12-26 | **Qwen4-35B-A3B on the B200:** a new expert kernel; 64 users 5,758 -> 5,891 tok/s, one user 279 -> 291 tok/s, the same answers |
 | 2026-12-26 | **Muse Glimmer 1.5 30B:** the DFlash-2 drafter for up to 4 requests at once (H200, one user 60 -> 235 tok/s; RTX 4090 164 -> 187 tok/s); tool calls |
@@ -209,6 +210,17 @@ detected, deleting a session deletes its key, and access, keys and tool calls go
 - Release of executables and a container image
 
 ## 7. Build and run
+
+With pip (Linux x86-64, glibc 2.35 or newer; RTX 30 / RTX 40 series, RTX A6000, H100, H200, B200; NVIDIA driver 580 or
+newer). Nothing is compiled, and the CUDA and cuDNN libraries come with it from NVIDIA's own packages:
+
+```
+python3 -m venv qml              # Ubuntu: apt install python3-venv
+qml/bin/pip install qml-engine
+qml/bin/qml_setup                # asks for language, screen, model, memory and tools, then starts
+```
+
+Details: [install.md](docs/manual/install.md). From source (every device, also Jetson):
 
 ```
 cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release   # finds the GPU generation of this machine

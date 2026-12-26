@@ -78,6 +78,8 @@ At start the log shows the listen address and the engines, for example
 |---|---|---|
 | `host`, `port` | Listen address | `127.0.0.1`, `8120` |
 | `tenant` | Tenant name sent to the engine for every account | `default` |
+| `lang` | Screen language until the user picks one: `en` or `ko` (section 10) | `en` |
+| `tools` | Tool servers of the default tool policy (section 9) | `["weather", "news"]` |
 | `signup` | `approve`: an account works after an administrator approves it. `open`: it works at once. `off`: only administrators make accounts | `approve` |
 | `db` | Account store: a file path (SQLite) or a PostgreSQL DSN without a password | `var/accounts.db` |
 | `admin_password_file` | File whose first line is the first administrator's password (section 4) | a random temporary password |
@@ -255,8 +257,8 @@ at the top of the screen. Details of the API, approvals and policy are in [tools
 ## 9. Default tool policy
 
 On start, and again while an engine does not answer, the web UI checks the engine's tool policy for its tenant.
-When the tenant has **no stored policy**, the web UI puts one that allows the tool servers `weather` and `news` and
-turns them on for requests that name no tools. It also allows the tools a request brings in its OpenAI `tools` field
+When the tenant has **no stored policy**, the web UI puts one that allows the tool servers `weather` and `news` (or those
+of the config key `tools`) and turns them on for requests that name no tools. It also allows the tools a request brings in its OpenAI `tools` field
 (provider `client`, run by the client) and the engine's own tools (provider `qml`: read an attached file, search the
 user's earlier chats); without these rules an OpenAI client through the web UI's `/v1` gets its tool calls refused.
 A stored policy is never changed: a policy the web UI put before 2026-12-23 lacks the two rules, add them on the
@@ -276,7 +278,7 @@ To allow more tools, change the policy on the engine ([tools.md](tools.md), sect
 
 ## 10. Screen language
 
-The screens are in English by default, or in Korean. Switch on the login screen or at the bottom of the left menu.
+The screens are in English by default, or in Korean (config key `lang`). Switch on the login screen or at the bottom of the left menu.
 The choice is kept in the browser (`localStorage` key `qc.lang`: `en` or `ko`). The screens send it in the header
 `X-QML-UI-Lang`; with `en` the web UI's error messages are in English.
 

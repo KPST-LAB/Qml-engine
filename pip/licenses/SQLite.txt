@@ -1,0 +1,2 @@
+SQLite 3 (libsqlite3.so.0), unchanged, from Ubuntu 22.04. https://www.sqlite.org
+The authors of SQLite have dedicated its code to the public domain.

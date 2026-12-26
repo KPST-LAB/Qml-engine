@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.4 — Install with pip
+
+- **`pip install qml-engine`** brings the engine for RTX 30 and RTX 40 series, RTX A6000, H100, H200 and B200, the web UI and the
+  tool servers; pip fetches the CUDA and cuDNN libraries from NVIDIA's own packages. Nothing is compiled.
+- **`qml_setup`** asks a few questions (language, web UI or command line, model, conversation memory, tools), works out the
+  engine options for the GPU and the model, and starts the engine.
+- **Building from source:** CMake finds the GPU generation of the machine; `-DQML_SM` is only for building for another GPU.
+- **Web UI:** `lang` in `config.json` sets the first language, `tools` the tool servers of the default tool policy
+  ([web-ui.md](docs/manual/web-ui.md)).
+
 ## 0.1.3 — Database interface, Muse Glimmer 1.5 with DFlash-2, Nemotron Cascade-3, faster Qwen4 on the B200
 
 QML Engine is a stateful LLM / VLM serving engine in C++ and CUDA: conversations keep their KV cache across restarts,

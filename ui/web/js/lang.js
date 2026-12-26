@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
-// Screen language: English (default) or Korean. The code writes the Korean text; t() gives the English one from EN
+// Screen language: English or Korean; the first one is the page's own (config key "lang", English without it). The code writes the Korean text; t() gives the English one from EN
 // when the language is en. The choice is kept in the browser (qc.lang) and sent to this server as X-QML-UI-Lang.
 
 const KEY = 'qc.lang';
-const cur = localStorage.getItem(KEY) === 'ko' ? 'ko' : 'en';
+const cur = (localStorage.getItem(KEY) || document.documentElement.lang) === 'ko' ? 'ko' : 'en';
 document.documentElement.lang = cur;
 
 // in: none. out: 'en' or 'ko'
