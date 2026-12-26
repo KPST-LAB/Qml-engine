@@ -101,11 +101,14 @@ The full table, with more models and the vLLM numbers on the same devices, is in
 ## Quick start
 
 ```
-cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQML_SM=90   # 86, 87, 89, 90, 100 or 110
+cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release   # finds the GPU generation of this machine
 cmake --build build
 mkdir -p store
 build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --window 0 --embed-model none
 ```
+
+CMake asks `nvidia-smi` for the GPU and builds its kernels. To build for another GPU, or on a machine without one, add
+`-DQML_SM=` with `86`, `87`, `89`, `90`, `100` or `110`.
 
 Then call it from any OpenAI client at `http://localhost:8080/v1`. Requirements, models, keys, tools, the web UI and
 every option: [install.md](manual/install.md).

@@ -138,13 +138,13 @@ From a new Linux machine with an NVIDIA GPU to a working server. Every command c
 what is in capitals. Ubuntu 22.04 or 24.04 is assumed. Ubuntu 20.04 lacks OpenSSL 3 and CMake 3.22 in its packages:
 build OpenSSL 3, install CMake with `pip install cmake`, and pass `-DOPENSSL_ROOT_DIR=...` in step 3.
 
-### Step 1. Check the GPU and pick `QML_SM`
+### Step 1. Check the GPU
 
 ```
 nvidia-smi --query-gpu=name,compute_cap --format=csv
 ```
 
-`QML_SM` is the compute capability without the dot: `8.9` → `89`. Supported: `110` (Jetson AGX Thor), `100` (B200), `90` (H200), `89` (RTX 4090,
+The build finds this number by itself (step 3). As `QML_SM` it is the compute capability without the dot: `8.9` → `89`. Supported: `110` (Jetson AGX Thor), `100` (B200), `90` (H200), `89` (RTX 4090,
 RTX 40 series), `86` (RTX A6000, RTX 30 series), `87` (Jetson AGX Orin). If `nvidia-smi` is missing, install the NVIDIA
 driver first.
 
@@ -179,10 +179,13 @@ lists every requirement.
 
 ```
 cd qml-engine
-cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQML_SM=89      # the number of step 1
+cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release                   # finds the GPU of step 1
 cmake --build build
 ls build/qml_serve                                                          # the server program
 ```
+
+The configure step prints the GPU generation it took, for example `qml: QML_SM 89`. Give it yourself with `-DQML_SM=89` when
+you build for another machine, when the machine has GPUs of several generations, or when `nvidia-smi` sees none.
 
 Build from the whole checkout: CMake also reads `docs/qml-openapi.yaml`. A build takes about
 2 minutes on 48 cores and up to 30 minutes on a small machine. With little memory on the machine,
@@ -441,7 +444,7 @@ Measured (2026-12-12 to 12-16):
 The CMake project is in `src/`. Configure and build in a separate folder:
 
 ```
-cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQML_SM=90
+cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release        # add -DQML_SM=90 to build for another GPU than this machine's
 cmake --build build
 ```
 

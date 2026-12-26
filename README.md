@@ -211,11 +211,14 @@ detected, deleting a session deletes its key, and access, keys and tool calls go
 ## 7. Build and run
 
 ```
-cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQML_SM=90   # 86, 87, 89, 90, 100 or 110 (section 3)
+cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release   # finds the GPU generation of this machine
 cmake --build build
 hf download CompendiumLabs/bge-m3-gguf bge-m3-f16.gguf --local-dir models   # embedding model for RIG
 mkdir -p store
 ```
+
+CMake asks `nvidia-smi` for the GPU and builds its kernels. To build for another GPU, or on a machine without one, add
+`-DQML_SM=` with `86`, `87`, `89`, `90`, `100` or `110` (section 3).
 
 **Plain run** (conversation memory off):
 
