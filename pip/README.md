@@ -16,6 +16,7 @@ Two generations to a package keep every file under PyPI's limit of 100 MB.
 | File | What it is |
 |---|---|
 | `build.py` | makes the wheels from finished builds: `python3 pip/build.py --build BUILD [--build BUILD2 ...] --out dist` |
+| `build.py`: `PATCH` | `.post1`, `.post2` ... on `qml-engine` alone, when the engine did not change: PyPI never takes a file twice |
 | `PYPI.md` | the text of the package's page |
 | `licenses/` | the license texts of the third-party code in the packages |
 | `qml_engine/launch.py` | `qml_serve`, `qml_cli`, `qml_convert`: pick the build of the machine's GPU generation, set the library folders |

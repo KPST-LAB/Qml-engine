@@ -1,6 +1,7 @@
 # Puts the pip packages of a release on PyPI. Started by hand: Actions, "PyPI", Run workflow, the tag of the release.
 # The packages are the .whl files attached to that release. PyPI knows this file, the repository and the environment names
-# (trusted publishing): there is no password or token.
+# (trusted publishing): there is no password or token. Files PyPI has already are left out, so a .post package is added to the
+# same release and the workflow run again.
 name: PyPI
 
 on:
@@ -33,6 +34,8 @@ jobs:
           GPU: ${{ matrix.gpu }}
         run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern "qml_engine_${GPU/-/_}-${TAG}-*.whl"
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086   # v1.14.3
+        with:
+          skip-existing: true
 
   # last: it requires the two packages above in its own version
   qml-engine:
@@ -47,5 +50,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
-        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern "qml_engine-${TAG}-*.whl"
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern "qml_engine-${TAG}*.whl"
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086   # v1.14.3
+        with:
+          skip-existing: true

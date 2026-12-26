@@ -55,6 +55,7 @@ A video in a question is read with the `ffmpeg` and `ffprobe` programs when they
 ## More
 
 - [Manuals](https://github.com/KPST-LAB/Qml-engine/tree/main/docs/manual) and [devices with measured speeds](https://github.com/KPST-LAB/Qml-engine/blob/main/docs/manual/devices.md)
-- [Source](https://github.com/KPST-LAB/Qml-engine): every version of this package is the source tag of the same number
+- [Source](https://github.com/KPST-LAB/Qml-engine): every version of this package is the source tag of the same number; a `.post` version changes
+  only the Python files, which are in the package
 - License: AGPL-3.0-only, or a [commercial license](https://github.com/KPST-LAB/Qml-engine/blob/main/LICENSE-COMMERCIAL.md);
   the licenses of the libraries in the package are in its `licenses` folder

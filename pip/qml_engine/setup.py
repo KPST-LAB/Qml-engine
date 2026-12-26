@@ -323,6 +323,7 @@ def questions():
         for o in ("--slots", "--batch", "--prefill-batch", "--draft-model") + (("--mtp-tokens",) if "--draft-model" in cmd else ()):
             if o in cmd:
                 del cmd[cmd.index(o):cmd.index(o) + 2]
+        cmd += ["--temp", "0"]               # as the web UI
     else:
         cmd += ["--port", str(port), "--max-body-mb", "256"]
         if tools:

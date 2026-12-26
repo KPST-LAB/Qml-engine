@@ -37,6 +37,8 @@ current folder.
 
 - The answers, the sessions and downloaded models are in `~/.qml`.
 - The web UI asks for a login, also for one person; the command line and the API of a personal set-up do not.
+- On the command line `qml_setup` starts `qml_cli` with `--temp 0`, as the web UI: the same question gets the same answer. For
+  another value run the command of `qml_setup show` with your own `--temp`.
 - H100, H200 and B200 have no video encoder: `qml_setup` offers to download OpenH264 from Cisco for generated videos. Videos
   made with the pip package have no sound track; a build from source with FFmpeg has it.
 - A newer version: `qml/bin/pip install -U qml-engine`.

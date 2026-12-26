@@ -35,6 +35,7 @@ NEEDS = ["nvidia-cuda-runtime>=13.0,<14", "nvidia-cublas>=13.1,<14", "nvidia-cud
 
 COMMANDS = {"qml_serve": "launch:qml_serve", "qml_cli": "launch:qml_cli", "qml_convert": "launch:qml_convert", "qml_setup": "setup:main"}
 PARTS = ((86, 89), (90, 100), (87, 110))          # generations that share a package
+PATCH = ".post1"                                  # added to qml-engine's version when only its own files changed; "" at a new version
 LIMIT = 100e6                                     # PyPI's limit for one file, bytes
 SUMMARY = "LLM inference engine for NVIDIA GPUs with conversation memory"
 URL = "https://github.com/KPST-LAB/Qml-engine"
@@ -170,7 +171,7 @@ def main():
                         "package; it is of no use alone.\n" % (URL, ", ".join("sm_%d" % sm for sm in have)))
             needs.append("%s==%s" % (name, version))
         with open(os.path.join(HERE, "PYPI.md"), encoding="utf-8") as f:
-            write_wheel("qml-engine", {"qml_engine": pkg}, a.out, version, tag, "base", f.read(), needs, COMMANDS)
+            write_wheel("qml-engine", {"qml_engine": pkg}, a.out, version + PATCH, tag, "base", f.read(), needs, COMMANDS)
 
 
 if __name__ == "__main__":

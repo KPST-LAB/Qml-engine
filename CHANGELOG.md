@@ -6,6 +6,8 @@
   tool servers; pip fetches the CUDA and cuDNN libraries from NVIDIA's own packages. Nothing is compiled.
 - **`qml_setup`** asks a few questions (language, web UI or command line, model, conversation memory, tools), works out the
   engine options for the GPU and the model, and starts the engine.
+- **`qml_setup`, command line** (package 0.1.4.post1): answers use temperature 0, as in the web UI; `qml_cli --temp T` for another
+  value.
 - **Building from source:** CMake finds the GPU generation of the machine; `-DQML_SM` is only for building for another GPU.
 - **Web UI:** `lang` in `config.json` sets the first language, `tools` the tool servers of the default tool policy
   ([web-ui.md](docs/manual/web-ui.md)).
