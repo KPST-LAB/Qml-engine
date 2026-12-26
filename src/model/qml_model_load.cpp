@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <map>
@@ -464,6 +465,45 @@ extern "C" void qml_loader_destroy(qml_loader_t * l)
 }
 
 //------------------------------------------------------------
+//Func : qml_image_tmp_lock
+//  in: path; made (out)
+// out: the file, empty and locked; -1 when made is true or on an error (errno)
+//------------------------------------------------------------
+int qml_image_tmp_lock(const char * path, bool * made)
+{
+    *made = false;
+    const std::string tmp = std::string(path) + ".tmp";
+    const int fd = open(tmp.c_str(), O_RDWR | O_CREAT, 0644);       // not O_TRUNC: another writer may be at work in it
+    if (fd < 0)
+        return -1;
+    int r = flock(fd, LOCK_EX | LOCK_NB);
+    if (r != 0 && errno == EWOULDBLOCK)
+    {
+        qml_log(QML_LOG_INFO, "model", "%s: another process is writing it: waiting", path);
+        while ((r = flock(fd, LOCK_EX)) != 0 && errno == EINTR)
+            ;
+    }
+    if (r != 0)                                                     // a file system without locks: one writer is assumed
+        qml_log(QML_LOG_WARN, "model", "%s: no file lock (%s): do not open this model for the first time in two servers at once", path,
+                strerror(errno));
+    struct stat a, b;
+    if (fstat(fd, &a) == 0 && (stat(tmp.c_str(), &b) != 0 || a.st_ino != b.st_ino || a.st_dev != b.st_dev))
+    {
+        close(fd);                                                  // renamed (finished) or unlinked (gave up) by the other writer
+        *made = true;
+        return -1;
+    }
+    if (ftruncate(fd, 0) != 0)
+    {
+        const int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    return fd;
+}
+
+//------------------------------------------------------------
 //Func : qml_weight_image_write
 //  in: path; tensors, n; source, ctx; fingerprint
 // out: QML_OK, QML_ERR_IO, the source's error
@@ -507,7 +547,24 @@ extern "C" qml_status_t qml_weight_image_write(const char * path, const qml_tens
     if (fingerprint)
         memcpy(h.model_fp, fingerprint, QML_FINGERPRINT_SIZE);
     const std::string tmp = std::string(path) + ".tmp";
-    const int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int fd = -1;
+    for (bool made = true; made;)
+    {
+        fd = qml_image_tmp_lock(path, &made);
+        if (!made)
+            break;
+        // another process finished while this one waited: the same header and table = the same image
+        qml_weight_image_header_t h2;
+        std::vector<qml_tensor_desc_t> t2(n);
+        const int f2 = open(path, O_RDONLY);
+        const bool same = f2 >= 0 && pread(f2, &h2, sizeof h2, 0) == QML_CAST(ssize_t, sizeof h2) && !memcmp(&h, &h2, sizeof h) &&
+                          pread(f2, t2.data(), sizeof(qml_tensor_desc_t) * n, sizeof h2) == QML_CAST(ssize_t, sizeof(qml_tensor_desc_t) * n) &&
+                          !memcmp(t2.data(), table.data(), sizeof(qml_tensor_desc_t) * n);
+        if (f2 >= 0)
+            close(f2);
+        if (same)
+            return QML_OK;
+    }
     if (fd < 0)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "image %s: %s", tmp.c_str(), strerror(errno));
     bool ok = pwrite(fd, &h, sizeof h, 0) == QML_CAST(ssize_t, sizeof h) &&
@@ -558,12 +615,12 @@ extern "C" qml_status_t qml_weight_image_write(const char * path, const qml_tens
         }
     }
     ok = ok && ftruncate(fd, QML_CAST(off_t, off)) == 0 && fsync(fd) == 0;
-    close(fd);
-    if (!ok || rename(tmp.c_str(), path) != 0)
-    {
+    ok = ok && rename(tmp.c_str(), path) == 0;
+    if (!ok)
         unlink(tmp.c_str());
+    close(fd);                                                      // last: the lock of qml_image_tmp_lock goes with it
+    if (!ok)
         return sr != QML_OK ? sr : qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "image %s: write failed", path);
-    }
     return QML_OK;
 }
 

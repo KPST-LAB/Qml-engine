@@ -1234,11 +1234,24 @@ void split_push(chat_t * c, const char * p, size_t n, bool final, std::string & 
     // think / channel: the model's two markers (chat spec reasoning rule: "<think>" "</think>", Gemma 4
     // "<|channel>thought" "<channel|>"); harmony: its message markers
     static const char * const harm_m[] = { "<|channel|>", "<|message|>", "<|end|>", "<|start|>", "<|return|>", "<|call|>" };
-    const bool two = c->fam == FAM_THINK || c->fam == FAM_CHANNEL;
+    // messages that name their recipient (Muse Glimmer, qml_chat_by_recipient): to=self is reasoning, the others content
+    static const char * const rcpt_m[] = { "<|start|>", "<|message|>", "<|eom|>", "<|eot|>" };
+    const bool rcpt = c->fam == FAM_THINK && qml_chat_by_recipient(c->r_open.c_str());
+    const bool two = !rcpt && (c->fam == FAM_THINK || c->fam == FAM_CHANNEL);
     const char * const two_m[] = { c->r_open.c_str(), c->r_close.c_str() };
-    const char * const * mk = two ? two_m : harm_m;
-    const size_t n_mk = two ? 2 : 6;
+    const char * const * mk = rcpt ? rcpt_m : two ? two_m : harm_m;
+    const size_t n_mk = rcpt ? 4 : two ? 2 : 6;
     c->sbuf.append(p, n);
+    if (rcpt && c->sstate == SS_CONTENT)
+    {
+        // the start of an answer: inside its first message's head, or (the head was the prefill) in its text
+        const size_t k = std::min<size_t>(4, c->sbuf.size());
+        const bool head = c->sbuf.compare(0, k, " to=", k) == 0;
+        if (head && k < 4 && !final)
+            return;
+        c->sstate = head && k == 4 ? SS_HEADER : SS_FINAL;
+        c->strip_lead = c->sstate == SS_HEADER;
+    }
     auto sink = [&](const std::string & t) {
         if (t.empty())
             return;
@@ -1288,6 +1301,15 @@ void split_push(chat_t * c, const char * p, size_t n, bool final, std::string & 
                 c->sstate = SS_CONTENT;
                 c->strip_lead = true;
             }
+            continue;
+        }
+        if (rcpt)
+        {
+            if (mi == 1)
+                c->sstate = c->hdr.size() >= 7 && c->hdr.compare(c->hdr.size() - 7, 7, "to=self") == 0 ? SS_REASON : SS_FINAL;
+            else
+                c->sstate = mi == 0 ? SS_HEADER : SS_BETWEEN;
+            c->hdr.clear();
             continue;
         }
         switch (mi)
@@ -2094,7 +2116,8 @@ bool collab_step(chat_t * c, const qml_result_t * res, const std::string & text)
 //------------------------------------------------------------
 //Func : think_off
 //an answer without reasoning on a reasoning template: the rest of the empty block "<think>\n\n</think>\n\n"
-//as the request's prefill, so the answer (and its grammar) starts at once
+//(or the format's own head of such an answer: qml_template_think_off) as the request's prefill, so the answer (and its
+//grammar) starts at once
 //  in: s; c — chat (no_think); q — request (prefill, grammar_trigger)
 // out: none
 //------------------------------------------------------------
@@ -2115,6 +2138,14 @@ void think_off(qml_server * s, chat_t * c, qml_request_t & q)
     }
     if (!c->no_think)
         return;
+    const std::string head = qml_engine_think_off(s->e);
+    if (c->tools_parse && head.find(c->r_open) == std::string::npos && head.find(c->r_close) == std::string::npos)
+    {
+        // no empty block but the head of an answer to the user (Muse Glimmer " to=user<|message|>"): the model names a call's
+        // tool in that place, so with tools the answer keeps its own head, and its reasoning
+        c->no_think = false;
+        return;
+    }
     q.prefill = qml_engine_think_off(s->e);
     c->trigger.clear();
     q.grammar_trigger = nullptr;

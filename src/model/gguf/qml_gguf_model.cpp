@@ -938,17 +938,31 @@ qml_status_t muse_glimmer_tensors(qml_gguf_model_t * g, const std::string & a, c
     memcpy(hd.magic, "QMLMUSE2", 8);
     hd.src_size = QML_CAST(uint64_t, st.st_size), hd.src_mtime = QML_CAST(uint64_t, st.st_mtime), hd.bytes = off;
     hd.out_mul = out_mul, hd.eps = h.norm_eps;
-    int fd = open(side.c_str(), O_RDONLY);
-    struct stat ss;
-    bool ok = fd >= 0 && pread(fd, &have, sizeof have, 0) == QML_CAST(ssize_t, sizeof have) && !memcmp(&have, &hd, sizeof hd) &&
-              fstat(fd, &ss) == 0 && QML_CAST(uint64_t, ss.st_size) >= off;
-    if (!ok)
-    {
+    int fd = -1;
+    auto usable = [&]() {                                              // opens the side file; false (and closed) unless it is this source's
+        struct stat ss;
+        fd = open(side.c_str(), O_RDONLY);
+        if (fd >= 0 && pread(fd, &have, sizeof have, 0) == QML_CAST(ssize_t, sizeof have) && !memcmp(&have, &hd, sizeof hd) &&
+            fstat(fd, &ss) == 0 && QML_CAST(uint64_t, ss.st_size) >= off)
+            return true;
         if (fd >= 0)
             close(fd);
+        fd = -1;
+        return false;
+    };
+    bool ok = usable();
+    if (!ok)
+    {
         mkdir(side_dir.c_str(), 0755);
+        for (bool made = true; made && !ok;)                           // one writer at a time (qml_image_tmp_lock)
+        {
+            fd = qml_image_tmp_lock(side.c_str(), &made);
+            ok = made && usable();
+        }
+    }
+    if (!ok)
+    {
         const std::string tmp = side + ".tmp";
-        fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
         if (fd < 0)
             return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "muse-glimmer side file %s: %s", tmp.c_str(), strerror(errno));
         bool w = ftruncate(fd, QML_CAST(off_t, off)) == 0;
@@ -1008,12 +1022,12 @@ qml_status_t muse_glimmer_tensors(qml_gguf_model_t * g, const std::string & a, c
             w = w && wr(buf.data(), pt.bytes, pt.off);
         }
         w = w && wr(QML_PTR_CAST(const uint8_t *, rms.data()), V * 4, rms_at) && wr(QML_PTR_CAST(const uint8_t *, &hd), sizeof hd, 0) && fsync(fd) == 0;
-        close(fd);
-        if (!w || rename(tmp.c_str(), side.c_str()) != 0)
-        {
+        w = w && rename(tmp.c_str(), side.c_str()) == 0;
+        if (!w)
             unlink(tmp.c_str());
+        close(fd);                                                     // last: the lock of qml_image_tmp_lock goes with it
+        if (!w)
             return qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "muse-glimmer side file %s: write failed", side.c_str());
-        }
         qml_log(QML_LOG_INFO, "gguf", "muse-glimmer: side file %s written (%.2f GB)", side.c_str(), QML_CAST(double, off) / 1e9);
         fd = open(side.c_str(), O_RDONLY);
         if (fd < 0)

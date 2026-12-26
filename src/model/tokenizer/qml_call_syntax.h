@@ -44,6 +44,7 @@ struct qml_call_syntax
     std::string arg_start;      // before an argument name ("<parameter=")
     std::string arg_mid;        // between an argument name and its value (">\n")
     std::string arg_end;        // after a value ("\n</parameter>")
+    bool        arg_exact = false;     // no white space stands between the markers and a value: the value's own is kept
     bool        multi = false;  // the template writes several calls in one message
     std::string why;            // NONE: why no syntax was found
 };
@@ -57,6 +58,13 @@ typedef struct qml_call_syntax qml_call_syntax_t;
 typedef std::function<bool(const std::string & messages, const std::string & tools, std::string * out)> qml_call_render_fn;
 
 //------------------------------------------------------------
+//Type : qml_call_value_fn — a value written between markers as JSON (by the tool's schema)
+//  in: name — function; key — argument; text — the value as written; out (in/out) — JSON appended
+// out: none
+//------------------------------------------------------------
+typedef std::function<void(const std::string & name, const std::string & key, const std::string & text, std::string & out)> qml_call_value_fn;
+
+//------------------------------------------------------------
 //Func : qml_call_syntax_find
 //  in: render — the template; out (out)
 // out: true when a syntax was found and read its probe renders back (out->mode != NONE)
@@ -68,10 +76,11 @@ bool qml_call_syntax_find(const qml_call_render_fn & render, qml_call_syntax_t *
 //the calls in an answer
 //  in: s — syntax; text — the answer (reasoning removed); content (out) — the text outside calls (trimmed);
 //      calls (out) — (name, arguments as JSON object text)
+//  in: value — reads a value between markers (empty = JSON when it reads as JSON, else text)
 // out: number of calls
 //------------------------------------------------------------
 QML_API size_t qml_call_syntax_parse(const qml_call_syntax_t & s, const std::string & text, std::string * content,
-                             std::vector<std::pair<std::string, std::string>> * calls);
+                             std::vector<std::pair<std::string, std::string>> * calls, const qml_call_value_fn & value = nullptr);
 
 //------------------------------------------------------------
 //Func : qml_call_syntax_json

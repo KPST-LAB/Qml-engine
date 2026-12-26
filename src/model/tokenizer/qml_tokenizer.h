@@ -534,8 +534,9 @@ QML_API int qml_template_think_open(const qml_tokenizer_t * t, int think);
 // out: the text that follows the generation prompt for an answer without reasoning: the rest of the empty
 //      block "<think>\n\n</think>\n\n" (what a reasoning template renders with enable_thinking false); the
 //      whole block when the generation prompt does not open one (built-in families too). The caller decides
-//      whether the template reasons at all (its text has "</think>"). "" for a model without a template whose
-//      format has other markers (Mistral 5: no answer without reasoning)
+//      whether the template reasons at all (its text has "</think>"). A format with other markers: the head of its
+//      answer without reasoning (Muse Glimmer " to=user<|message|>", which also rules out a tool call), or "" when it
+//      has none (Mistral 5: no answer without reasoning)
 //------------------------------------------------------------
 QML_API const char * qml_template_think_off(const qml_tokenizer_t * t);
 
@@ -581,6 +582,15 @@ QML_EXTERN_C_END
 // out: QML_OK, QML_ERR_INVALID_ARG
 //------------------------------------------------------------
 QML_API qml_status_t qml_chat_tools_user_prefix(const qml_tokenizer_t * t, const char * tools_json, std::string & out);
+
+//------------------------------------------------------------
+//Func : qml_chat_by_recipient
+//an answer made of messages that each name their recipient (Muse Glimmer: " to=self<|message|>REASONING<|eom|><|start|>
+//assistant to=user<|message|>ANSWER<|eot|>"; to=commentary text before calls, to=TOOL one call)
+//  in: open — the reasoning open marker of the chat format
+// out: true when that marker is such a message head (" to=...<|message|>")
+//------------------------------------------------------------
+QML_API bool qml_chat_by_recipient(const char * open);
 
 //------------------------------------------------------------
 //Func : qml_chat_answer_split

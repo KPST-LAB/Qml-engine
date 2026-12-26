@@ -530,6 +530,9 @@ typedef struct
     uint32_t think_off;                // 1: a request with thinking off (steering factor steer_alpha_off)
     uint32_t own_rows;                 // rows its request computes in all its passes together (0: this pass's n_tokens): with batch
                                        //    invariance they choose the attention kernel, not the rows a pass has room for
+    uint32_t ignore_eog;               // a sequence drawn on the GPU (qml_runner_prefill_out's tokens_out): 1 = without the
+                                       //    end-of-generation ids (qml_runner_model_t.eog_ids), as qml_runner_seq_t.ignore_eog
+    uint32_t ban;                      // and without the ids qml_runner_seq_t.ban names
 } qml_runner_pass_seq_t;
 
 //------------------------------------------------------------
@@ -601,6 +604,15 @@ QML_API qml_status_t qml_runner_prefill_out(qml_runner_t * d, const int32_t * to
                                  const qml_runner_rows_t * rows, uint32_t n_rows, const qml_runner_hidden_t * hid, uint32_t n_hid,
                                  const float * temperature, const int32_t * top_k, const float * top_p, const float * min_p, const uint64_t * seed,
                                  int32_t * tokens_out);
+
+//------------------------------------------------------------
+//Func : qml_runner_set_while_busy
+//host work for the prefill passes from now on: called once a pass, after its kernels are on the stream and before the wait
+//for its results (the GPU has nearly the whole pass left). It must not call the runner
+//  in: d (NULL: nothing); fn (NULL: none); arg — its argument
+// out: none
+//------------------------------------------------------------
+QML_API void qml_runner_set_while_busy(qml_runner_t * d, void (* fn)(void *), void * arg);
 
 //------------------------------------------------------------
 //Func : qml_runner_set_taps

@@ -2007,10 +2007,30 @@ void jinja_attach(qml_tokenizer * t, const char * tmpl, int32_t bos_id, int32_t 
         p->bos = bos;
         p->eos = eos;
         p->kwargs = base_kwargs(tmpl, -1);
-        const bool found = qml_call_syntax_find([p](const std::string & messages, const std::string & tools, std::string * out) {
+        // messages that name their recipient (Muse Glimmer): the server reads the calls in the messages' texts
+        // (qml_chat_answer_split), so the heads and ends between an assistant's messages are taken out of the renders
+        const qml_chat_reasoning_t * rr = qml_chat_reasoning_of(cs, tmpl);
+        const bool rcpt = rr && qml_chat_by_recipient(rr->open.c_str());
+        std::string refused;
+        const bool found = qml_call_syntax_find([p, rcpt, &refused](const std::string & messages, const std::string & tools, std::string * out) {
             std::string why;
-            return qml_jinja_render(*p, messages, tools, false, out, &why);
+            const bool ok = qml_jinja_render(*p, messages, tools, false, out, &why);
+            if (!ok && refused.empty())
+                refused = why.substr(0, why.find('\n'));
+            static const std::string head = "<|start|>assistant to=", msg = "<|message|>", eom = "<|eom|>";
+            for (size_t b = 0; ok && rcpt && (b = out->find(head, b)) != std::string::npos;)
+            {
+                const size_t e = out->find(msg, b);
+                if (e == std::string::npos)
+                    break;
+                out->erase(b, e + msg.size() - b);
+                if (b >= eom.size() && out->compare(b - eom.size(), eom.size(), eom) == 0)
+                    out->erase(b -= eom.size(), eom.size());
+            }
+            return ok;
         }, &t->call_syntax);
+        if (!found && !refused.empty())
+            t->call_syntax.why += ": " + refused;
         qml_log(QML_LOG_INFO, "tokenizer", "tool call syntax from the template: %s%s", qml_call_syntax_json(t->call_syntax).c_str(),
                 found ? "" : " (not used)");
     }
@@ -3371,17 +3391,21 @@ extern "C" int qml_template_think_open(const qml_tokenizer_t * t, int think)
 //------------------------------------------------------------
 //Func : qml_template_think_off
 //  in: t — tokenizer
-// out: the rest of the empty reasoning block after the generation prompt (templates without enable_thinking); "" for a
-//      model without a template whose format has other markers (Mistral 5 [THINK]: it cannot answer without reasoning)
+// out: the rest of the empty reasoning block after the generation prompt (templates without enable_thinking). A format with
+//      other markers: what its reasoning's close marker writes after the generation prompt (Muse Glimmer
+//      " to=user<|message|>": the head of an answer without reasoning in its template; the empty "<think>" block made it
+//      write "</toolassistant" and then reason all the same); "" when that marker holds no generation prompt (Mistral 5
+//      [/THINK]: it cannot answer without reasoning)
 //------------------------------------------------------------
 extern "C" const char * qml_template_think_off(const qml_tokenizer_t * t)
 {
     static const std::string full = "<think>\n\n</think>\n\n";
-    if (t->tmpl.empty())
+    const qml_chat_reasoning_t * rr = qml_chat_reasoning_of(chat_of(t), t->tmpl.empty() ? nullptr : t->tmpl.c_str());
+    if (rr && rr->style == "think" && rr->open != "<think>")
     {
-        const qml_chat_reasoning_t * rr = qml_chat_reasoning_of(chat_of(t), nullptr);
-        if (rr && rr->open != "<think>")
-            return "";
+        const std::string gen = derived(chat_of(t)) ? jp(t).gen : std::string();
+        const size_t at = gen.empty() ? std::string::npos : rr->close.find(gen);
+        return at == std::string::npos ? "" : rr->close.c_str() + at + gen.size();
     }
     if (!derived(chat_of(t)))
         return full.c_str();                                    // a built-in family's generation prompt opens no block

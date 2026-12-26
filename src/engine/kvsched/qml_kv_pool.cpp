@@ -834,9 +834,10 @@ static qml_status_t pool_set_used(qml_kv_pool_t * kp, uint32_t slot, uint32_t n_
 //maps chunks until tokens [0, n_tokens) are backed; new chunks get one access call, foreign chunks are zeroed
 //  in: kp, slot
 //  in: n_tokens — tokens needed
-// out: QML_OK, QML_ERR_NO_MEMORY, QML_ERR_INVALID_ARG, QML_ERR_IO
+//  in: early — qml_kv_pool_reserve_early: free chunks only, the used tokens kept
+// out: QML_OK, QML_ERR_NO_MEMORY, QML_ERR_INVALID_ARG, QML_ERR_IO; QML_EMPTY (early, no free chunks)
 //------------------------------------------------------------
-static qml_status_t pool_reserve(qml_kv_pool_t * kp, uint32_t slot, uint32_t n_tokens)
+static qml_status_t pool_reserve(qml_kv_pool_t * kp, uint32_t slot, uint32_t n_tokens, bool early = false)
 {
     std::lock_guard<std::mutex> g(kp->mu);
     if (slot >= kp->slots.size() || !kp->slots[slot].owner)
@@ -845,10 +846,13 @@ static qml_status_t pool_reserve(qml_kv_pool_t * kp, uint32_t slot, uint32_t n_t
         return qml_error_set(QML_ERR_INVALID_ARG, "reserve: %u tokens > max %u", n_tokens, kp->p.max_tokens);
     slot_t & sl = kp->slots[slot];
     const uint32_t used0 = sl.used;
-    sl.used = std::max(sl.used, n_tokens);
+    if (!early)
+        sl.used = std::max(sl.used, n_tokens);
     uint64_t need = (QML_CAST(uint64_t, n_tokens) * kp->stride + kp->chunk - 1) / kp->chunk;
     if (need <= sl.chunks.size())
         return QML_OK;
+    if (early && kp->free_chunks.size() < need - sl.chunks.size())
+        return QML_EMPTY;
     if (kp->free_chunks.size() < need - sl.chunks.size())
     {
         qml_status_t rr = reclaim_locked(kp, slot, (need - sl.chunks.size()));
@@ -1667,6 +1671,16 @@ extern "C" qml_status_t qml_kv_pool_reserve(qml_kv_pool_t * kp, uint32_t slot, u
 {
     const qml_status_t r = pool_reserve(kp, slot, n_tokens);
     return r != QML_OK || !kp ? r : mirrors_run(kp, [&](qml_kv_pool * m) { return pool_reserve(m, slot, n_tokens); });
+}
+
+//------------------------------------------------------------
+//Func : qml_kv_pool_reserve_early
+//(the header's description) on the pool, then on each mirror pool (qml_serve --gpus)
+//------------------------------------------------------------
+extern "C" qml_status_t qml_kv_pool_reserve_early(qml_kv_pool_t * kp, uint32_t slot, uint32_t n_tokens)
+{
+    const qml_status_t r = pool_reserve(kp, slot, n_tokens, true);
+    return r != QML_OK || !kp ? r : mirrors_run(kp, [&](qml_kv_pool * m) { return pool_reserve(m, slot, n_tokens, true); });
 }
 
 //------------------------------------------------------------

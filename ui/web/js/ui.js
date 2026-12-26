@@ -195,6 +195,27 @@ export function md(text, made, open) {
   const lines = (text || '').split('\n');
   let i = 0, para = [];
   const flush = () => { if (para.length) { out.push('<p>' + para.map(l => inline(l, made)).join('<br>') + '</p>'); para = []; } };
+  // in: a line. out: {ind, ord, num, text} of a list item, or null
+  const item = l => {
+    const m = /^(\s*)([-*]|(\d{1,9})\.)\s+(.*)$/.exec(l);
+    return m && { ind: m[1].replace(/\t/g, '    ').length, ord: m[3] !== undefined, num: +m[3], text: m[4] };
+  };
+  // in: none (the item at line i). out: its list: blank lines between items keep one list, deeper items are lists inside
+  // the item above, an indented line goes on with its item, a numbered list starts with its first number
+  const list = () => {
+    const first = item(lines[i]), li = [];
+    while (i < lines.length) {
+      let k = i;
+      while (k < lines.length && !lines[k].trim()) k++;
+      const it = k < lines.length ? item(lines[k]) : null;
+      if (it && li.length && it.ind >= first.ind + 2) { i = k; li[li.length - 1] += list(); }
+      else if (it && it.ord === first.ord && it.ind > first.ind - 2) { i = k + 1; li.push(inline(it.text, made)); }
+      else if (!it && k === i && li.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*(```|\|)/.test(lines[i])) li[li.length - 1] += '<br>' + inline(lines[i++].trim(), made);
+      else break;
+    }
+    const tag = first.ord ? 'ol' : 'ul';
+    return '<' + tag + (first.ord && first.num !== 1 ? ' start="' + first.num + '"' : '') + '>' + li.map(x => '<li>' + x + '</li>').join('') + '</' + tag + '>';
+  };
   while (i < lines.length) {
     const ln = lines[i];
     if (/^```/.test(ln)) {
@@ -207,11 +228,18 @@ export function md(text, made, open) {
       flush();
       out.push('<h3>' + inline(ln.replace(/^#+\s/, ''), made) + '</h3>');
       i++;
-    } else if (/^\s*([-*]|\d+\.)\s+/.test(ln)) {
+    } else if (/^ {0,3}([-*_])( *\1){2,}\s*$/.test(ln)) {
       flush();
-      const ord = /^\s*\d+\./.test(ln), buf = [];
-      for (; i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i]); i++) buf.push('<li>' + inline(lines[i].replace(/^\s*([-*]|\d+\.)\s+/, ''), made) + '</li>');
-      out.push((ord ? '<ol>' : '<ul>') + buf.join('') + (ord ? '</ol>' : '</ul>'));
+      out.push('<hr>');
+      i++;
+    } else if (/^ {0,3}>/.test(ln)) {
+      flush();
+      const buf = [];
+      for (; i < lines.length && /^ {0,3}>/.test(lines[i]); i++) buf.push(inline(lines[i].replace(/^ {0,3}> ?/, ''), made));
+      out.push('<blockquote>' + buf.join('<br>') + '</blockquote>');
+    } else if (item(ln)) {
+      flush();
+      out.push(list());
     } else if (/^\s*\|.*\|\s*$/.test(ln) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
       flush();
       const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => inline(c.trim(), made));

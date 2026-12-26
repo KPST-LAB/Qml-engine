@@ -169,6 +169,15 @@ qml_status_t qml_kv_pool_set_used(qml_kv_pool_t * kp, uint32_t slot, uint32_t n_
 qml_status_t qml_kv_pool_reserve(qml_kv_pool_t * kp, uint32_t slot, uint32_t n_tokens);
 
 //------------------------------------------------------------
+//Func : qml_kv_pool_reserve_early
+//qml_kv_pool_reserve for rows a later pass writes: only out of free chunks (nothing is taken back from other slots), the
+//slot's used tokens as they were. The later reserve call then has nothing left to map
+//  in: kp, slot; n_tokens — tokens to back
+// out: QML_OK; QML_EMPTY (no free chunks for it: nothing done), otherwise as qml_kv_pool_reserve
+//------------------------------------------------------------
+qml_status_t qml_kv_pool_reserve_early(qml_kv_pool_t * kp, uint32_t slot, uint32_t n_tokens);
+
+//------------------------------------------------------------
 //Func : qml_kv_pool_check (bound check)
 //  in: slots, n_kv, n — the batch about to run
 // out: QML_OK, or QML_ERR_MAKE(QML_MOD_KVSCHED, QML_E_INVALID_ARG) naming the first bad slot

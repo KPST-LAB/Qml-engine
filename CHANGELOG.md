@@ -21,10 +21,20 @@
 - **Qwen4-35B-A3B on the B200** (`--batch-invariant off`): 64 users 5,631 -> 5,731 tokens/s, one user 276 -> 279 tokens/s.
 - **Qwen4-35B-A3B on the B200, a new expert kernel:** with the default settings 64 users 5,758 -> 5,891 tokens/s, 32 users
   3,942 -> 4,056, one user 279 -> 291; the answers are the same bits.
+- **Many requests at once:** the GPU waits less between the prompts of requests that start together. Qwen4-35B-A3B on the B200,
+  64 users: all have their first token after 0.432 s instead of 0.444 s; the answers are the same.
+- **Muse Glimmer with `enable_thinking` false** answers at once, without reasoning; before, it reasoned all the same and parts of
+  the reasoning could stand in the answer.
+- **Muse Glimmer calls tools:** one or several in an answer, also streamed; before, the tools of a request were ignored.
+- **Qwen4 with `n` of 2 or more:** every answer comes; before, the second and later ones were empty.
+- **Two servers that open the same model for the first time:** one converts it and the other waits for the result; before, both
+  wrote one file and a server could stop.
 - **Gemma 3 4B** opens with the default settings; before, the engine refused it ("sliding-window ring") on some pass sizes.
 - **Muse Glimmer 1.5 INT4 GGUF with the DFlash-2 drafter:** new kernels multiply the 4-bit weights by up to 16 token rows at
   once, and the drafter now works for up to 4 requests at the same time. H200: one user 60 -> 235 tokens/s, 4 users
   217 -> 418. RTX 4090: one user 164 -> 187, 4 users 160 -> 323. One user gets the same tokens as without the drafter.
+- **Muse Glimmer, Gemma and gpt-oss (sliding-window models):** answers end sooner and several users get more tokens. RTX 4090, Muse
+  Glimmer INT4: each answer 0.13 to 0.26 s sooner, 8 users 217 -> 264 tokens/s; gpt-oss-20b, 8 users about 545 -> 595.
 - **A client that sends the whole conversation:** a short question after an answer that filled the context no longer fails
   with HTTP 400. That answer goes to the archive, so the new answer does not know it.
 - **Copied programs** load the `libqml_*.so` files beside them; before, they looked in the folder of the build.

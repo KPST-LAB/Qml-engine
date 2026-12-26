@@ -214,6 +214,11 @@ struct qml_runner
     // tokens chosen on the GPU (qml_runner_step_tokens): per sequence temperature, top-k, top-p, min-p, position, seed and
     // the chosen id, device and pinned host (made on first use, before that step's graph is captured)
     uint8_t *                    tk_dev = nullptr, * tk_host = nullptr;
+    // the same table for the rows a prefill pass draws (its own: a decode step queued ahead still reads tk_dev), made at
+    // create: a pass on a nearly full GPU has nothing left to allocate
+    uint8_t *                    pf_tk_dev = nullptr, * pf_tk_host = nullptr;
+    void                      (* while_busy)(void *) = nullptr;   // qml_runner_set_while_busy
+    void *                       while_busy_arg = nullptr;
     // step overlap (dec_overlap): the next step of the same sequences (one row on, the tokens this step chose, copied on the
     // device) is queued before this step's ids are read; tables twice (A for even, B for odd queued steps)
     uint8_t *                    tk_host2 = nullptr, * in_host2 = nullptr;
@@ -5392,6 +5397,28 @@ bool st2_plans(qml_runner * d, uint32_t S)
     return ok;
 }
 
+namespace
+{
+//------------------------------------------------------------
+//Func : tk_offsets
+//offsets in the sampling table of max_seqs sequences: temperature, top-k, top-p, min-p, position (4 bytes each), seed (8),
+//ignore_eog (4: bit 0 ignore_eog, bit 1 ban), chosen id (4)
+//  in: S — max_seqs; o (out) [8]
+// out: bytes of the table
+//------------------------------------------------------------
+size_t tk_offsets(uint32_t S, size_t o[8])
+{
+    size_t at = 0;
+    for (int i = 0; i < 8; i++)
+    {
+        at = i == 5 ? (at + 7) / 8 * 8 : at;
+        o[i] = at;
+        at += QML_CAST(size_t, S) * (i == 5 ? 8 : 4);
+    }
+    return at;
+}
+} // namespace
+
 //------------------------------------------------------------
 //Func : qml_runner_create
 //  in: m; max_seqs; out (out)
@@ -5654,6 +5681,9 @@ qml_status_t qml_runner_create(const qml_runner_model_t * m, uint32_t max_seqs, 
     if (ok && m->ban_ids && m->n_ban)
         ok = cudaMalloc(&d->ban_dev, QML_CAST(size_t, m->n_ban) * 4) == cudaSuccess &&
              cudaMemcpy(d->ban_dev, m->ban_ids, QML_CAST(size_t, m->n_ban) * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+    size_t tko[8];
+    const size_t tkb = tk_offsets(S, tko);
+    ok = ok && cudaMalloc(&d->pf_tk_dev, tkb) == cudaSuccess && cudaMallocHost(&d->pf_tk_host, tkb) == cudaSuccess;
     if (ok && m->mtp_layers)
         ok = cudaMalloc(&d->mtp_logits, QML_CAST(size_t, S) * m->n_vocab * 4) == cudaSuccess && cudaMalloc(&d->mtp_ids, QML_CAST(size_t, S) * 4) == cudaSuccess &&
              cudaMallocHost(&d->mtp_host, QML_CAST(size_t, S) * 4) == cudaSuccess && cudaMalloc(&d->mtp_zero, QML_CAST(size_t, S) * 8) == cudaSuccess &&
@@ -5969,55 +5999,60 @@ namespace
 {
 //------------------------------------------------------------
 //Func : rec_reset
-//zeroes a slot's recurrent states (conv and delta net, every recurrent layer): a sequence starting at row 0, whether
-//its first pass is a prefill pass or a one-token step
-//  in: d; slot
+//zeroes the recurrent states of slots (conv and delta net, every recurrent layer): sequences starting at row 0, whether
+//their first pass is a prefill pass or a one-token step. All slots in shared launches: one call a slot took about 0.5 ms of a
+//pass of 17 new sequences with the GPU idle (B200 Qwen4)
+//  in: d; slots (none: nothing)
 // out: false on a CUDA error
 //------------------------------------------------------------
-bool rec_reset(qml_runner * d, uint32_t slot)
+bool rec_reset(qml_runner * d, std::vector<uint32_t> slots)
 {
     const qml_runner_model_t & m = d->m;
-    slot += m.rs_half ? m.rs_half[slot] * m.n_slots : 0u;          // the slot's row in the part it reads (rs_half)
+    if (slots.empty())
+        return true;
+    for (uint32_t & slot : slots)
+        slot += m.rs_half ? m.rs_half[slot] * m.n_slots : 0u;      // the slot's row in the part it reads (rs_half)
     std::vector<void *> zp;
     std::vector<uint64_t> zn;
     // Mistral 5's gated delta product blocks of this runner (--gpus: its layers' states are on its GPU): the conv over q | k | v
     // and the fp32 [Hv][Sv][Sk] states (wide_layer_why's shapes)
-    for (uint32_t l = m.layer_first; l < end_of(m); l++)
-        if (const qml_runner_layer_t & y = d->layers[l]; y.attn_kind == QML_RUNNER_ATTN_GDP && y.mix_kind == QML_RUNNER_MIX_WIDE)
-        {
-            const size_t cb = (QML_CAST(size_t, y.wq.ne1) + y.wk.ne1 + y.wv.ne1) * (y.ssm_conv1d.ne0 - 1) * 4;
-            const size_t sb = QML_CAST(size_t, y.ssm_z.ne1) * (y.wq.ne1 / y.ssm_a.ne0) * 4;
-            zp.push_back(QML_PTR_CAST(uint8_t *, y.conv_state) + slot * cb), zn.push_back(cb);
-            zp.push_back(QML_PTR_CAST(uint8_t *, y.ssm_state) + slot * sb), zn.push_back(sb);
-        }
+    for (uint32_t slot : slots)
+        for (uint32_t l = m.layer_first; l < end_of(m); l++)
+            if (const qml_runner_layer_t & y = d->layers[l]; y.attn_kind == QML_RUNNER_ATTN_GDP && y.mix_kind == QML_RUNNER_MIX_WIDE)
+            {
+                const size_t cb = (QML_CAST(size_t, y.wq.ne1) + y.wk.ne1 + y.wv.ne1) * (y.ssm_conv1d.ne0 - 1) * 4;
+                const size_t sb = QML_CAST(size_t, y.ssm_z.ne1) * (y.wq.ne1 / y.ssm_a.ne0) * 4;
+                zp.push_back(QML_PTR_CAST(uint8_t *, y.conv_state) + slot * cb), zn.push_back(cb);
+                zp.push_back(QML_PTR_CAST(uint8_t *, y.ssm_state) + slot * sb), zn.push_back(sb);
+            }
     if (!m.rec.Hv && zp.empty())
         return true;
     // a slot's rows: the gated delta net's conv (fp32) and bf16 [Hv][S][S] state; Nemotron-H's Mamba2 (mamba_p): the conv over x B C
     // and the fp32 [Hv][P][S] state
     const size_t DI = QML_CAST(size_t, m.rec.Hv) * (m.mamba_p ? m.mamba_p : m.rec.S);
     const size_t cb = (DI + 2ull * m.rec.Hk * m.rec.S) * (m.rec.K - 1) * 4, sb = m.mamba_p ? DI * m.rec.S * 4 : QML_CAST(size_t, m.rec.Hv) * m.rec.S * m.rec.S * 2;
-    // every state of the slot in one launch: a cudaMemsetAsync call per state (61 a sequence) took 5 ms of host time before a
+    // every state in shared launches: a cudaMemsetAsync call per state (61 a sequence) took 5 ms of host time before a
     // prefill pass of 16 new sequences (B200 Qwen4)
-    for (const qml_runner_layer_t & y : d->layers)
-        if (y.rec)
-        {
-            zp.push_back(QML_PTR_CAST(uint8_t *, y.conv_state) + slot * cb), zn.push_back(cb);
-            zp.push_back(QML_PTR_CAST(uint8_t *, y.ssm_state) + slot * sb), zn.push_back(sb);
-        }
+    for (uint32_t slot : slots)
+        for (const qml_runner_layer_t & y : d->layers)
+            if (y.rec)
+            {
+                zp.push_back(QML_PTR_CAST(uint8_t *, y.conv_state) + slot * cb), zn.push_back(cb);
+                zp.push_back(QML_PTR_CAST(uint8_t *, y.ssm_state) + slot * sb), zn.push_back(sb);
+            }
     if (qml_tensor_zero_regions(zp.data(), zn.data(), QML_CAST(uint32_t, zp.size()), d->st) != QML_TENSOR_OK)
         return false;
     // per-layer embedding of kind QML_TENSOR_PLE_NGRAM: the slot's conv history zero, its id history end-of-text ids
     const uint32_t H = m.ple_ngram ? m.ple_ngram - 1 : 0;
-    const std::vector<int32_t> eos(H, m.ple_eos);
-    for (const qml_runner_layer_t & y : d->layers)
-        if (y.ple_hist)
-        {
-            const size_t ch = QML_CAST(size_t, m.mhc_n) * m.n_embd * (y.ple_conv.ne0 - 1) * m.ple_ngram * 4;
-            if (cudaMemsetAsync(QML_PTR_CAST(uint8_t *, y.ple_conv_state) + slot * ch, 0, ch, d->st) != cudaSuccess ||
-                cudaMemcpyAsync(y.ple_hist + QML_CAST(size_t, slot) * H, eos.data(), H * 4, cudaMemcpyHostToDevice, d->st) != cudaSuccess ||
-                cudaStreamSynchronize(d->st) != cudaSuccess)       // eos is a host vector of this call
-                return false;
-        }
+    for (uint32_t slot : slots)
+        for (const qml_runner_layer_t & y : d->layers)
+            if (y.ple_hist)
+            {
+                const size_t ch = QML_CAST(size_t, m.mhc_n) * m.n_embd * (y.ple_conv.ne0 - 1) * m.ple_ngram * 4;
+                if (cudaMemsetAsync(QML_PTR_CAST(uint8_t *, y.ple_conv_state) + slot * ch, 0, ch, d->st) != cudaSuccess ||
+                    (H && cuMemsetD32Async(QML_PTR_CAST(CUdeviceptr, y.ple_hist + QML_CAST(size_t, slot) * H), QML_CAST(uint32_t, m.ple_eos), H, d->st) != CUDA_SUCCESS))
+                    return false;
+            }
     return true;
 }
 } // namespace
@@ -6053,25 +6088,6 @@ uint32_t gkey_of(const qml_runner_t * d, const qml_runner_seq_t * seqs, uint32_t
     if (rows)
         *rows = m.ring ? m.max_rows : QML_CAST(uint32_t, std::min<uint64_t>(QML_CAST(uint64_t, k_step_rows_min) << n, m.max_rows));
     return n_seqs | (sp ? 0x10000u : 0u) | n << 17;
-}
-
-//------------------------------------------------------------
-//Func : tk_offsets
-//offsets in the sampling table of max_seqs sequences: temperature, top-k, top-p, min-p, position (4 bytes each), seed (8),
-//ignore_eog (4: bit 0 ignore_eog, bit 1 ban), chosen id (4)
-//  in: S — max_seqs; o (out) [8]
-// out: bytes of the table
-//------------------------------------------------------------
-size_t tk_offsets(uint32_t S, size_t o[8])
-{
-    size_t at = 0;
-    for (int i = 0; i < 8; i++)
-    {
-        at = i == 5 ? (at + 7) / 8 * 8 : at;
-        o[i] = at;
-        at += QML_CAST(size_t, S) * (i == 5 ? 8 : 4);
-    }
-    return at;
 }
 
 //------------------------------------------------------------
@@ -6154,9 +6170,12 @@ qml_status_t run_step(qml_runner_t * d, const qml_runner_seq_t * seqs_in, uint32
     }
     if (cudaMemcpyAsync(d->in_dev, d->in_host, d->in_bytes, cudaMemcpyHostToDevice, d->st) != cudaSuccess)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "decode step: input copy");
-    for (uint32_t s = 0; s < n_in; s++)                         // a one-token prompt: its slot's recurrent states from zero
-        if (seqs[s].pos == 0 && !rec_reset(d, seqs[s].slot))
-            return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "decode step: state reset");
+    std::vector<uint32_t> fresh;                                // one-token prompts: their slots' recurrent states from zero
+    for (uint32_t s = 0; s < n_in; s++)
+        if (seqs[s].pos == 0)
+            fresh.push_back(seqs[s].slot);
+    if (!rec_reset(d, fresh))
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "decode step: state reset");
     size_t to[8];
     const size_t tk_bytes = tk_offsets(d->max_seqs, to);
     for (uint32_t s = 0; s < V; s++)
@@ -10563,14 +10582,12 @@ qml_status_t qml_runner_prefill_out(qml_runner_t * d, const int32_t * tokens, co
     for (uint32_t i = 0; i < T; i++)
         if (tokens[i] < 0 || QML_CAST(uint32_t, tokens[i]) >= m.n_vocab)
             return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_INVALID_ARG), "prefill pass: token %d at %u", tokens[i], i);
-    // tokens of last rows chosen on the GPU (qml_tensor_sample, the table of qml_runner_step_tokens): no step queued ahead then
+    // tokens of last rows chosen on the GPU (qml_tensor_sample, a table as qml_runner_step_tokens' of its own)
     bool draw = false;
     for (size_t j = 0; !all_rows && j < last.size(); j++)
         draw = draw || on[last_seq[j]];
-    if (draw && (!temperature || !top_k || !top_p || !min_p || !seed || !tk_alloc(d)))
-        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_INVALID_ARG), "prefill pass with sampling: arguments or table");
-    if (draw)
-        drop_ahead(d);
+    if (draw && (!temperature || !top_k || !top_p || !min_p || !seed))
+        return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_INVALID_ARG), "prefill pass with sampling: arguments");
     bool any_hw = false;
     for (uint32_t i = 0; i < n_rows; i++)
     {
@@ -10728,9 +10745,12 @@ qml_status_t qml_runner_prefill_out(qml_runner_t * d, const int32_t * tokens, co
     {
         // recurrent layers (their chunk workspace: pf_ws_grow): a sequence from position 0 starts from zero states (one
         // that continues finds them where its last pass or step left them: the caller checks the position)
+        std::vector<uint32_t> fresh;
         for (uint32_t s = 0; s < n_seqs; s++)
-            if (seqs[s].pos0 == 0 && !rec_reset(d, seqs[s].slot))
-                return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "prefill pass: state reset");
+            if (seqs[s].pos0 == 0)
+                fresh.push_back(seqs[s].slot);
+        if (!rec_reset(d, fresh))
+            return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "prefill pass: state reset");
     }
     // every row's logits (perplexity): the final norm of every row as for hidden rows, then the output projection over groups
     // of at most max_seqs rows (the step buffers' rows)
@@ -10771,6 +10791,10 @@ qml_status_t qml_runner_prefill_out(qml_runner_t * d, const int32_t * tokens, co
     for (uint32_t i = 0; i < n_hid; i++)
         if (cudaMemcpyAsync(hid[i].out, d->pf_x + QML_CAST(size_t, hid[i].row) * m.n_embd, QML_CAST(size_t, hid[i].n) * m.n_embd * 4, cudaMemcpyDeviceToHost, d->st) != cudaSuccess)
             return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "prefill pass: hidden rows copy");
+    const auto busy = [&] {
+        if (d->while_busy)
+            d->while_busy(d->while_busy_arg);
+    };
     if (draw)
     {
         // the last rows' sampling table, their ids to the host; the logits only of the rows the caller draws itself (in order)
@@ -10779,36 +10803,54 @@ qml_status_t qml_runner_prefill_out(qml_runner_t * d, const int32_t * tokens, co
         for (size_t j = 0; j < last.size(); j++)
         {
             const uint32_t s = last_seq[j];
-            (QML_CAST(float *, QML_CAST(void *, d->tk_host + to[0])))[j] = on[s] ? temperature[s] : 0.0f, (QML_CAST(int32_t *, QML_CAST(void *, d->tk_host + to[1])))[j] = on[s] ? top_k[s] : 0;
-            (QML_CAST(float *, QML_CAST(void *, d->tk_host + to[2])))[j] = on[s] ? top_p[s] : 1.0f, (QML_CAST(float *, QML_CAST(void *, d->tk_host + to[3])))[j] = on[s] ? min_p[s] : 0.0f;
-            (QML_CAST(int32_t *, QML_CAST(void *, d->tk_host + to[4])))[j] = QML_CAST(int32_t, seqs[s].pos0 + seqs[s].n_tokens - 1);
-            (QML_CAST(uint64_t *, QML_CAST(void *, d->tk_host + to[5])))[j] = on[s] ? seed[s] : 0;
-            (QML_CAST(int32_t *, QML_CAST(void *, d->tk_host + to[6])))[j] = 0;   // the caller draws ignore_eos rows itself
+            (QML_CAST(float *, QML_CAST(void *, d->pf_tk_host + to[0])))[j] = on[s] ? temperature[s] : 0.0f, (QML_CAST(int32_t *, QML_CAST(void *, d->pf_tk_host + to[1])))[j] = on[s] ? top_k[s] : 0;
+            (QML_CAST(float *, QML_CAST(void *, d->pf_tk_host + to[2])))[j] = on[s] ? top_p[s] : 1.0f, (QML_CAST(float *, QML_CAST(void *, d->pf_tk_host + to[3])))[j] = on[s] ? min_p[s] : 0.0f;
+            (QML_CAST(int32_t *, QML_CAST(void *, d->pf_tk_host + to[4])))[j] = QML_CAST(int32_t, seqs[s].pos0 + seqs[s].n_tokens - 1);
+            (QML_CAST(uint64_t *, QML_CAST(void *, d->pf_tk_host + to[5])))[j] = on[s] ? seed[s] : 0;
+            (QML_CAST(int32_t *, QML_CAST(void *, d->pf_tk_host + to[6])))[j] = on[s] ? (seqs[s].ignore_eog ? 1 : 0) | ban_bits(seqs[s].ban) : 0;
         }
         qml_tensor_sample_t ts{};
         ts.logits = d->logits, ts.logits_rs = m.n_vocab, ts.S = QML_CAST(uint32_t, last.size()), ts.n_vocab = m.n_vocab;
-        ts.temperature = QML_CAST(const float *, QML_CAST(const void *, d->tk_dev + to[0])), ts.top_k = QML_CAST(const int32_t *, QML_CAST(const void *, d->tk_dev + to[1]));
-        ts.top_p = QML_CAST(const float *, QML_CAST(const void *, d->tk_dev + to[2])), ts.min_p = QML_CAST(const float *, QML_CAST(const void *, d->tk_dev + to[3]));
-        ts.pos = QML_CAST(const int32_t *, QML_CAST(const void *, d->tk_dev + to[4])), ts.seed = QML_CAST(const uint64_t *, QML_CAST(const void *, d->tk_dev + to[5])), ts.out = QML_CAST(int32_t *, QML_CAST(void *, d->tk_dev + to[7]));
-        bool ok = cudaMemcpyAsync(d->tk_dev, d->tk_host, to[7], cudaMemcpyHostToDevice, d->st) == cudaSuccess &&
+        ts.temperature = QML_CAST(const float *, QML_CAST(const void *, d->pf_tk_dev + to[0])), ts.top_k = QML_CAST(const int32_t *, QML_CAST(const void *, d->pf_tk_dev + to[1]));
+        ts.top_p = QML_CAST(const float *, QML_CAST(const void *, d->pf_tk_dev + to[2])), ts.min_p = QML_CAST(const float *, QML_CAST(const void *, d->pf_tk_dev + to[3]));
+        ts.pos = QML_CAST(const int32_t *, QML_CAST(const void *, d->pf_tk_dev + to[4])), ts.seed = QML_CAST(const uint64_t *, QML_CAST(const void *, d->pf_tk_dev + to[5])), ts.out = QML_CAST(int32_t *, QML_CAST(void *, d->pf_tk_dev + to[7]));
+        ts.eog_ids = d->eog_dev, ts.n_eog = d->eog_dev ? m.n_eog : 0, ts.ignore_eog = QML_CAST(const int32_t *, QML_CAST(const void *, d->pf_tk_dev + to[6]));
+        ts.ban_ids = d->ban_dev, ts.n_ban = d->ban_dev ? m.n_ban : 0, ts.n_ban_first = d->ban_dev ? m.n_ban_first : 0;
+        ts.n_ban_simplified = d->ban_dev ? m.n_ban_simplified : 0, ts.n_ban_other = d->ban_dev ? m.n_ban_other : 0;
+        bool ok = cudaMemcpyAsync(d->pf_tk_dev, d->pf_tk_host, to[7], cudaMemcpyHostToDevice, d->st) == cudaSuccess &&
                   qml_tensor_sample(&ts, d->st) == QML_TENSOR_OK &&
-                  cudaMemcpyAsync(d->tk_host + to[7], d->tk_dev + to[7], last.size() * 4, cudaMemcpyDeviceToHost, d->st) == cudaSuccess;
+                  cudaMemcpyAsync(d->pf_tk_host + to[7], d->pf_tk_dev + to[7], last.size() * 4, cudaMemcpyDeviceToHost, d->st) == cudaSuccess;
         size_t o = 0;
         for (size_t j = 0; ok && j < last.size(); j++)
             if (!on[last_seq[j]])
                 ok = cudaMemcpyAsync(logits + o++ * m.n_vocab, d->logits + j * m.n_vocab, QML_CAST(size_t, m.n_vocab) * 4, cudaMemcpyDeviceToHost, d->st) ==
                      cudaSuccess;
+        if (ok)
+            busy();
         if (!ok || cudaStreamSynchronize(d->st) != cudaSuccess)
             return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "prefill pass with sampling: %s", cudaGetErrorString(cudaGetLastError()));
         for (size_t j = 0; j < last.size(); j++)
             if (on[last_seq[j]])
-                tokens_out[last_seq[j]] = (QML_CAST(const int32_t *, QML_CAST(const void *, d->tk_host + to[7])))[j];
+                tokens_out[last_seq[j]] = (QML_CAST(const int32_t *, QML_CAST(const void *, d->pf_tk_host + to[7])))[j];
         return QML_OK;
     }
-    if ((!last.empty() && cudaMemcpyAsync(logits, d->logits, last.size() * m.n_vocab * 4, cudaMemcpyDeviceToHost, d->st) != cudaSuccess) ||
-        cudaStreamSynchronize(d->st) != cudaSuccess)
+    const bool copied = last.empty() || cudaMemcpyAsync(logits, d->logits, last.size() * m.n_vocab * 4, cudaMemcpyDeviceToHost, d->st) == cudaSuccess;
+    if (copied)
+        busy();
+    if (!copied || cudaStreamSynchronize(d->st) != cudaSuccess)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "prefill pass: %s", cudaGetErrorString(cudaGetLastError()));
     return QML_OK;
+}
+
+//------------------------------------------------------------
+//Func : qml_runner_set_while_busy
+//  in: d; fn; arg
+// out: none
+//------------------------------------------------------------
+void qml_runner_set_while_busy(qml_runner_t * d, void (* fn)(void *), void * arg)
+{
+    if (d)
+        d->while_busy = fn, d->while_busy_arg = arg;
 }
 
 //------------------------------------------------------------
@@ -11041,7 +11083,7 @@ void qml_runner_destroy(qml_runner_t * d)
     cudaFreeHost(d->in_host);
     qml_runner_step_wait(d);
     stages_free(d);
-    cudaFree(d->tk_dev);
+    cudaFree(d->tk_dev), cudaFree(d->pf_tk_dev), cudaFreeHost(d->pf_tk_host);
     cudaFreeHost(d->tk_host);
     cudaFreeHost(d->tk_host2);
     cudaFreeHost(d->in_host2);

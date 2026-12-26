@@ -2955,13 +2955,36 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("in", simple_function("in", { "item", "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       return in(args.at("item"), args.at("items"));
   }));
-  globals.set("unique", simple_function("unique", { "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+  // QML: the key two items are compared by, as Jinja's unique and sort do: text without its case unless case_sensitive
+  auto case_key = [](const Value & v, bool case_sensitive) -> Value {
+    if (case_sensitive || !v.is_string()) return v;
+    auto s = v.get<std::string>();
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    return Value(s);
+  };
+  // QML: sort (Jinja: value, reverse, case_sensitive; stable), used by Muse Glimmer's list of recipients
+  globals.set("sort", simple_function("sort", { "items", "reverse", "case_sensitive" }, [case_key](const std::shared_ptr<Context> &, Value & args) -> Value {
       auto & items = args.at("items");
       if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      const bool reverse = args.get<bool>("reverse", false), cs = args.get<bool>("case_sensitive", false);
+      std::vector<std::pair<Value, Value>> v;
+      for (size_t i = 0, n = items.size(); i < n; i++) v.emplace_back(case_key(items.at(i), cs), items.at(i));
+      std::stable_sort(v.begin(), v.end(), [reverse](const std::pair<Value, Value> & a, const std::pair<Value, Value> & b) {
+        return reverse ? b.first < a.first : a.first < b.first;
+      });
+      auto result = Value::array();
+      for (auto & x : v) result.push_back(x.second);
+      return result;
+  }));
+  // QML: case_sensitive as Jinja's unique takes it (false when not given)
+  globals.set("unique", simple_function("unique", { "items", "case_sensitive" }, [case_key](const std::shared_ptr<Context> &, Value & args) -> Value {
+      auto & items = args.at("items");
+      if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      const bool cs = args.get<bool>("case_sensitive", false);
       std::unordered_set<Value> seen;
       auto result = Value::array();
       for (size_t i = 0, n = items.size(); i < n; i++) {
-        auto pair = seen.insert(items.at(i));
+        auto pair = seen.insert(case_key(items.at(i), cs));
         if (pair.second) {
           result.push_back(items.at(i));
         }

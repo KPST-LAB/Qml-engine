@@ -1005,7 +1005,11 @@ export async function chatView(engineId, sessionId, agent = '') {
     const files = c.files;
     c.files = []; ta.value = ''; grow(); drawPend();
     const first = !c.session && !c.msgs.length;
-    const am = { role: 'assistant', text: '', think: '', steps: [], seen: new Set(), outputs: [], gate: [], gateRes: {}, calls: [], busy: true };
+    const am = { role: 'assistant', text: '', think: '', steps: [], seen: new Set(), outputs: [], gate: [], gateRes: {}, calls: [], busy: true,
+      t0: Date.now() };                                       // the time runs from the send, the upload of the files included
+    // busy from here on, so that no second question goes out while the files go up (no request id yet: nothing at the engine)
+    const up = new AbortController();
+    c.busy = true; c.ctrl = up; c.reqId = ''; drawSend();
     c.msgs.push({ role: 'user', text, files: files.map(f => ({ name: f.name })) }, am);
     if (first && !c.title) c.title = text.slice(0, 40);
     layout();
@@ -1031,7 +1035,17 @@ export async function chatView(engineId, sessionId, agent = '') {
       body = { ...base(), messages: [{ role: 'user', content: files.length ? parts : text }] };
     } catch (e) {
       am.busy = false; am.error = t('파일 업로드에 실패했습니다: ') + e.message;
+      c.busy = false; c.ctrl = null; drawSend();
       return draw();
+    }
+    if (c.left) return;
+    if (up.signal.aborted) {
+      // the stop button during the upload: the question and its files go back to the text box
+      c.msgs.splice(c.msgs.indexOf(am) - 1, 2);
+      c.busy = false; c.ctrl = null; c.files = files; ta.value = text;
+      if (first) c.title = '';
+      drawSend(); drawPend(); layout(); draw();
+      return grow();
     }
     await run(body, am);
   }
@@ -1184,7 +1198,7 @@ export async function chatView(engineId, sessionId, agent = '') {
   // the page comes back (a phone wakes it): a stream that slept may never end, so an answer in flight whose request
   // the engine has finished is read from the session
   async function onVisible() {
-    if (document.hidden || !c.busy || !c.ctrl || !c.session) return;
+    if (document.hidden || !c.busy || !c.ctrl || !c.reqId || !c.session) return;
     let rq;
     try {
       rq = ((await api('/v1/qml/requests', { engine: c.engine, agent: c.agent })).requests || [])

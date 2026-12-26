@@ -70,7 +70,9 @@ typedef struct
     // the sequence's parameters (temperature, top-k, top-p, min-p, seed), tokens_out [n_seqs] the ids (-1: NaN / +inf logits,
     // -3: deferred to the next step, nothing of the sequence ran: qml_runner_step_tokens). sampling[s] of a one-token decode
     // row without logits (a turn's closing row) puts the row on the decode step as well; only -3 of its id means something.
-    // A pass that is not a decode step on the runner writes the logits instead and sets tokens_out[0] = -2. NULL = logits
+    // A pass that is not a decode step on the runner writes the logits instead and sets tokens_out[0] = -2. NULL = logits.
+    // sampling[s] of a prefill chunk with want_logits 1: its token is drawn on the GPU at the end of the pass (tokens_out[s]
+    // its id, no logits of it written); NULL there: its logits, tokens_out[s] -2
     const qml_sampling_params_t * const * sampling;
     int32_t *                  tokens_out;
     // MTP (qml_exec_create's mtp_tokens): each sequence's proposed next token after tokens_out's (the MTP layer's largest logit;
@@ -86,6 +88,11 @@ typedef struct
     // [n_seqs][N] the proposals the step checks after the sequence's token (-1: none; the step proposes anew), accepted_out
     // [n_seqs][N] the id drawn after proposal j while proposals 0 .. j equal the ids drawn before them, else -1
     uint32_t                   n_drafts;
+    // called on the calling thread while the GPU works on a prefill pass of the batch, before the wait for its results: host
+    // work of the caller that would otherwise run with the GPU idle. May be called more than once (a batch run in parts) or not at all.
+    // It must not call the executor. NULL = none
+    void                    (* while_busy)(void * arg);
+    void *                     while_busy_arg;
 } qml_batch_t;
 
 //------------------------------------------------------------

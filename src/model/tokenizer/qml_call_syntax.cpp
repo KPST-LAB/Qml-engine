@@ -126,17 +126,18 @@ std::string args_of(const qml_json_t & a, bool * string)
 //------------------------------------------------------------
 //Func : arg_value
 //an argument value written between markers: JSON when it reads as JSON (numbers, booleans, objects), else text
-//  in: text
+//  in: text; exact — the white space around a text value belongs to it
 // out: JSON value text
 //------------------------------------------------------------
-std::string arg_value(const std::string & text)
+std::string arg_value(const std::string & text, bool exact)
 {
     const std::string t = trim(text);
     qml_json_t v;
     if (!t.empty() && qml_json_parse(t.data(), t.size(), &v, nullptr) && v.kind != qml_json_t::STR)
         return qml_json_dump(v);
     std::string out;
-    qml_json_escape(out, t.data(), t.size());
+    const std::string & as = exact ? text : t;
+    qml_json_escape(out, as.data(), as.size());
     return out;
 }
 
@@ -373,6 +374,7 @@ bool find_syntax(prober_t & p, qml_call_syntax_t * s)
         sfx = shared;
     s->arg_start = trim(head.substr(head.size() - sfx));
     s->arg_mid = trim(mid);
+    s->arg_exact = !mid.empty() && !betw.empty() && !isspace(QML_CAST(unsigned char, mid.back())) && !isspace(QML_CAST(unsigned char, betw[0]));
     const std::string end_part = betw.substr(0, betw.size() - sfx);
     s->arg_end = trim(end_part.substr(0, common_prefix(end_part, tail)));
     const std::string ne = head.substr(0, head.size() - sfx);
@@ -422,11 +424,11 @@ bool json_call(const qml_call_syntax_t & s, const qml_json_t & v, std::vector<st
 
 //------------------------------------------------------------
 //Func : qml_call_syntax_parse
-//  in: s; text; content (out); calls (out)
+//  in: s; text; content (out); calls (out); value
 // out: number of calls
 //------------------------------------------------------------
 size_t qml_call_syntax_parse(const qml_call_syntax_t & s, const std::string & text, std::string * content,
-                             std::vector<std::pair<std::string, std::string>> * calls)
+                             std::vector<std::pair<std::string, std::string>> * calls, const qml_call_value_fn & value)
 {
     calls->clear();
     content->clear();
@@ -534,7 +536,12 @@ size_t qml_call_syntax_parse(const qml_call_syntax_t & s, const std::string & te
                         const std::string key = trim(text.substr(k + s.arg_start.size(), m - k - s.arg_start.size()));
                         args += args.size() > 1 ? "," : "";
                         qml_json_escape(args, key.data(), key.size());
-                        args += ":" + arg_value(text.substr(m + s.arg_mid.size(), ve - m - s.arg_mid.size()));
+                        args += ":";
+                        const std::string v = text.substr(m + s.arg_mid.size(), ve - m - s.arg_mid.size());
+                        if (value)
+                            value(name, key, s.arg_exact ? v : trim(v), args);
+                        else
+                            args += arg_value(v, s.arg_exact);
                         j = ve + s.arg_end.size();
                     }
                     if (!args.empty())

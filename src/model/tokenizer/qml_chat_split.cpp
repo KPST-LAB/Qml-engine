@@ -349,6 +349,58 @@ size_t qml_chat_split_turns_marks(const char * text, const qml_turn_marks_t * m,
 }
 
 //------------------------------------------------------------
+//Func : qml_chat_by_recipient
+//  in: open — the reasoning open marker of the chat format
+// out: true when it is the head of a message to a recipient (" to=...<|message|>")
+//------------------------------------------------------------
+bool qml_chat_by_recipient(const char * open)
+{
+    static const char m[] = "<|message|>";
+    const size_t n = open ? strlen(open) : 0, k = sizeof m - 1;
+    return n > k + 4 && !strncmp(open, " to=", 4) && !strcmp(open + n - k, m);
+}
+
+//------------------------------------------------------------
+//Func : recipient_split
+//an answer of messages that name their recipient: to=self is reasoning, every other message content (a message to a tool
+//holds the call as the template writes it: the call syntax reads it there)
+//  in: t — answer rendered with control tokens; it starts inside the first message's head, or (a prefilled head) in its text
+//  in: content (out), reasoning (out)
+// out: none
+//------------------------------------------------------------
+static void recipient_split(const std::string & t, std::string & content, std::string & reasoning)
+{
+    static const std::string msg = "<|message|>", start = "<|start|>";
+    size_t at = 0;
+    bool self = false, head = t.compare(0, 4, " to=") == 0;
+    while (at < t.size())
+    {
+        if (head)
+        {
+            const size_t m = t.find(msg, at);
+            if (m == std::string::npos)
+                break;                                        // cut inside a head: no text
+            self = m >= at + 7 && t.compare(m - 7, 7, "to=self") == 0;      // a tool may be named "selfie"
+            at = m + msg.size();
+        }
+        size_t e = t.size();
+        for (const char * end : { "<|eom|>", "<|eot|>", "<|start|>" })
+            e = std::min(e, t.find(end, at));
+        const std::string body = t.substr(at, e - at);
+        if (self)
+            reasoning += e < t.size() ? trim(body.data(), body.size()) : body;
+        else
+            content += body;
+        const size_t s = t.find(start, e);
+        if (s == std::string::npos)
+            break;
+        at = s + start.size();
+        head = true;
+    }
+    content.erase(0, std::min(content.find_first_not_of(" \t\r\n"), content.size()));
+}
+
+//------------------------------------------------------------
 //Func : qml_chat_answer_split
 //harmony: final and commentary without a recipient are content, analysis (and a call's text) reasoning
 //  in: text, n — answer rendered with control tokens
@@ -386,6 +438,8 @@ void qml_chat_answer_split(const char * text, size_t n, std::string & content, s
         }
         return;
     }
+    if (qml_chat_by_recipient(open_m))
+        return recipient_split(t, content, reasoning);
     const size_t ol = strlen(open_m), cl = strlen(close_m);
     const size_t open = t.find(open_m), close = t.find(close_m);
     if (close == std::string::npos)

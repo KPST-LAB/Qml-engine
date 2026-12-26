@@ -540,7 +540,10 @@ void parse_answer(int kind, const std::string & raw, bool tools, std::string & c
         return;
     std::string rest;
     std::vector<std::pair<std::string, std::string>> found;
-    if (qml_call_syntax_parse(*syn, content, &rest, &found))
+    const auto value = [&defs](const std::string & name, const std::string & key, const std::string & text, std::string & out) {
+        param_value(defs, name, key, text, out);
+    };
+    if (qml_call_syntax_parse(*syn, content, &rest, &found, value))
     {
         content = rest;
         calls.swap(found);

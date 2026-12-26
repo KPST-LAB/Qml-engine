@@ -6299,8 +6299,12 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
                 ok = false;                                    // a single row of the decode rows that draws nothing and is no
                                                                // closing row has no sampling for the GPU draw: the host draws
                                                                // (it crashed qml_exec_forward, tool round with images)
-            any = any || dec || close;
-            gsp.push_back(dec || close ? &sp : nullptr);
+            // the first token of an answer, temperature 0: drawn at the end of the prefill pass (a pass of 17 prompts of 483
+            // tokens: 16.9 MB of logits and the host draws took 2.4 ms before the next step, B200 Qwen4). A sampled first token
+            // stays with the request's own sampler: its random numbers are another sequence than the GPU draw's
+            const bool first = seqs[k].is_prefill && seqs[k].want_logits == 1 && !(sp.temperature > 0.0f) && gpu_draw_allowed(e, q);
+            any = any || dec || close || first;
+            gsp.push_back(dec || close || first ? &sp : nullptr);
         }
         if (ok && any)
         {
@@ -6333,6 +6337,30 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
             }
         }
     }
+    // the slots of the prompts that wait for the next pass get their device memory while the GPU works on this one (a new
+    // slot's cuMemSetAccess takes about 95 us: 1.6 ms before a pass of 17 new sequences, B200)
+    struct early_t
+    {
+        qml_engine *                               e;
+        std::vector<std::pair<uint32_t, uint32_t>> want;       // slot, tokens
+    } early{ e, {} };
+    size_t ahead_n = 0;
+    for (const req_t * q : running)
+        if (ahead_n < full && !q->prefilled && !q->cancel.load() && !q->paused.load())
+        {
+            const size_t at = QML_CAST(size_t, std::find(in_batch.begin(), in_batch.end(), q) - in_batch.begin());
+            const size_t fed = q->n_fed + (at < in_batch.size() ? seqs[at].n_tokens : 0u), n = std::min<size_t>(q->pending.size() - fed, full);
+            if (n)
+                early.want.emplace_back(QML_CAST(uint32_t, q->slot), QML_CAST(uint32_t, e->slots[QML_CAST(size_t, q->slot)].n_kv + (fed - q->n_fed) + n)), ahead_n += n;
+        }
+    if (!early.want.empty())
+        b.while_busy_arg = &early, b.while_busy = [](void * arg) {
+            early_t * a = QML_CAST(early_t *, arg);
+            for (const auto & w : a->want)
+                if (qml_kv_pool_reserve_early(a->e->pool, w.first, w.second) != QML_OK)
+                    break;                                     // the pass itself reserves them, and reports what is wrong
+            a->want.clear();
+        };
     const int64_t t0 = now_us();
     qml_status_t r = qml_exec_forward(e->x, &b, e->logits.p);
     // per sequence: an id chosen on the GPU (or -1 / -3), or -2: its logits in e->logits (host draw)

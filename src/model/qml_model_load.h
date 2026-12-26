@@ -263,9 +263,22 @@ typedef struct
 } qml_weight_image_t;
 
 //------------------------------------------------------------
+//Func : qml_image_tmp_lock
+//opens path + ".tmp" for one writer: two servers that open the same model for the first time make the same file, and both
+//wrote (and truncated) one temporary file before. The writer holds a file lock (flock) until it closes the file, so it must
+//rename or unlink the file BEFORE the close. A second writer waits here; the lock of a process that ended is gone, and what
+//it left is emptied
+//  in: path — the file to be made
+//  in: made (out) — true when another writer finished or gave up while this one waited: look at path again; nothing is open
+// out: the file, empty and locked; -1 when made is true or on an error (errno)
+//------------------------------------------------------------
+int qml_image_tmp_lock(const char * path, bool * made);
+
+//------------------------------------------------------------
 //Func : qml_weight_image_write
 //a weight image of any model kind: header, the tensor table, then the tensors in load order (model-level first, then layer by
-//layer; each layer from a QML_WEIGHT_IMAGE_ALIGN boundary, tensors 256-byte aligned), written to path.tmp and renamed.
+//layer; each layer from a QML_WEIGHT_IMAGE_ALIGN boundary, tensors 256-byte aligned), written to path.tmp and renamed (one
+//writer at a time; an equal image that another process finished meanwhile is taken as it is: qml_image_tmp_lock).
 //The table's file offsets are the image's (the given ones are not used); the bytes come from source as the model kind lays
 //them out (dtype, shape and layer of each descriptor)
 //  in: path; tensors, n — the table; source, ctx; fingerprint — QML_FINGERPRINT_SIZE bytes for the header's model_fp, or NULL
