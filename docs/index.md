@@ -20,6 +20,19 @@ its own GPU kernels.
 [API reference (OpenAPI)](qml-openapi.yaml) ·
 [Changelog](https://github.com/KPST-LAB/Qml-engine/blob/main/CHANGELOG.md)
 
+## Recent updates
+
+| Date | Update |
+|---|---|
+| 2026-12-26 | **Qwen4-35B-A3B on the B200:** a new expert kernel; 64 users 5,758 -> 5,891 tok/s, one user 279 -> 291 tok/s, the same answers |
+| 2026-12-26 | **Muse Glimmer 1.5 30B:** the DFlash-2 drafter for up to 4 requests at once (H200, one user 60 -> 235 tok/s; RTX 4090 164 -> 187 tok/s); tool calls |
+| 2026-12-26 | **Qwen4-35B-A3B UD-IQ4_XS on the RTX 4090:** the whole model in 24 GB; one user 185 tok/s, 272 tok/s with multi-token prediction |
+| 2026-12-25 | **Database interface** (`--interface db`): questions from SQL, beside the HTTP API ([db-interface.md](manual/db-interface.md)) |
+| 2026-12-23 | **Long answers:** an answer that reaches the end of the context goes on instead of being cut ([memory.md](manual/memory.md) section 4.2) |
+| 2026-12-22 | **New models:** Nemotron-Labs Cascade-3 30B-A3B; multi-token prediction for Mistral 5 Flash Preview 422B (2 x B200, one user 7.85 -> 5.39 ms a token) |
+
+All changes: [CHANGELOG.md](https://github.com/KPST-LAB/Qml-engine/blob/main/CHANGELOG.md)
+
 ## What it does
 
 | Property | What the engine does |
@@ -59,27 +72,27 @@ The engine is a set of shared libraries in layers, with one device library per G
 One build per GPU generation (`QML_SM`): 86, 87, 89, 90, 100 or 110. One user = time per generated token; the
 conditions of every row are in [devices.md](manual/devices.md) section 5.
 
-| Device | Model | 1 user | Concurrent |
-|---|---|---|---|
-| 2 x B200 | Amazon Ergo 1.1T (experts mostly in host memory) | 23.7-23.9 ms (42 tok/s) | 4, different prompts: 42-45 tok/s |
-| 2 x B200 | Amazon Ergo 1.1T, dense matrices as Q8_0 (option; answers differ from BF16) | 19.6-20.0 ms (50 tok/s) | 4, different prompts: 47-50 tok/s |
-| B200 | Qwen4-35B-A3B BF16 | 3.54 ms (282 tok/s) | 64: 5,727-5,737 tok/s |
-| 2 x B200 | Mistral 5 Flash Preview 422B, dense matrices as Q8_0 (option), multi-token prediction | 5.37 ms (186 tok/s) | 8: 650 tok/s |
-| 2 x B200 | DeepSeek-V4.1-Flash | 5.63 ms; 3.29-3.53 ms with speculative decoding | |
-| H200 | Qwen4-35B-A3B BF16, multi-token prediction | 2.64 ms (379 tok/s) | 32: 3,630 tok/s |
-| H200 | DeepSeek-V4.1-Flash (GPU, host memory, SSD) | 12.74 ms; 11.1 ms with CPU expert threads | |
-| H200 | Muse Glimmer 1.5 30B, Meta INT4 GGUF; without and with the DFlash-2 drafter | 9.72 ms (103 tok/s); 4.26 ms (235 tok/s) | with the drafter, 4: 418 tok/s |
-| RTX A6000 | Qwen4-35B-A3B Q8_0 | 8.41 ms (119 tok/s) | 8: 313-316 tok/s |
-| RTX 4090 | Qwen4-35B-A3B Q8_0 (38 GB on 24 GB) | 9.00 ms (111 tok/s) | 8: 140.6 tok/s |
-| RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF; with the DFlash-2 drafter | 17.84 ms (56 tok/s); 5.34 ms (187 tok/s) | with the drafter, 4: 323 tok/s |
-| RTX 4090 | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 | 3.77 ms (265 tok/s) | |
-| RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | 31 tok/s English, 38 tok/s Korean | |
-| RTX 4070 Laptop | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 (most experts in host memory) | 38.4-39.4 ms English, 33.3-34.0 ms Korean | |
-| RTX 3080 (16 GB host) | Qwen3-30B-A3B Q4_K_M (experts read from the model file) | 48.4 ms English, 25.7 ms Korean | |
-| RTX 3080 (16 GB host) | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 (experts read from the model file) | 24.8-24.9 ms English, 25.6 ms Korean | |
-| Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | 27.0 ms (37 tok/s) | |
-| Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s |
-| Jetson AGX Thor | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 | 14.4-14.6 ms (69 tok/s) | 8: 122-129 tok/s |
+| Device | Model | 1 user | Concurrent | Measured |
+|---|---|---|---|---|
+| 2 x B200 | Amazon Ergo 1.1T (experts mostly in host memory) | 23.7-23.9 ms (42 tok/s) | 4, different prompts: 42-45 tok/s | 2026-12-18 |
+| 2 x B200 | Amazon Ergo 1.1T, dense matrices as Q8_0 (option; answers differ from BF16) | 19.6-20.0 ms (50 tok/s) | 4, different prompts: 47-50 tok/s | 2026-12-18 |
+| B200 | Qwen4-35B-A3B BF16 | 291 tok/s, the time to the first token included | 32: 4,056 tok/s; 64: 5,891 tok/s | 2026-12-26 |
+| 2 x B200 | Mistral 5 Flash Preview 422B, dense matrices as Q8_0 (option), multi-token prediction | 5.37 ms (186 tok/s) | 8: 650 tok/s | 2026-12-22 |
+| 2 x B200 | DeepSeek-V4.1-Flash | 5.63 ms; 3.29-3.53 ms with speculative decoding | | 2026-12-16 |
+| H200 | Qwen4-35B-A3B BF16, multi-token prediction | 2.64 ms (379 tok/s) | 32: 3,630 tok/s | 1 user 2026-12-16; 32 users 2026-12-09 |
+| H200 | DeepSeek-V4.1-Flash (GPU, host memory, SSD) | 12.74 ms; 11.1 ms with CPU expert threads | | 2026-12-14 |
+| H200 | Muse Glimmer 1.5 30B, Meta INT4 GGUF; without and with the DFlash-2 drafter | 9.72 ms (103 tok/s); 4.26 ms (235 tok/s) | with the drafter, 4: 418 tok/s | 2026-12-26 |
+| RTX A6000 | Qwen4-35B-A3B Q8_0 | 8.41 ms (119 tok/s) | 8: 313-316 tok/s | 2026-12-16 |
+| RTX 4090 | Qwen4-35B-A3B Q8_0 (38 GB on 24 GB) | 9.00 ms (111 tok/s) | 8: 140.6 tok/s | 2026-12-16 |
+| RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF; with the DFlash-2 drafter | 17.84 ms (56 tok/s); 5.34 ms (187 tok/s) | with the drafter, 4: 323 tok/s | 2026-12-21; drafter 2026-12-26 |
+| RTX 4090 | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 | 3.77 ms (265 tok/s) | | 2026-12-22 |
+| RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | 31 tok/s English, 38 tok/s Korean | | 2026-12-16 |
+| RTX 4070 Laptop | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 (most experts in host memory) | 38.4-39.4 ms English, 33.3-34.0 ms Korean | | 2026-12-23 |
+| RTX 3080 (16 GB host) | Qwen3-30B-A3B Q4_K_M (experts read from the model file) | 48.4 ms English, 25.7 ms Korean | | 2026-12-18 |
+| RTX 3080 (16 GB host) | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 (experts read from the model file) | 24.8-24.9 ms English, 25.6 ms Korean | | 2026-12-23 |
+| Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | 27.0 ms (37 tok/s) | | 2026-12-16 |
+| Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s | 2026-12-17 |
+| Jetson AGX Thor | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 | 14.4-14.6 ms (69 tok/s) | 8: 122-129 tok/s | 2026-12-22 |
 
 The full table, with more models and the vLLM numbers on the same devices, is in
 [devices.md](manual/devices.md) section 5.
