@@ -411,7 +411,7 @@ qml_status_t del_owner(qml_meta_backend_t * m, const char * sql, int64_t owner_h
 
 //------------------------------------------------------------
 //Func : mo_session_del
-//removes the session's rows from every table (payloads go through sweep)
+//removes the session's rows from every table (payloads go through sweep), its questions by SQL too: their text is conversation
 //  in: m — backend; id — session
 // out: QML_OK, QML_ERR_IO
 //------------------------------------------------------------
@@ -437,7 +437,13 @@ qml_status_t mo_session_del(qml_meta_backend_t * m, const qml_identity_t * id)
     snprintf(tag, sizeof tag, QML_SQL_ARCHIVE_TAG_FMT, QML_CAST(unsigned long long, id->hash));
     stmt_t f(m, QML_SQL_SESSION_DEL_ARCHIVE_FTS);
     bind_text(f, 1, tag);
-    return step_done(m, f, "archive fts delete");
+    if ((r = step_done(m, f, "archive fts delete")) != QML_OK)
+        return r;
+    stmt_t p(m, QML_SQL_SESSION_DEL_REQUEST);
+    bind_text(p, 1, id->tenant_id);
+    bind_text(p, 2, id->user_id);
+    bind_text(p, 3, id->session_id);
+    return step_done(m, p, "request rows of a session");
 }
 
 //------------------------------------------------------------
@@ -1285,6 +1291,152 @@ qml_status_t mo_control_finish(qml_meta_backend_t * m, int64_t cmd_id, int32_t r
     bind_i64(u, 3, now_ms() / 1000);
     bind_i64(u, 4, cmd_id);
     return step_done(m, u, "control finish");
+}
+
+//------------------------------------------------------------
+//Func : mo_request_pending
+//  in: m — backend; node_id, pid — claimer
+// out: QML_OK, QML_EMPTY
+//------------------------------------------------------------
+qml_status_t mo_request_pending(qml_meta_backend_t * m, uint64_t node_id, int32_t pid)
+{
+    stmt_t p(m, QML_SQL_REQUEST_NEXT);
+    bind_i64(p, 1, i64(node_id));
+    bind_i64(p, 2, pid);
+    bind_i64(p, 3, 1);
+    return step(p) == DB_ROW ? QML_OK : QML_EMPTY;
+}
+
+//------------------------------------------------------------
+//Func : mo_request_claim
+//the oldest PENDING questions become CLAIMED, target_pid = the claimer (mo_request_recover); a command whose question was
+//removed before it was taken ends here
+//  in: m — backend; node_id, pid — claimer; max; rows, text, n (out) — the questions, their texts malloc'd (also on an error)
+// out: QML_OK, QML_ERR_IO, QML_ERR_NO_MEMORY
+//------------------------------------------------------------
+qml_status_t mo_request_claim(qml_meta_backend_t * m, uint64_t node_id, int32_t pid, size_t max, qml_request_row_t * rows, char ** text, size_t * n)
+{
+    std::vector<int64_t> ids;
+    {
+        stmt_t p(m, QML_SQL_REQUEST_NEXT);
+        bind_i64(p, 1, i64(node_id));
+        bind_i64(p, 2, pid);
+        bind_i64(p, 3, QML_CAST(int64_t, max));
+        while (step(p) == DB_ROW)
+            ids.push_back(col_i64(p, 0));
+    }
+    for (const int64_t id : ids)
+    {
+        stmt_t p(m, QML_SQL_REQUEST_GET);
+        bind_i64(p, 1, id);
+        if (step(p) != DB_ROW)
+        {
+            const qml_status_t r = mo_control_finish(m, id, QML_ERR_NOT_FOUND);
+            if (r != QML_OK)
+                return r;
+            continue;
+        }
+        qml_request_row_t * o = &rows[*n];
+        memset(o, 0, sizeof *o);
+        o->cmd_id = id;
+        snprintf(o->tenant_id, sizeof o->tenant_id, "%s", col_text(p, 0));
+        snprintf(o->user_id, sizeof o->user_id, "%s", col_text(p, 1));
+        snprintf(o->session_id, sizeof o->session_id, "%s", col_text(p, 2));
+        if (!(text[*n] = strdup(col_text(p, 3))))
+            return QML_ERR_NO_MEMORY;
+        ++*n;
+        o->max_tokens = col_int(p, 4);
+        o->temperature = QML_CAST(float, col_double(p, 5));
+        o->think = QML_CAST(uint8_t, col_int(p, 6));
+        o->rig_off = QML_CAST(uint8_t, col_int(p, 7));
+        o->stream = QML_CAST(uint8_t, col_int(p, 8) != 0);
+        stmt_t u(m, QML_SQL_REQUEST_CLAIM);
+        bind_i64(u, 1, pid);
+        bind_i64(u, 2, id);
+        const qml_status_t r = step_done(m, u, "request claim");
+        if (r != QML_OK)
+            return r;
+    }
+    return QML_OK;
+}
+
+//------------------------------------------------------------
+//Func : mo_request_wanted
+//  in: m — backend; cmd_id
+// out: QML_OK, QML_ERR_NOT_FOUND
+//------------------------------------------------------------
+qml_status_t mo_request_wanted(qml_meta_backend_t * m, int64_t cmd_id)
+{
+    stmt_t p(m, QML_SQL_REQUEST_WANTED);
+    bind_i64(p, 1, cmd_id);
+    return step(p) == DB_DONE ? QML_ERR_NOT_FOUND : QML_OK;   // an error is not "removed"
+}
+
+//------------------------------------------------------------
+//Func : mo_request_put
+//the answer of a question by SQL and its command's end
+//  in: m — backend; row; reply; error
+// out: QML_OK, QML_ERR_IO
+//------------------------------------------------------------
+qml_status_t mo_request_put(qml_meta_backend_t * m, const qml_request_row_t * row, const char * reply, const char * error)
+{
+    stmt_t p(m, QML_SQL_REQUEST_PUT);
+    bind_text(p, 1, row->session_id);
+    bind_text(p, 2, reply);
+    bind_text(p, 3, error);
+    bind_i64(p, 4, row->n_prompt);
+    bind_i64(p, 5, row->n_generated);
+    bind_i64(p, 6, row->n_restored);
+    bind_i64(p, 7, row->n_archived);
+    bind_i64(p, 8, row->n_injected);
+    bind_i64(p, 9, row->cmd_id);
+    const qml_status_t r = step_done(m, p, "request put");
+    return r == QML_OK ? mo_control_finish(m, row->cmd_id, row->result) : r;
+}
+
+//------------------------------------------------------------
+//Func : mo_request_part
+//  in: m — backend; cmd_id, seq, text — a piece of a running answer
+// out: QML_OK, QML_ERR_IO
+//------------------------------------------------------------
+qml_status_t mo_request_part(qml_meta_backend_t * m, int64_t cmd_id, int64_t seq, const char * text)
+{
+    stmt_t p(m, QML_SQL_REQUEST_PART);
+    bind_i64(p, 1, cmd_id);
+    bind_i64(p, 2, seq);
+    bind_text(p, 3, text);
+    return step_done(m, p, "request part");
+}
+
+//------------------------------------------------------------
+//Func : mo_request_recover
+//questions claimed by a process that is gone: FAILED, with the reason in their rows
+//  in: m — backend; pid — this process; first — 1 = also claims under its own number
+// out: QML_OK, QML_ERR_IO
+//------------------------------------------------------------
+qml_status_t mo_request_recover(qml_meta_backend_t * m, int32_t pid, int first)
+{
+    std::vector<int64_t> lost;
+    {
+        stmt_t p(m, QML_SQL_REQUEST_CLAIMED);
+        while (step(p) == DB_ROW)
+        {
+            const int32_t by = col_int(p, 1);
+            if (by == pid ? first != 0 : !pid_alive(by))
+                lost.push_back(col_i64(p, 0));
+        }
+    }
+    for (const int64_t id : lost)
+    {
+        stmt_t u(m, QML_SQL_REQUEST_LOST);
+        bind_i64(u, 1, id);
+        qml_status_t r = step_done(m, u, "request recover");
+        if (r == QML_OK)
+            r = mo_control_finish(m, id, QML_ERR_CANCELLED);
+        if (r != QML_OK)
+            return r;
+    }
+    return QML_OK;
 }
 
 //------------------------------------------------------------

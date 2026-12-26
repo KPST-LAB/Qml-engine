@@ -203,7 +203,7 @@ The request format of `/v1` is described in [api.md](api.md).
 
 | Screen | Who | What it does |
 |---|---|---|
-| **New chat** and the chat list | Everyone | Chat with the engine; attach files; turn tools on or off for a chat |
+| **New chat** and the chat list | Everyone | Chat with the engine; attach files; turn tools on or off for a chat. Under each answer: when it ended, time to first token, tokens, speed and total time. **Characters** (where the image tool offers them, [tools.md](tools.md) section 3): make a person from a name and a look, choose who appears in the next picture; **Draw again** under a made picture |
 | **My files** | Everyone | Attachments and files made by tools |
 | **Scheduled tasks** | Everyone | Questions run at set times; results arrive as notices |
 | **Skills** | Everyone | Skills in the SKILL.md folder format: register, turn on or off, export, delete (section 14) |
@@ -286,7 +286,7 @@ The choice is kept in the browser (`localStorage` key `qc.lang`: `en` or `ko`). 
 |---|---|
 | Accounts: id, role, state, times, password hash; API keys as SHA-256 hashes | `db` (SQLite file with mode 600, or PostgreSQL) |
 | Chats, messages, attachments, made files, knowledge collections, conversation memory | The engine, per account (encrypted per chat when the user picks it and the engine has `--kek-file`) |
-| Schedules, run records, notices, default engine, ids of made files; skills an account turned off (`prefs.skills_off`); the skills a chat started with | `var/users/<user>.json` |
+| Schedules, run records, notices, default engine, ids of made files; skills an account turned off (`prefs.skills_off`); the skills a chat started with; time and speed of a chat's last 1,000 answers (`answers`) | `var/users/<user>.json` |
 | Skills: one row per skill (`ui_skill`) and per version (`ui_skill_version`) | `db` |
 | Skill files, per version | `var/skills/<skill id>/<version>/` |
 | Token and processing-time counts of relayed answers | `var/usage.json` |

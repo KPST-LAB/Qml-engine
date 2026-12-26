@@ -792,10 +792,7 @@ qml_tensor_status_t qml_tensor_conv(const qml_tensor_conv_t * p, const qml_tenso
         return QML_TENSOR_E_ARG;
     for (uint32_t s0 = 0; ob && s0 < n_seqs; s0 += MAXS)
     {
-        uint32_t maxn = 0, rows = 0;
-        for (uint32_t s = s0; s < std::min<uint32_t>(n_seqs, s0 + MAXS); s++)
-            maxn = std::max(maxn, seqs[s].n_tokens), rows += seqs[s].n_tokens;
-        if (maxn <= 1 || rows <= 64 || p->K != 4 || (dil != 1 && dil != 3) || p->ch % 4 || p->x_ts % 4 || p->out_ts % 4 || !p->l2_heads ||
+        if (p->tok_next || p->K != 4 || (dil != 1 && dil != 3) || p->ch % 4 || p->x_ts % 4 || p->out_ts % 4 || !p->l2_heads ||
             QML_PTR_CAST(uintptr_t, p->x) % 16 || QML_PTR_CAST(uintptr_t, p->out) % 16 || QML_PTR_CAST(uintptr_t, p->l2_q) % 16 ||
             QML_PTR_CAST(uintptr_t, p->l2_k) % 16)
             return QML_TENSOR_E_ARG;
@@ -818,7 +815,7 @@ qml_tensor_status_t qml_tensor_conv(const qml_tensor_conv_t * p, const qml_tenso
             rows += tab.len[s];
         }
         tab.seq0 = s0 * p->slot_dev_stride;
-        if (maxn == 1)
+        if (maxn == 1 && !ob)
         {
             const dim3 gs(n, cbk);
 #define QML_CONV_STEP(KC, DC) qml_tensor_launch(conv_step_k<KC, DC>, gs, dim3(CT), 0, st, p->x, p->x_ts, p->w, p->state_in, p->state_out, p->out, \
@@ -839,7 +836,7 @@ qml_tensor_status_t qml_tensor_conv(const qml_tensor_conv_t * p, const qml_tenso
         // outputs first (they read the old history), then the history (in place is safe: each thread reads all, then writes)
         // passes of many rows: 4 channels a thread (a prefill pass's GDN conv 345 -> 161 us); a decode step's few rows (MTP
         // checks) keep a channel a thread (more threads)
-        const bool by4 = rows > 64 && p->K == 4 && (dil == 1 || dil == 3) && p->ch % 4 == 0 && p->x_ts % 4 == 0 && p->out_ts % 4 == 0 &&
+        const bool by4 = (rows > 64 || ob) && p->K == 4 && (dil == 1 || dil == 3) && p->ch % 4 == 0 && p->x_ts % 4 == 0 && p->out_ts % 4 == 0 &&
                          QML_PTR_CAST(uintptr_t, p->x) % 16 == 0 && QML_PTR_CAST(uintptr_t, p->out) % 16 == 0;
         const dim3 g4(n, (p->ch / 4 + CT - 1) / CT, (maxn + TT - 1) / TT);
         const bool l2a = by4 && p->l2_q && p->l2_k && QML_PTR_CAST(uintptr_t, p->l2_q) % 16 == 0 && QML_PTR_CAST(uintptr_t, p->l2_k) % 16 == 0;

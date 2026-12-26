@@ -182,6 +182,18 @@ typedef struct
     qml_status_t (*rig_vec_put)(struct qml_meta_backend * m, int64_t mem_id, const float * vec, uint32_t dim);
     // sessions with a live wrapped DEK (qml_store_ops_t.key_rewrap); *out malloc'd
     qml_status_t (*key_owners)(struct qml_meta_backend * m, uint64_t ** out, size_t * out_n);
+    // questions by SQL as in qml_store_ops_t, inside the caller's transaction; NULL: no such table
+    qml_status_t (*request_claim)(struct qml_meta_backend * m, uint64_t node_id, int32_t pid, size_t max, qml_request_row_t * rows, char ** text, size_t * n);
+    qml_status_t (*request_put)(struct qml_meta_backend * m, const qml_request_row_t * row, const char * reply, const char * error);
+    qml_status_t (*request_pending)(struct qml_meta_backend * m, uint64_t node_id, int32_t pid);    // QML_OK, QML_EMPTY; no transaction
+    qml_status_t (*request_wanted)(struct qml_meta_backend * m, int64_t cmd_id);
+    qml_status_t (*request_recover)(struct qml_meta_backend * m, int32_t pid, int first);
+    // commits from here on wait for the disk (on = 1) or not (0); between transactions only, NULL: nothing to choose
+    qml_status_t (*sync_full)(struct qml_meta_backend * m, int on);
+    // one piece of a running answer (qml_store_ops_t.request_parts), inside the caller's transaction; NULL: no such table
+    qml_status_t (*request_part)(struct qml_meta_backend * m, int64_t cmd_id, int64_t seq, const char * text);
+    // sleeps until a question may have come (qml_store_ops_t.request_wait); no transaction, NULL: it cannot
+    qml_status_t (*request_wait)(struct qml_meta_backend * m, int32_t timeout_ms);
 } qml_meta_ops_t;
 
 //------------------------------------------------------------

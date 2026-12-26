@@ -214,6 +214,7 @@ struct lin_t
 {
     uint8_t * w = nullptr;
     uint8_t * s = nullptr;
+    uint8_t * wr = nullptr;   // the weights row major too (lin_rows: passes of lin_tc_k)
     int N = 0, K = 0;
 };
 struct layer_t
@@ -292,6 +293,8 @@ struct gpu_t
     // experts on tensor cores (passes of up to tcx::TN rows): activation maps, the chosen experts' list, raw gate / up
     // sums of two K parts [2][pairs][2 INTER], down sums [pairs][D]
     CUtensorMap tm_xq, tm_xq3, tm_xq3h;   // tm_xq3h: the act rows at half width (EXPERT_TP backbone)
+    uint8_t * xg = nullptr;   // passes of more pairs than experts: an activation row a pair, in g.pord's order (order_rows_k), xgs its scales
+    float * xgs = nullptr;
     int * tc_ue = nullptr, * tc_np = nullptr, * tc_pp = nullptr, * tc_nu = nullptr;
     float * tc_gu = nullptr, * tc_eo = nullptr;
     unsigned * tpf = nullptr, * tpc = nullptr;   // --tensor-parallel-flag: flags of sites 0 / 1 (added to by the other GPU), own counts
@@ -507,12 +510,12 @@ static CUtensorMap tc_map3(const uint8_t * base, int Kv, int N, int E, long estr
     if (r != CUDA_SUCCESS) { fprintf(stderr, "tc_map3: %d\n", (int)r); exit(1); }
     return m;
 }
-static CUtensorMap tc_map8(const uint8_t * base, int Kv, int rows)
+static CUtensorMap tc_map8(const uint8_t * base, int Kv, int rows, int box_rows = 1)
 {
     CUtensorMap m;
     cuuint64_t dim[2] = {(cuuint64_t)Kv, (cuuint64_t)rows};
     cuuint64_t str[1] = {(cuuint64_t)Kv};
-    cuuint32_t box[2] = {tcx::KC, 1}, es[2] = {1, 1};
+    cuuint32_t box[2] = {tcx::KC, (cuuint32_t)box_rows}, es[2] = {1, 1};
     CUresult r = cuTensorMapEncodeTiled(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, (void *)base, dim, str, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
                                         CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "tc_map8: %d\n", (int)r); exit(1); }
@@ -595,6 +598,8 @@ struct tier_t
 };
 static tier_t TIER;
 static bool USE_PREFETCH = false;
+// (token, expert) pairs of a pass on tensor cores at most (pair_chunks_k's shared memory)
+constexpr int k_tc_pairs = 12288;
 constexpr int TIER_NMAX = 4096;   // route ids of a pass the cache kernel holds (T * TOPE)
 
 // one round of the chosen experts of layer l: round 0 refreshes the hits; up to nspare experts still in RAM (first use
@@ -1330,6 +1335,17 @@ static lin_t lin_cat(lin_t & a, lin_t & b)
     a = b = lin_t();
     return l;
 }
+// rows of a pass from which lin_q runs lin_tc_k
+constexpr int k_lin_tc_rows = 65;
+// l's weights row major beside the tile order, for lin_tc_k (compute capability 10.x, passes of k_lin_tc_rows rows and more): two GPUs
+// (about 3 GB each); one GPU keeps the memory for experts
+static void lin_rows(lin_t & l)
+{
+    if (!qml_dk_has_tcgen05 || !l.w || l.N % tcx::LT_M || l.K % tcx::KC) return;
+    l.wr = (uint8_t *)dalloc((size_t)l.N * l.K);
+    unpack_mma_k<<<(unsigned)(((long)(l.N / 16) * (l.K / 32) * 32 + 255) / 256), 256>>>(l.w, l.wr, l.N, l.K);
+    CK(cudaDeviceSynchronize());
+}
 template <typename T> static T * upt(const std::string & n) { return (T *)up(n); }
 // a bf16 weight [N][K] on the device into lin_bmma_k's tile order (in place: a new buffer, the old one freed)
 static bf16 * to_tiles(bf16 * w, int N, int K)
@@ -1414,6 +1430,7 @@ static void load_layer(int l, layer_t & y, int tp)
         y.sh3 = up_lin_tp(p + "ffn.shared_experts.w3", 2, 1, tp);
     }
     y.sh13 = lin_cat(y.sh1, y.sh3);
+    if (l < NL && tp >= 0) for (lin_t * w : {&y.wqkv, &y.wq_b, &y.wo_a, &y.wo_b, &y.sh13, &y.sh2}) lin_rows(*w);
     if (l < NL && kv_src(l)) {
         y.c_wkv = up_bt(p + "attn.compressor.wkv.weight");
         if (RATIO[l] > 1) y.c_wgate = up_bt(p + "attn.compressor.wgate.weight");
@@ -1423,6 +1440,7 @@ static void load_layer(int l, layer_t & y, int tp)
     }
     if (l < NL && idx_src(l)) {
         y.iwq_b = up_lin(p + "attn.indexer.wq_b");
+        if (tp >= 0) lin_rows(y.iwq_b);
         y.i_wproj = up_bt(p + "attn.indexer.weights_proj.weight");
     }
     // 1 GPU with --expert-store: the backbone experts are in the expert tiers (tier_fill), not loaded here
@@ -1562,6 +1580,7 @@ static void load_layer(int l, layer_t & y, int tp)
     }
     if (l == 1 || l == 14) {
         y.ewkv = up_lin(p + "engram.wkv");
+        if (tp >= 0) lin_rows(y.ewkv);
         y.eng_q = upt<bf16>(p + "engram.q_weight");
         y.eng_k = upt<bf16>(p + "engram.k_weight");
     }
@@ -1696,20 +1715,31 @@ static void alloc_gpu(gpu_t & g, int dev, int rows = 0)   // rows: pass rows the
     g.rpv = F(std::max<size_t>(T * RM_PARTS, AM_PARTS)); g.rpi = I(std::max<size_t>(T * RM_PARTS, AM_PARTS));
     g.acnt = (unsigned *)dalloc(T * 8 * 4);
     CK(cudaMemset(g.acnt, 0, T * 8 * 4));
+    CK(cudaFuncSetAttribute(pair_chunks_k<tcx::TL>, cudaFuncAttributeMaxDynamicSharedMemorySize, 226 * 1024));
+    if (qml_dk_has_tcgen05) CK(cudaFuncSetAttribute(tcx::lin_tc_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 226 * 1024));
     CK(cudaFuncSetAttribute(attn_fused_k, cudaFuncAttributeMaxDynamicSharedMemorySize, AC * 1024));
+    CK(cudaFuncSetAttribute(idx_mma_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)idx_mma_smem()));
     CK(cudaFuncSetAttribute(attn_mma_k<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)attn_mma_smem<64>()));
     CK(cudaFuncSetAttribute(attn_mma_k<64, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)attn_mma_smem<64, 16>()));
     CK(cudaFuncSetAttribute(attn_mma_k<32>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)attn_mma_smem<32>()));
     CK(cudaMemset(g.hcc, 0, T * 4));
     if (TP || (STORE && USE_TC_EXP && qml_dk_has_tcgen05 && T * TOPE > NE)) {
         // TP: passes of up to TN rows, two K parts of gate / up; the store (one GPU): passes of more pairs than experts, the
-        // pairs of an expert in chunks of up to TN (np / TN + NE chunks at most), one K part
-        const int np = TP ? tcx::TN * TOPE : (int)(T * TOPE), nch = TP ? np : np / tcx::TN + NE + 1;
-        g.tc_ue = I(nch); g.tc_np = I(nch); g.tc_pp = I((size_t)nch * tcx::TN); g.tc_nu = I(1);
-        g.tc_gu = F((size_t)(TP ? 2 : 1) * np * 2 * INTER); g.tc_eo = F((size_t)np * D);
+        // pairs of an expert in chunks of up to TL (np / TL + NE chunks at most), one K part
+        // TP with the experts split by width: also the store's kind of pass, at half width
+        const bool longp = !TP || (EXPERT_TP && (long)T * TOPE > NE);
+        const int ns = TP ? tcx::TN * TOPE : 0, nl = longp ? (int)(T * TOPE) : 0, np = std::max(ns, nl);
+        const int nch = std::max(ns, longp ? nl / tcx::TL + NE + 1 : 0);
+        g.tc_ue = I(nch); g.tc_np = I(nch); g.tc_pp = I(std::max(nch, ns * tcx::TN)); g.tc_nu = I(1);
+        if (nl) g.xg = (uint8_t *)dalloc((size_t)nl * D), g.xgs = F((size_t)nl * D / 32);
+        g.tc_gu = F(std::max((size_t)2 * ns * 2 * INTER, (size_t)nl * 2 * (TP ? INTER / 2 : INTER))); g.tc_eo = F((size_t)np * D);
         g.tm_xq = tc_map8(g.xq, D, (int)T);
         g.tm_xq3 = tc_map8(g.xq3, INTER, (int)(T * TOPE));
         g.tm_xq3h = tc_map8(g.xq3, INTER / 2, (int)(T * TOPE));
+        CK(cudaFuncSetAttribute(tcx::exp_tc_k<1, 0, tcx::TL>, cudaFuncAttributeMaxDynamicSharedMemorySize, tcx::tc_smem(D, 0, tcx::TL)));
+        CK(cudaFuncSetAttribute(tcx::exp_tc_k<1, 1, tcx::TL>, cudaFuncAttributeMaxDynamicSharedMemorySize, tcx::tc_smem(D, 1, tcx::TL)));
+        CK(cudaFuncSetAttribute(tcx::exp_tc_k<0, 0, tcx::TL>, cudaFuncAttributeMaxDynamicSharedMemorySize, tcx::tc_smem(INTER, 0, tcx::TL)));
+        CK(cudaFuncSetAttribute(tcx::exp_tc_k<0, 1, tcx::TL>, cudaFuncAttributeMaxDynamicSharedMemorySize, tcx::tc_smem(INTER, 1, tcx::TL)));
         CK(cudaFuncSetAttribute(tcx::exp_tc_k<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, tcx::tc_smem(D)));
         CK(cudaFuncSetAttribute(tcx::exp_tc_k<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, tcx::tc_smem(INTER)));
         CK(cudaFuncSetAttribute(tcx::exp_tc_k<1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, tcx::tc_smem(D, 1)));
@@ -1833,6 +1863,15 @@ static void lin_q(gpu_t & g, const uint8_t * xq, const float * xs, int ldxq, int
 {
     int k = K ? K : w.K;
     if (w.N % 16 || (gn > 0 && gn % 16)) { fprintf(stderr, "lin_q: N %d / group %d not a multiple of 16\n", w.N, gn); exit(1); }
+    if (w.wr && k == w.K && T >= k_lin_tc_rows) {
+        // one block an SM: up to 5 stages; more blocks than SMs: two fit an SM
+        static const int sms = [] { int v = 0, d = 0; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d)); return v; }();
+        const dim3 gr(w.N / tcx::LT_M, nb(T, tcx::LT_M));
+        const int sf = k / tcx::KC * 1024 + 256, nst = std::min(5, (((int)(gr.x * gr.y) <= sms ? 226 * 1024 : 113 * 1024) - sf) / tcx::LT_ST);
+        kl(tcx::lin_tc_k, gr, tcx::LT_WARPS * 32, tcx::lt_smem(k, nst), g.st, tc_map8(w.wr, k, w.N, tcx::LT_M), tc_map8(xq, ldxq, T, tcx::LT_M),
+           (const uint8_t *)w.s, xs, ldxq / 32, T, k, gn, nst, yb, yf, ldy);
+        return;
+    }
     // tensor cores, K split by lin_mma_ks
     int ks = lin_mma_ks(w.N, k, USE_KS_OLD ? 2400 : 1600), tiles = w.N / 16;
     auto go = [&](auto kern, int wpb) {
@@ -1855,6 +1894,12 @@ static void actq(gpu_t & g, const bf16 * x, int ldx, int T, int K)
 {
     kl(act_qw_k, nb((long)T * K / 32, 8), 256, 0, g.st, x, ldx, T, K, g.xq, g.xs);
 }
+// the highest position of the pass being enqueued + 1; 0: a pass captured into a graph (launched again at other positions)
+static int PASS_END = 0;
+// the slot of a pass whose rows are all of one sequence (PASS_END set), else -1
+static int PASS_SLOT = -1;
+// rows of a pass from which the kernels that take several rows a block run (hc_fn_rows_k, hc_site_rows_k, idx_mma_k, 32 heads in attn_mma_k)
+constexpr int k_many_rows = 16;
 template <typename XT, typename WT>
 static void lin_f(gpu_t & g, const XT * x, int ldx, int T, int K, const WT * W, int N, float * yf, bf16 * yb, int ldy)
 {
@@ -1933,7 +1978,8 @@ static void mix_side(gpu_t & g, int T, const layer_t & y, int site, float * pre,
     CK(cudaStreamWaitEvent(g.st3, g.evmf, 0));
     gpu_t h = g;
     h.st = g.st3;
-    if (fn_side) kl(hc_fn_k, dim3(HC_NC, T), 512, 0, h.st, (const bf16 *)g.h, D, (const float *)y.hc_fn[site], g.hcp);
+    if (fn_side && T >= k_many_rows) kl(hc_fn_rows_k, dim3(HC_NC, nb(T, HF_R)), 512, 0, h.st, (const bf16 *)g.h, D, T, (const float *)y.hc_fn[site], g.hcp);
+    else if (fn_side) kl(hc_fn_k, dim3(HC_NC, T), 512, 0, h.st, (const bf16 *)g.h, D, (const float *)y.hc_fn[site], g.hcp);
     kl(hc_mix_k, T, 32, 0, h.st, (const float *)g.hcp, 4 * D, (const float *)y.hc_scale[site], (const float *)y.hc_base[site], 1e-20f,
        1e-6f, 20, pre, post, comb);
     CK(cudaEventRecord(g.evmj, g.st3));
@@ -2010,7 +2056,13 @@ static void attention(gpu_t & g, int l, int T, rows_t R)
             kl(qdq_k, nb((long)T * IH * IHD / 32, 128), 128, 0, g.st, g.iq, IH * IHD, T, IH * IHD, 1);
             if (!comp_side) idx_w(g);
             int ncol = src.maxc;
-            kl(idx_score_k, dim3(nb(ncol, 8), T), 256, 0, g.st, g.iq, g.iw, src.ikc, src.kslot, R, ratio, ncol, g.score);
+            // cand_k reads whole blocks of 8 columns: past the last such block of a row's columns nothing is read
+            const int nc8 = PASS_END ? std::max(1u, std::min(nb(ncol, 8), nb(PASS_END / ratio, 8))) : nb(ncol, 8);
+            if (PASS_SLOT >= 0 && T >= k_many_rows)
+                kl(idx_mma_k, dim3(nb((long)nc8 * 8, IS_K), nb(T, IS_R)), 256, idx_mma_smem(), g.st, (const bf16 *)g.iq, (const bf16 *)g.iw,
+                   (const bf16 *)src.ikc + (long)PASS_SLOT * src.kslot, (const int *)R.pos, T, ratio, ncol, g.score);
+            else
+                kl(idx_score_k, dim3(nc8, T), 256, 0, g.st, g.iq, g.iw, src.ikc, src.kslot, R, ratio, ncol, g.score);
             int nblk = C.maxctx / 8 + 1;
             if (l == 20)
                 kl(cand_k, T, 512, nblk * 4, g.st, g.score, ncol, R, ratio, 8, 2048, g.keep, nblk);
@@ -2023,7 +2075,8 @@ static void attention(gpu_t & g, int l, int T, rows_t R)
     if (USE_ATTN_MMA) {
         const bf16 * cc = ratio ? src.ccache : nullptr;
         const int mc = USE_ATTN_SMALL ? 32 : 64, NCH = (128 + ITOP + mc - 1) / mc;
-        kl(USE_ATTN_SMALL ? attn_mma_k<32> : attn_mma_k<64, 16>, dim3(NCH, T * (nh / (USE_ATTN_SMALL ? 32 : 16))), 256, USE_ATTN_SMALL ? attn_mma_smem<32>() : attn_mma_smem<64, 16>(), g.st, (const bf16 *)g.q, (const bf16 *)g.kvp, (const bf16 *)y.ring, R,
+        const bool h32 = T >= k_many_rows && nh % 32 == 0;   // 32 heads a block: the keys read half as often (the same sums)
+        kl(USE_ATTN_SMALL ? attn_mma_k<32> : h32 ? attn_mma_k<64> : attn_mma_k<64, 16>, dim3(NCH, T * (nh / (USE_ATTN_SMALL || h32 ? 32 : 16))), 256, USE_ATTN_SMALL ? attn_mma_smem<32>() : h32 ? attn_mma_smem<64>() : attn_mma_smem<64, 16>(), g.st, (const bf16 *)g.q, (const bf16 *)g.kvp, (const bf16 *)y.ring, R,
            cc, src.cslot, comp_idx, ITOP, ratio, 1.f / sqrtf((float)HD), nh, NCH, g.apa, g.apm, g.aps, 0, rt);
         kl(attn_mcomb_k, T * (nh / 8), 256, 0, g.st, R, comp_idx, ITOP, ratio, nh, NCH, mc, (const float *)g.apa, (const float *)g.apm,
            (const float *)g.aps, (const float *)y.sink, g.o, 0, rt, g.xq, g.xs);
@@ -2111,6 +2164,11 @@ static void tier_prefetch(gpu_t & g, int l, int T, int tope, const layer_t & yn)
     CK(cudaEventRecord(TIER.ev_pf, TIER.pst));
     TIER.pending = true;
 }
+// the pass's activation rows and scales, one row a (token, expert) pair, in g.pord's order (pair_chunks_k) into g.xg / g.xgs
+static void order_rows(gpu_t & g, int np, int tope)
+{
+    kl(order_rows_k, nb((long)np * (D / 16 + D / 128), 256), 256, 0, g.st, (const uint8_t *)g.xq, (const float *)g.xs, D, tope, (const int *)g.pord, np, g.xg, g.xgs);
+}
 static void moe(gpu_t & g, int l, int T)
 {
     layer_t & y = lay(g, l);
@@ -2142,13 +2200,13 @@ static void moe(gpu_t & g, int l, int T)
         const int npair = T * tope, gy = std::min(npair, ehi - elo);
         kl(tcx::exp_list_k, 1, 256, 0, g.st, (const int *)g.eidx, npair, elo, ehi, g.tc_ue, g.tc_np, g.tc_pp, g.tc_nu);
         tcx::tcarg_t au{y.experts, y.estr, y.ew1, 2 * y.ew1 + y.es1, D, eI, tope, (long)npair * 2 * eI};
-        kl(tcx::exp_tc_k<1>, dim3(2 * eI / 128, gy, 2), 128, tcx::tc_smem(D), g.st, y.tm_w1, y.tm_w3, g.tm_xq, au, (const float *)g.xs,
-           (const int *)g.tc_ue, (const int *)g.tc_np, (const int *)g.tc_pp, (const int *)g.tc_nu, (void *)g.tc_gu);
+        kl(tcx::exp_tc_k<1>, dim3(2 * eI / 128, gy, 2), 128, tcx::tc_smem(D, 0, tcx::TN, 2), g.st, y.tm_w1, y.tm_w3, g.tm_xq, au, (const float *)g.xs,
+           (const int *)g.tc_ue, (const int *)g.tc_np, (const int *)g.tc_pp, (const int *)g.tc_nu, (void *)g.tc_gu, (const int *)nullptr);
         kl(tcx::swiglu_qw_k, nb((long)npair * eI, 256), 256, 0, g.st, (const float *)g.tc_gu, 2, au.pst, eI, npair,
-           (const float *)g.ew, 10.f, g.xq3, g.xs3, (bf16 *)nullptr);
+           (const float *)g.ew, 10.f, g.xq3, g.xs3, (bf16 *)nullptr, (const int *)nullptr);
         tcx::tcarg_t ad{y.experts, y.estr, 2 * y.ew1 + 2 * y.es1 + y.ew2, 2 * y.ew1 + 2 * y.es1 + y.ew2, D, eI, tope, (long)npair * D};
         kl(tcx::exp_tc_k<0>, dim3(D / 128, gy, 1), 128, tcx::tc_smem(eI), g.st, y.tm_w2, y.tm_w2, eI == INTER ? g.tm_xq3 : g.tm_xq3h, ad, (const float *)g.xs3,
-           (const int *)g.tc_ue, (const int *)g.tc_np, (const int *)g.tc_pp, (const int *)g.tc_nu, (void *)g.tc_eo);
+           (const int *)g.tc_ue, (const int *)g.tc_np, (const int *)g.tc_pp, (const int *)g.tc_nu, (void *)g.tc_eo, (const int *)nullptr);
         join2(g);
         kl(moe_part32_k, dim3(nb(D, 256), T), 256, 0, g.st, (const float *)g.tc_eo, (const int *)g.eidx, tope, elo, ehi, T, D, g.pmo);
         return;
@@ -2165,23 +2223,41 @@ static void moe(gpu_t & g, int l, int T)
         if (E3) ew = expw_t{TIER.gpool, ESTRIDE, 0, BW1, BW1 + ES1, 2 * BW1 + ES1, 2 * BW1 + 2 * ES1, 2 * BW1 + 2 * ES1 + BW2};
     }
     const int np = T * tope;
-    if (STORE && l < NL && !TP && USE_TC_EXP && qml_dk_has_tcgen05 && np > ne && np <= 4096 && !CX_WORKERS) {
-        // a pass of more pairs than experts on tensor cores, from the GPU slots: the pairs in slot order (pair_ord_k), cut into
-        // chunks of up to TN pairs of one expert (slot_chunks_k); gate / up in one K part, SwiGLU + fp8 of the act, down; the
+    if (esp && USE_TC_EXP && qml_dk_has_tcgen05 && np > ne && np <= k_tc_pairs) {
+        // TP: a pass of more pairs than experts on tensor cores, as the store's below, on this GPU's half of every expert; the down
+        // sums stay fp32 (moe_part32_k rounds each)
+        const int nch = np / tcx::TL + ne + 1;
+        kl(pair_chunks_k<tcx::TL>, 1, 1024, pair_chunks_smem(np, ne), g.st, (const int *)g.eidx, np, ne, g.pord, g.tc_ue, g.tc_np, g.tc_pp, g.tc_nu);
+        order_rows(g, np, tope);
+        tcx::tcarg_t au{y.experts, y.estr, y.ew1, 2 * y.ew1 + y.es1, D, eI, tope, (long)np * 2 * eI};
+        kl(tcx::exp_tc_k<1, 0, tcx::TL>, dim3(2 * eI / 128, nch, 1), tcx::tc_threads(0, tcx::TL), tcx::tc_smem(D, 0, tcx::TL), g.st, y.tm_w1, y.tm_w3, tc_map8(g.xg, D, np, tcx::TL), au, (const float *)g.xgs,
+           (const int *)g.tc_ue, (const int *)g.tc_np, (const int *)g.pord, (const int *)g.tc_nu, (void *)g.tc_gu, (const int *)g.tc_pp);
+        kl(tcx::swiglu_qw_k, nb((long)np * eI, 256), 256, 0, g.st, (const float *)g.tc_gu, 1, au.pst, eI, np, (const float *)g.ew, 10.f,
+           g.xq3, g.xs3, (bf16 *)nullptr, (const int *)g.pord);
+        tcx::tcarg_t ad{y.experts, y.estr, 2 * y.ew1 + 2 * y.es1 + y.ew2, 2 * y.ew1 + 2 * y.es1 + y.ew2, D, eI, tope, (long)np * D};
+        kl(tcx::exp_tc_k<0, 0, tcx::TL>, dim3(D / 128, nch, 1), tcx::tc_threads(0, tcx::TL), tcx::tc_smem(eI, 0, tcx::TL), g.st, y.tm_w2, y.tm_w2, tc_map8(g.xq3, eI, np, tcx::TL), ad, (const float *)g.xs3,
+           (const int *)g.tc_ue, (const int *)g.tc_np, (const int *)g.pord, (const int *)g.tc_nu, (void *)g.tc_eo, (const int *)g.tc_pp);
+        join2(g);
+        kl(moe_part32_k, dim3(nb(D, 256), T), 256, 0, g.st, (const float *)g.tc_eo, (const int *)g.eidx, tope, elo, ehi, T, D, g.pmo);
+        return;
+    }
+    if (STORE && l < NL && !TP && USE_TC_EXP && qml_dk_has_tcgen05 && np > ne && np <= k_tc_pairs && !CX_WORKERS) {
+        // a pass of more pairs than experts on tensor cores, from the GPU slots: the pairs in slot order, cut into
+        // chunks of up to TL pairs of one expert (pair_chunks_k); gate / up in one K part, SwiGLU + fp8 of the act, down; the
         // down sums rounded to bf16 into eo as exp_down_k writes them
-        const int nch = np / tcx::TN + ne + 1;
-        kl(pair_ord_k, 1, 1024, 0, g.st, (const int *)g.eslot, np, g.pord);
-        kl(slot_chunks_k<tcx::TN>, 1, 32, 0, g.st, (const int *)g.eslot, (const int *)g.pord, np, g.tc_ue, g.tc_np, g.tc_pp, g.tc_nu);
+        const int nch = np / tcx::TL + ne + 1;
+        kl(pair_chunks_k<tcx::TL>, 1, 1024, pair_chunks_smem(np, TIER.d.nphys), g.st, (const int *)g.eslot, np, TIER.d.nphys, g.pord, g.tc_ue, g.tc_np, g.tc_pp, g.tc_nu);
+        order_rows(g, np, tope);
         // the 3-bit store (E3): the kernel unpacks the weights itself (exp_tc_k B3, TIER's tc_map3 maps)
         const long s1 = E3 ? BW1 : EW1, s3 = E3 ? 2 * BW1 + ES1 : 2 * EW1 + ES1, s2 = E3 ? 2 * BW1 + 2 * ES1 + BW2 : 2 * EW1 + 2 * ES1 + EW2;
         tcx::tcarg_t au{TIER.gpool, ESTRIDE, s1, s3, D, eI, tope, (long)np * 2 * eI};
-        kl(E3 ? tcx::exp_tc_k<1, 1> : tcx::exp_tc_k<1>, dim3(2 * eI / 128, nch, 1), tcx::tc_threads(E3), tcx::tc_smem(D, E3), g.st, TIER.tm_w1, TIER.tm_w3, g.tm_xq, au, (const float *)g.xs,
-           (const int *)g.tc_ue, (const int *)g.tc_np, (const int *)g.tc_pp, (const int *)g.tc_nu, (void *)g.tc_gu);
+        kl(E3 ? tcx::exp_tc_k<1, 1, tcx::TL> : tcx::exp_tc_k<1, 0, tcx::TL>, dim3(2 * eI / 128, nch, 1), tcx::tc_threads(E3, tcx::TL), tcx::tc_smem(D, E3, tcx::TL), g.st, TIER.tm_w1, TIER.tm_w3, tc_map8(g.xg, D, np, tcx::TL), au, (const float *)g.xgs,
+           (const int *)g.tc_ue, (const int *)g.tc_np, (const int *)g.pord, (const int *)g.tc_nu, (void *)g.tc_gu, (const int *)g.tc_pp);
         kl(tcx::swiglu_qw_k, nb((long)np * eI, 256), 256, 0, g.st, (const float *)g.tc_gu, 1, au.pst, eI, np, (const float *)g.ew, 10.f,
-           g.xq3, g.xs3, (bf16 *)nullptr);
+           g.xq3, g.xs3, (bf16 *)nullptr, (const int *)g.pord);
         tcx::tcarg_t ad{TIER.gpool, ESTRIDE, s2, s2, D, eI, tope, (long)np * D};
-        kl(E3 ? tcx::exp_tc_k<0, 1> : tcx::exp_tc_k<0>, dim3(D / 128, nch, 1), tcx::tc_threads(E3), tcx::tc_smem(eI, E3), g.st, TIER.tm_w2, TIER.tm_w2, g.tm_xq3, ad, (const float *)g.xs3,
-           (const int *)g.tc_ue, (const int *)g.tc_np, (const int *)g.tc_pp, (const int *)g.tc_nu, (void *)g.tc_eo);
+        kl(E3 ? tcx::exp_tc_k<0, 1, tcx::TL> : tcx::exp_tc_k<0, 0, tcx::TL>, dim3(D / 128, nch, 1), tcx::tc_threads(E3, tcx::TL), tcx::tc_smem(eI, E3, tcx::TL), g.st, TIER.tm_w2, TIER.tm_w2, tc_map8(g.xq3, eI, np, tcx::TL), ad, (const float *)g.xs3,
+           (const int *)g.tc_ue, (const int *)g.tc_np, (const int *)g.pord, (const int *)g.tc_nu, (void *)g.tc_eo, (const int *)g.tc_pp);
         kl(f32_bf16_k, nb((long)np * D, 256), 256, 0, g.st, (const float *)g.tc_eo, (long)np * D, g.eo);
         dbg(g, l, "eo", g.eo, (size_t)T * tope * D * 2);
         join2(g);
@@ -2372,7 +2448,11 @@ static void layer_tp(int l, int T, const rows_t * R)
            tpart(k, 1, 1), tpart(k, 0, 2), tpart(k, 1, 2), g.mh ? mh_at(g, l) : (bf16 *)nullptr, 3 * D,
                (const bf16 *)y.attn_norm, 1e-20f, g.xn, g.xq, g.xs, (const float *)y.hc_scale[0], (const float *)y.hc_base[0], g.apre, g.apost, g.acomb, g.hcc);
         else {
-            kl(hc_site_k, dim3(HC_NC, T), 512, 0, g.st, g.h, D, (const bf16 *)nullptr, (const float *)g.fpost, (const float *)g.fcomb,
+            if (T >= k_many_rows && pend && USE_FN_SIDE && USE_MIX_SIDE && !g.mh)
+                kl(hc_site_rows_k, nb((long)T * D, 2048), 256, 0, g.st, g.h, D, T, (const float *)g.fpost, (const float *)g.fcomb, pre, g.x, 2,
+                   tpart(k, 0, 1), tpart(k, 1, 1), tpart(k, 0, 2), tpart(k, 1, 2));
+            else
+                kl(hc_site_k, dim3(HC_NC, T), 512, 0, g.st, g.h, D, (const bf16 *)nullptr, (const float *)g.fpost, (const float *)g.fcomb,
            pre, g.x, USE_FN_SIDE && USE_MIX_SIDE ? (const float *)nullptr : (const float *)y.hc_fn[0], g.hcp, pend ? 2 : 0, tpart(k, 0, 1),
            tpart(k, 1, 1), tpart(k, 0, 2), tpart(k, 1, 2), g.mh ? mh_at(g, l) : (bf16 *)nullptr, 3 * D);
             if (USE_MIX_SIDE) {
@@ -2398,7 +2478,11 @@ static void layer_tp(int l, int T, const rows_t * R)
            (const float *)nullptr, (const float *)nullptr, (bf16 *)nullptr, 0,
                (const bf16 *)y.ffn_norm, 1e-20f, g.xn, g.xq, g.xs, (const float *)y.hc_scale[1], (const float *)y.hc_base[1], g.fpre, g.fpost, g.fcomb, g.hcc);
         else {
-            kl(hc_site_k, dim3(HC_NC, T), 512, 0, g.st, g.h, D, (const bf16 *)nullptr, (const float *)g.apost, (const float *)g.acomb,
+            if (T >= k_many_rows && USE_FN_SIDE && USE_MIX_SIDE)
+                kl(hc_site_rows_k, nb((long)T * D, 2048), 256, 0, g.st, g.h, D, T, (const float *)g.apost, (const float *)g.acomb, (const float *)g.apre, g.x, 1,
+                   tpart(k, 0, 0), tpart(k, 1, 0), (const float *)nullptr, (const float *)nullptr);
+            else
+                kl(hc_site_k, dim3(HC_NC, T), 512, 0, g.st, g.h, D, (const bf16 *)nullptr, (const float *)g.apost, (const float *)g.acomb,
            (const float *)g.apre, g.x, USE_FN_SIDE && USE_MIX_SIDE ? (const float *)nullptr : (const float *)y.hc_fn[1], g.hcp, 1, tpart(k, 0, 0), tpart(k, 1, 0),
            (const float *)nullptr, (const float *)nullptr, (bf16 *)nullptr, 0);
             if (USE_MIX_SIDE) {
@@ -2855,6 +2939,7 @@ static void forward(const pass_t & ps, std::vector<float> * lg, std::vector<floa
             CK(cudaMemcpy(G[k].etm, EH.tmap.data(), EH.tmap.size() * 4, cudaMemcpyHostToDevice));
             CK(cudaMalloc(&G[k].h3, 4 * 4));
         }
+    PASS_END = 0;
     int key = T * 8 + (ps.all ? 1 : 0) + (LG_FULL ? 2 : 0) + (TBO_PASS ? 4 : 0) + (ASYNC_DRAFT ? 100000 : 0);   // graphs: decode / verification passes, with or without logits
     if (USE_GRAPH && (decode || (ps.all && ps.first[T - 1] == 0)) && !hid && TEACH_H.empty()) {
         cudaGraphExec_t ex = nullptr;
@@ -2874,7 +2959,13 @@ static void forward(const pass_t & ps, std::vector<float> * lg, std::vector<floa
         CK(cudaGraphLaunch(ex, G[0].st));
     } else {
         f1 = now_s();
+        PASS_SLOT = ps.slot[0];
+        for (int t = 0; t < T; t++) {
+            PASS_END = std::max(PASS_END, ps.pos[t] + 1);
+            if (ps.slot[t] != PASS_SLOT) PASS_SLOT = -1;
+        }
         enqueue(T, n, hid);
+        PASS_END = 0, PASS_SLOT = -1;
     }
     f2 = now_s();
     CK(cudaSetDevice(ph(0)));
@@ -3248,7 +3339,7 @@ int deepseek41_open(const deepseek41_opts_t & o, std::string & err)
     if (OPENED) { err = "DeepSeek-V4.1: one model a process"; return -1; }
     if (o.store.empty() || o.engram.empty()) { err = "DeepSeek-V4.1 needs --expert-store and --engram"; return -1; }
     if (o.slots < 1 || o.ctx < 1) { err = "DeepSeek-V4.1: slots and context must be positive"; return -1; }
-    C.slots = o.slots, C.maxctx = o.ctx, C.tmax = o.tmax > 0 ? o.tmax : 512;
+    C.slots = o.slots, C.maxctx = o.ctx, C.tmax = o.tmax > 0 ? o.tmax : o.gpus == 2 ? 2048 : 512;
     STORE = true, STORE_DIR = o.store;
     if (o.mtp_tokens != 0 && (o.mtp_tokens != DB || o.gpus != 2)) {
         err = "DeepSeek-V4.1: --mtp-tokens " + std::to_string(o.mtp_tokens) + ": DSpark drafts " + std::to_string(DB) + " tokens, on two GPUs (--gpus 2)";

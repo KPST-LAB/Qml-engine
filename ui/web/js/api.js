@@ -152,16 +152,17 @@ export async function upload(engine, file, chatId) {
 const TOOL_LABEL = [[/search|web|brave|tavily/i, t('웹 검색'), 'globe'], [/weather/i, t('날씨'), 'sun'],
   [/rss|news/i, t('뉴스'), 'rss'], [/ocr/i, 'OCR', 'file'], [/image|draw|paint/i, t('그림 만들기'), 'image'],
   [/doc|slide|pptx|office/i, t('문서 만들기'), 'slides']];
-// in: engine id. out: [{provider, label, icon}] without the engine's own qml tools
+// in: engine id. out: [{provider, label, icon, tools: [name]}] without the engine's own qml tools
 export async function toolProviders(engine) {
   let me;
   try { me = await api('/v1/qml/me', { engine }); } catch (e) { return []; }
   const seen = new Map();
   for (const tx of me.tools || []) {
     const p = tx.provider || String(tx.name || '').split('__')[0];
-    if (!p || p === 'qml' || seen.has(p)) continue;
+    if (!p || p === 'qml') continue;
+    if (seen.has(p)) { seen.get(p).tools.push(tx.name); continue; }
     const m = TOOL_LABEL.find(x => x[0].test(p));
-    seen.set(p, { provider: p, label: m ? m[1] : p, icon: m ? m[2] : 'tool' });
+    seen.set(p, { provider: p, label: m ? m[1] : p, icon: m ? m[2] : 'tool', tools: [tx.name] });
   }
   return [...seen.values()];
 }

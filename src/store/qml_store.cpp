@@ -2864,6 +2864,24 @@ qml_status_t f_control_post(qml_store_t * s, qml_control_cmd_t * cmd)
 }
 
 //------------------------------------------------------------
+//Func : tx_relaxed
+//a transaction whose commit does not wait for the disk: a question's claim and an answer's row. The turn itself is in the token
+//log by a commit that waits, and that one takes the earlier commits of the log file with it
+//  in: s — store (its mutex held); body
+// out: as tx
+//------------------------------------------------------------
+qml_status_t tx_relaxed(qml_store_t * s, const std::function<qml_status_t()> & body)
+{
+    const bool change = s->params.sqlite.durable && M(s)->ops->sync_full;
+    if (change)
+        M(s)->ops->sync_full(M(s), 0);
+    const qml_status_t r = tx(s, body);
+    if (change && M(s)->ops->sync_full(M(s), 1) != QML_OK)
+        qml_log(QML_LOG_WARN, "store", "synchronous commits not turned on again: %s", qml_last_error_detail());
+    return r;
+}
+
+//------------------------------------------------------------
 //Func : f_control_claim
 //  in: s — store; pid — claimer (node from the store parameters); out (out) — command
 // out: QML_OK, QML_EMPTY, QML_ERR_IO
@@ -3663,6 +3681,102 @@ qml_status_t f_unseal(qml_store_t * s, const char * purpose, const char * sealed
     return *out ? QML_OK : QML_ERR_NO_MEMORY;
 }
 
+//------------------------------------------------------------
+//Func : f_request_claim
+//  in: s — store; pid — claimer; max; rows, text, n (out) — the questions, their texts malloc'd
+// out: QML_OK, QML_EMPTY (none), QML_ERR_IO, QML_ERR_UNSUPPORTED
+//------------------------------------------------------------
+qml_status_t f_request_claim(qml_store_t * s, int32_t pid, size_t max, qml_request_row_t * rows, char ** text, size_t * n)
+{
+    *n = 0;
+    if (!M(s)->ops->request_claim)
+        return QML_ERR_UNSUPPORTED;
+    std::lock_guard<std::mutex> g(SS(s)->mu);
+    if (M(s)->ops->request_pending(M(s), s->params.node_id, pid) != QML_OK)
+        return QML_EMPTY;                                   // no write transaction for a look that finds nothing
+    const qml_status_t r = tx_relaxed(s, [&] { return M(s)->ops->request_claim(M(s), s->params.node_id, pid, max, rows, text, n); });
+    if (r != QML_OK)
+    {
+        for (size_t k = 0; k < *n; k++)
+            free(text[k]);
+        *n = 0;
+        return r;
+    }
+    return *n ? QML_OK : QML_EMPTY;
+}
+
+//------------------------------------------------------------
+//Func : f_request_put
+//  in: s — store; rows, reply, error — n answers (error "" when none)
+// out: QML_OK, QML_ERR_IO, QML_ERR_UNSUPPORTED
+//------------------------------------------------------------
+qml_status_t f_request_put(qml_store_t * s, const qml_request_row_t * const * rows, const char * const * reply, const char * const * error, size_t n)
+{
+    if (!M(s)->ops->request_put)
+        return QML_ERR_UNSUPPORTED;
+    std::lock_guard<std::mutex> g(SS(s)->mu);
+    return tx_relaxed(s, [&] {
+        qml_status_t r = QML_OK;
+        for (size_t k = 0; k < n && r == QML_OK; k++)
+            r = M(s)->ops->request_put(M(s), rows[k], reply[k], error[k]);
+        return r;
+    });
+}
+
+//------------------------------------------------------------
+//Func : f_request_wanted
+//  in: s — store; cmd_id — a claimed question
+// out: QML_OK, QML_ERR_NOT_FOUND (its row was removed), QML_ERR_UNSUPPORTED
+//------------------------------------------------------------
+qml_status_t f_request_wanted(qml_store_t * s, int64_t cmd_id)
+{
+    if (!M(s)->ops->request_wanted)
+        return QML_ERR_UNSUPPORTED;
+    std::lock_guard<std::mutex> g(SS(s)->mu);
+    return M(s)->ops->request_wanted(M(s), cmd_id);
+}
+
+//------------------------------------------------------------
+//Func : f_request_recover
+//  in: s — store; pid — this process; first — 1 = its own claims are of an earlier process with the same number
+// out: QML_OK, QML_ERR_IO, QML_ERR_UNSUPPORTED
+//------------------------------------------------------------
+qml_status_t f_request_recover(qml_store_t * s, int32_t pid, int first)
+{
+    if (!M(s)->ops->request_recover)
+        return QML_ERR_UNSUPPORTED;
+    std::lock_guard<std::mutex> g(SS(s)->mu);
+    return tx(s, [&] { return M(s)->ops->request_recover(M(s), pid, first); });
+}
+
+//------------------------------------------------------------
+//Func : f_request_parts
+//  in: s — store; cmd_id, seq, text — n pieces of running answers
+// out: QML_OK, QML_ERR_IO, QML_ERR_UNSUPPORTED
+//------------------------------------------------------------
+qml_status_t f_request_parts(qml_store_t * s, const int64_t * cmd_id, const int64_t * seq, const char * const * text, size_t n)
+{
+    if (!M(s)->ops->request_part)
+        return QML_ERR_UNSUPPORTED;
+    std::lock_guard<std::mutex> g(SS(s)->mu);
+    return tx_relaxed(s, [&] {
+        qml_status_t r = QML_OK;
+        for (size_t k = 0; k < n && r == QML_OK; k++)
+            r = M(s)->ops->request_part(M(s), cmd_id[k], seq[k], text[k]);
+        return r;
+    });
+}
+
+//------------------------------------------------------------
+//Func : f_request_wait
+//  in: s — store; timeout_ms — limit
+// out: QML_OK (woken), QML_TIMEOUT, QML_ERR_UNSUPPORTED
+//------------------------------------------------------------
+qml_status_t f_request_wait(qml_store_t * s, int32_t timeout_ms)
+{
+    return M(s)->ops->request_wait ? M(s)->ops->request_wait(M(s), timeout_ms) : QML_ERR_UNSUPPORTED;   // no mutex: as f_wait_control
+}
+
 const qml_store_ops_t k_store_ops = {
     a_session_alloc, f_session_get, a_session_put, a_session_del, a_session_lock, f_session_renew, f_session_unlock,
     f_session_set_date,
@@ -3682,6 +3796,12 @@ const qml_store_ops_t k_store_ops = {
     f_key_rewrap,
     f_seal,
     f_unseal,
+    f_request_claim,
+    f_request_put,
+    f_request_wanted,
+    f_request_recover,
+    f_request_parts,
+    f_request_wait,
 };
 } // namespace
 

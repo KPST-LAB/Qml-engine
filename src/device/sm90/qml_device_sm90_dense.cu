@@ -738,11 +738,11 @@ qml_tensor_status_t swap_run(const qml_tensor_dense_call_t * c, uint32_t n, uint
 //  in: c — the call
 // out: 1 when dense_k takes it: bf16 weight of packed rows (16-byte aligned), bf16 token rows (1 .. 64, rows 16-byte aligned),
 //      k a multiple of 64, fp32 results, op ADD, or STORE of at least k_store_blocks row blocks or more than k_store_tokens
-//      token rows; 0 otherwise
+//      token rows; not fixed_order (dense_k's sums follow the tile and the split); 0 otherwise
 //------------------------------------------------------------
 extern "C" int sm90_dense_supported(const qml_tensor_dense_call_t * c)
 {
-    return c && c->w && c->in && c->out && c->w_type == QML_TENSOR_T_BF16 && c->in_type == QML_TENSOR_T_BF16 && c->out_type == QML_TENSOR_T_F32 &&
+    return c && !c->fixed_order && c->w && c->in && c->out && c->w_type == QML_TENSOR_T_BF16 && c->in_type == QML_TENSOR_T_BF16 && c->out_type == QML_TENSOR_T_F32 &&
                    (c->op == QML_TENSOR_MV_ADD ||
                     (c->op == QML_TENSOR_MV_STORE && (c->n >= k_store_blocks * k_rows || c->n_tokens > k_store_tokens))) && c->n && c->k && c->k % 64 == 0 && c->n_tokens >= 1 &&
                    c->n_tokens <= 64 && c->w_nb1 == QML_CAST(size_t, c->k) * 2 && QML_PTR_CAST(uintptr_t, c->w) % 16 == 0 &&

@@ -3,7 +3,7 @@
 // Chat screen: new chat (private option, suggestions), streaming answers with the agent's steps,
 // made files, tool approval, attachments and knowledge DB choice.
 import { t, lang } from './lang.js';
-import { h, set, icon, toast, dialog, confirmDo, md, fmtBytes, fileIcon, toggle, copyBtn } from './ui.js';
+import { h, set, icon, toast, dialog, confirmDo, md, fmtBytes, fmtTime, fileIcon, toggle, copyBtn } from './ui.js';
 import { S, api, raw, defaultEngine, engineOf, engineLabel, fetchFile, upload, toolProviders } from './api.js';
 import { refreshSessions, sessionInfo, setTitle, chatHref } from './app.js';
 import { loadSkills, skillText } from './skills.js';
@@ -51,7 +51,7 @@ export async function chatView(engineId, sessionId, agent = '') {
     colls: [], rig: true, files: [], busy: false, ctrl: null, reqId: '', allow: new Set(), older: null, providers: [], samp: loadSampling(),
     // skills: on = the skills on for this account (a new chat), chosen = ids whose SKILL.md body goes in too, used = the
     // [[id, version]] the chat started with (kept with the chat; the engine keeps the system text of the first request)
-    skillsOn: [], skillsChosen: new Set(), skillsUsed: (info && info.skills) || [] };
+    cast: [], skillsOn: [], skillsChosen: new Set(), skillsUsed: (info && info.skills) || [] };
   if (!sessionId && handoff) {
     if (handoff.engine) c.engine = handoff.engine;
     c.files = (handoff.files || []).map(a => ({ att: a, name: a.name }));
@@ -160,6 +160,9 @@ export async function chatView(engineId, sessionId, agent = '') {
     // a model with image input: a PDF's pages go as pictures (tables and figures as they look), not as extracted text
     engineOf(c.engine).vision ? h('button', { class: 'chip', 'aria-pressed': String(c.pdfImage), title: t('PDF 쪽을 그림으로 보내 모델이 직접 읽습니다 (앞 8쪽)'),
       onclick: () => { c.pdfImage = !c.pdfImage; drawChips(); } }, icon('image', 16), t('문서를 그림으로')) : null,
+    c.toolsOn && hasTool('image__list_characters') ? h('button', { class: 'chip', 'aria-pressed': String(!!c.cast.length), onclick: pickCast,
+      title: c.cast.length ? c.cast.map(x => x.name).join(', ') : t('그림에 나올 캐릭터를 고릅니다') }, icon('image', 16),
+      c.cast.length ? t('캐릭터 {0}명', c.cast.length) : t('캐릭터')) : null,
     c.colls.length ? h('button', { class: 'chip', 'aria-pressed': 'true', onclick: pickKnowledge }, icon('db', 16), t('지식 DB {0}개', c.colls.length)) : null,
     c.shared ? h('button', { class: 'chip', 'aria-pressed': 'true', title: t('공유 세션 기록을 질문에 넣습니다 (/shared off: 해제)'),
       onclick: () => { c.shared = null; drawChips(); } }, t('공유: {0}', c.shared.name || c.shared.id)) : null,
@@ -174,6 +177,81 @@ export async function chatView(engineId, sessionId, agent = '') {
       t('temp {0}', (c.samp.temperature == null ? t('기본') : c.samp.temperature)), c.samp.max_tokens ? ' · ' + t('최대 {0}', c.samp.max_tokens) : ''),
     h('button', { class: 'chip', 'aria-pressed': String(c.think), style: 'border-color:transparent',
       onclick: () => { c.think = !c.think; drawChips(); } }, t('깊이 생각하기')));
+  }
+  // in: tool name. out: true when the engine offers it to this account
+  const hasTool = name => c.providers.some(p => (p.tools || []).includes(name));
+  // in: file name. out: the name of the character on a picture image__create_character made, null for another file
+  const castName = f => { const m = /^character-(.+)-\d{6}\.png$/.exec(f || ''); return m ? m[1].replace(/_/g, ' ') : null; };
+  // in: none. out: the user's own characters, newest first [{id, label, name}]
+  async function ownCast() {
+    const r = await api('/v1/qml/attachments?limit=100&scope=user&q=character-', { engine: c.engine });
+    return (r.attachments || []).map(a => ({ id: a.id, label: a.label || a.id, name: castName(a.name) })).filter(a => a.name);
+  }
+  // in: none. out: none; a dialog with the user's own characters and the examples; the chosen ones go with the next message
+  async function pickCast() {
+    let d, own;
+    try {
+      const [r, mine] = await Promise.all([
+        api('/v1/qml/tools/image__list_characters/call', { engine: c.engine, json: { arguments: { pictures: true } } }), ownCast()]);
+      if (r.is_error) throw new Error(r.content || '');
+      d = JSON.parse(r.content); own = mine;
+    } catch (e) { return toast(t('캐릭터 목록을 불러오지 못했습니다: ') + e.message, true); }
+    const chosen = new Map(c.cast.map(x => [x.key, x])), marks = new Map();
+    const mark = () => marks.forEach((b, key) => b.setAttribute('aria-pressed', String(chosen.has(key))));
+    // x: {key, name, id} (id: example number or file label)
+    const item = (x, face, title) => {
+      const b = h('button', { class: 'castitem', 'aria-pressed': String(chosen.has(x.key)), title, onclick: () => {
+        if (!chosen.delete(x.key)) {
+          for (const [k, y] of chosen) if (y.name === x.name) chosen.delete(k);     // the prompt names them: one of each name
+          chosen.set(x.key, x);
+        }
+        mark();
+      } }, face, h('span', { class: 'small ell' }, x.name));
+      marks.set(x.key, b);
+      return b;
+    };
+    const { columns: n, side, url } = d.sheet;
+    const dlg = dialog(t('캐릭터 선택'), h('div', { class: 'col castlist' },
+      h('div', { class: 'muted small' }, t('고른 캐릭터가 다음 메시지의 그림에 같은 얼굴로 나옵니다. 많이 고를수록 오래 걸리고 배치가 어긋나기 쉽습니다.')),
+      h('b', { class: 'small' }, t('내 캐릭터')),
+      h('div', { class: 'castgrid' },
+        hasTool('image__create_character') ? h('button', { class: 'castitem', onclick: () => { dlg.close(); newCast(); } },
+          h('span', { class: 'castpic castnew' }, icon('plus', 24)), h('span', { class: 'small' }, t('새로 만들기'))) : null,
+        own.map(a => {
+          const face = h('span', { class: 'castpic castown' });     // the first of the six views on the picture
+          picUrl(a.id).then(u => { if (u) face.style.backgroundImage = `url(${u})`; });
+          return item({ key: a.id, name: a.name, id: a.label }, face, a.label);
+        })),
+      h('b', { class: 'small' }, t('예시')),
+      h('div', { class: 'castgrid' }, d.characters.map((x, i) => item({ key: x.number, name: x.name, id: x.number },
+        h('span', { class: 'castpic', style: `width:${side}px;height:${side}px;background-image:url(${url});background-position:-${i % n * side}px -${Math.floor(i / n) * side}px` }), x.look)))),
+    [{ label: t('취소') }, { label: t('적용'), primary: true, run: () => { c.cast = [...chosen.values()]; drawChips(); ta.focus(); } }]);
+  }
+  // in: none. out: none; a dialog for name and look; the model writes the look in English and calls image__create_character
+  function newCast() {
+    const name = h('input', { class: 'in', maxlength: 30, 'aria-label': t('캐릭터 이름'), placeholder: t('예: 민지') });
+    const look = h('textarea', { class: 'in', rows: 3, maxlength: 300, 'aria-label': t('생김새'), placeholder: t('예: 단발머리 20대 여자, 둥근 얼굴, 노란 원피스') });
+    dialog(t('새 캐릭터'), h('div', { class: 'col' },
+      h('label', { class: 'col', style: 'gap:4px' }, h('span', { class: 'small' }, t('캐릭터 이름')), name),
+      h('label', { class: 'col', style: 'gap:4px' }, h('span', { class: 'small' }, t('생김새')), look),
+      h('div', { class: 'muted small' }, t('나이, 머리 모양, 얼굴 특징, 옷을 적습니다. 만든 캐릭터는 내 자료에 보관되고 본인만 쓸 수 있습니다.'))),
+    [{ label: t('취소') }, { label: t('만들기'), primary: true, run: () => {
+      const a = name.value.trim(), b = look.value.trim();
+      if (!/^[\p{L}\p{N} _-]+$/u.test(a) || /^\d+$/.test(a)) { toast(t('이름은 글자, 숫자, 빈칸으로 적어 주세요. 숫자만으로는 쓸 수 없습니다'), true); return false; }
+      if (!b) { toast(t('생김새를 적어 주세요'), true); return false; }
+      if (c.busy) { toast(t('답이 끝난 뒤에 만들 수 있습니다'), true); return false; }
+      c.cast = []; ta.value = t('캐릭터를 만들어 주세요. 이름: {0}. 생김새: {1}', a, b); send();
+    } }]);
+    name.focus();
+  }
+  // in: a made character picture. out: none; the character goes with the next message
+  async function useCast(o) {
+    try {
+      const a = (await ownCast()).find(x => x.id === o.id);
+      if (!a) return toast(t('내 자료에 이 캐릭터가 없습니다'), true);
+      c.cast = [...c.cast.filter(x => x.name !== a.name), { key: a.id, name: a.name, id: a.label }];
+      drawChips(); ta.focus();
+    } catch (e) { toast(e.message, true); }
   }
   function drawPend() {
     set(pend, c.files.map((f, i) => h('span', { class: 'filechip' }, icon(fileIcon(f.name, f.file && f.file.type), 14),
@@ -273,11 +351,20 @@ export async function chatView(engineId, sessionId, agent = '') {
     picUrl(o.id).then(u => { if (u) img.src = u; else row.remove(); });
     return row;
   }
+  // in: a made picture. out: none; asks the model for the same scene (or character) from another starting noise
+  function redraw(o) {
+    if (c.busy) return;
+    ta.value = castName(o.name) ? t('{0} 캐릭터를 같은 이름과 생김새로, seed를 빼고 다시 만들어 주세요.', castName(o.name))
+      : t('{0} 그림과 같은 장면을 seed를 빼고 다시 그려 주세요.', o.name || o.id);
+    send();
+  }
   function outCard(o) {
     return h('div', { class: 'outcard' }, outPic(o), h('span', { class: 'ic' }, icon(fileIcon(o.name, o.mime), 20)),
       h('div', { class: 'grow' }, h('div', { class: 'tt ell', style: 'font-weight:700' }, o.name || o.id),
         h('div', { class: 'muted small' }, t('만든 파일 · {0} · 내 자료에 보관됨', o.bytes != null ? fmtBytes(o.bytes) : o.size || ''))),
       h('button', { class: 'btn p s', onclick: () => fetchFile(c.engine, o.id, o.name, true).catch(e => toast(e.message, true)) }, t('열기')),
+      castName(o.name) && c.toolsOn && hasTool('image__create_character') ? h('button', { class: 'btn s', onclick: () => useCast(o) }, t('장면에 쓰기')) : null,
+      o.mime && o.mime.startsWith('image/') && c.toolsOn && hasTool('image__create') ? h('button', { class: 'btn s', onclick: () => redraw(o) }, t('다시 그리기')) : null,
       h('button', { class: 'btn s', onclick: () => fetchFile(c.engine, o.id, o.name).catch(e => toast(e.message, true)) }, t('다운로드')));
   }
   function gateCard(m, g) {
@@ -312,8 +399,16 @@ export async function chatView(engineId, sessionId, agent = '') {
     if (m.role === 'user') return 'u';
     const n = m.busy ? Math.floor((Date.now() - (m.t0 || 0)) / 1000) : -1;
     return [m.text.length, m.think.length, m.steps.length, m.outputs.map(o => o.id).join(','), m.gate.length,
-      Object.keys(m.gateRes).join(','), !!m.busy, m.error || '', m.cut || '', !!m.open, m.wait ? m.wait.state + (m.wait.tool || '') : '', n,
+      Object.keys(m.gateRes).join(','), !!m.busy, m.error || '', m.cut || '', !!m.open, m.wait ? m.wait.state + (m.wait.tool || '') : '', m.stat ? m.stat.at || 1 : 0, n,
       c.msgs.length].join('|');
+  }
+  // in: {at (s), sec, ttft_ms, decode_ms, output} of a finished answer, any of them may be missing. out: its line under the answer
+  function statEl(s) {
+    const n = x => x < 10 ? x.toFixed(2) : x.toFixed(1);
+    return h('div', { class: 'muted small', title: t('답이 끝난 시각 · 첫 토큰까지의 시간 (TTFT) · 만든 토큰 수 · 생성 속도 · 요청부터 끝까지의 시간') }, [
+      s.at ? fmtTime(s.at) : '', s.ttft_ms != null ? t('첫 토큰 {0}초', n(s.ttft_ms / 1000)) : '',
+      s.output ? t('{0} 토큰', s.output) : '', s.output > 1 && s.decode_ms > 0 ? `${Math.round(s.output * 1000 / s.decode_ms)} tok/s` : '',
+      s.sec != null ? t('전체 {0}초', n(s.sec)) : ''].filter(Boolean).join(' · '));
   }
   function asstEl(m) {
     const kids = [];
@@ -339,9 +434,8 @@ export async function chatView(engineId, sessionId, agent = '') {
     m.gate.forEach(g => kids.push(gateCard(m, g)));
     if (m.error) kids.push(h('div', { class: 'note' }, m.error));
     if (m.cut && !m.error) kids.push(h('div', { class: 'note' }, m.cut));
-    if (!m.busy && m.text) {
-      kids.push(h('div', { class: 'row' }, copyBtn(m.text, t('답 복사'))));
-    }
+    if (!m.busy && (m.text || m.stat))
+      kids.push(h('div', { class: 'row wrap' }, m.text ? copyBtn(m.text, t('답 복사')) : null, m.stat ? statEl(m.stat) : null));
     return h('div', { class: 'm-asst' }, kids);
   }
   let raf = 0;
@@ -443,8 +537,10 @@ export async function chatView(engineId, sessionId, agent = '') {
     if (ch && ch.finish_reason === 'length')
       m.cut = m.text ? t('길이 제한으로 답이 여기서 끝났습니다. "계속"이라고 보내면 이어서 답합니다.')
         : t('길이 제한으로 생각 과정 중에 끝나 답이 없습니다. 질문을 나누거나 새 대화에서 다시 물어 주세요.');
+    if (o.usage && m.stat) m.stat.output = o.usage.completion_tokens;
     const q = o.qml;
     if (q) {
+      if (q.ttft_ms != null) m.stat = { ttft_ms: q.ttft_ms, decode_ms: q.decode_ms, output: o.usage ? o.usage.completion_tokens : 0 };
       if (q.session_id) setSession(q.session_id);
       if (q.wait) m.wait = q.wait;
       if (q.tool_runs) m.wait = null;
@@ -466,7 +562,6 @@ export async function chatView(engineId, sessionId, agent = '') {
     // a new chat: the skills on go in as a system message in front (the engine keeps it for the whole session)
     if (first) { const sm = await skillsSystem(); if (sm) body = { ...body, messages: [sm, ...body.messages] }; }
     m.t0 = m.t0 || Date.now();
-    const tick = setInterval(draw, 1000);                     // the elapsed time of the progress line
     let ended = false;
     try {
       const r = await raw('/v1/chat/completions', { json: body, engine: c.engine, agent: c.agent, signal: c.ctrl.signal, headers: { 'X-Request-Id': c.reqId } });
@@ -497,7 +592,6 @@ export async function chatView(engineId, sessionId, agent = '') {
       if (e.name !== 'AbortError' || c.stale) ended = false;
       else ended = true;                                      // the stop button
     }
-    clearInterval(tick);
     if (!ended && c.session && !c.left && !m.error) {
       // the stream ended before its end (the connection was cut, or the page slept): the engine finishes the turn and
       // keeps it in the session, so the chat waits for the request to end and reads the session again
@@ -508,6 +602,7 @@ export async function chatView(engineId, sessionId, agent = '') {
       drawSend();
       return loadPage(null);
     }
+    if (m.stat) { m.stat.at = Date.now() / 1000; m.stat.sec = (Date.now() - m.t0) / 1000; }
     if (!ended && !m.error) m.error = t('엔진과 연결이 끊겼습니다');   // no session yet: nothing to read again
     c.stale = false;
     m.busy = false; c.busy = false; c.ctrl = null;
@@ -641,7 +736,8 @@ export async function chatView(engineId, sessionId, agent = '') {
                 { server_tools: [tool, 'qml__read_attachment'] });
     } else if (name === 'image') {
       if (!arg) { note(t('`/image 설명` 처럼 그릴 내용을 함께 적으십시오.')); return true; }
-      const am = { role: 'assistant', text: '', think: '', steps: [{ name: 'image__create' }], seen: new Set(), outputs: [], gate: [], gateRes: {}, calls: [], busy: true, local: true };
+      const am = { role: 'assistant', text: '', think: '', steps: [{ name: 'image__create' }], seen: new Set(), outputs: [], gate: [], gateRes: {}, calls: [], busy: true, local: true, t0: Date.now(),
+        wait: { state: 'tool', tool: 'image__create' } };
       c.msgs.push({ role: 'user', text, files: [], local: true }, am);
       layout();
       try {
@@ -651,6 +747,7 @@ export async function chatView(engineId, sessionId, agent = '') {
         if (am.outputs.length) api('/api/outputs', { json: { ids: am.outputs.map(o => o.id) } }).catch(() => {});
       } catch (e) { am.error = t('그림을 만들지 못했습니다: ') + e.message; }
       am.busy = false;
+      am.stat = { at: Date.now() / 1000, sec: (Date.now() - am.t0) / 1000 };
       draw();
     } else if (name === 'kb') {
       if (!arg) { await pickKnowledge(); return true; }
@@ -899,10 +996,12 @@ export async function chatView(engineId, sessionId, agent = '') {
   }
 
   async function send() {
-    const text = ta.value.trim();
+    let text = ta.value.trim();
     if (c.busy || (!text && !c.files.length)) return;
     if (engineOf(c.engine).state !== 'up') return toast(t('선택한 엔진이 응답하지 않습니다. 엔진 · 모델 화면에서 다른 엔진을 선택하십시오.'), true);
     if (text.startsWith('/') && !c.files.length && await command(text)) return;
+    // the image tool knows this form of the characters (its input "characters")
+    if (c.cast.length && text) { text += `\n[캐릭터: ${c.cast.map(x => typeof x.id === 'number' ? x.id + ' ' + x.name : x.name + ' ' + x.id).join(', ')}]`; c.cast = []; drawChips(); }
     const files = c.files;
     c.files = []; ta.value = ''; grow(); drawPend();
     const first = !c.session && !c.msgs.length;
@@ -1012,7 +1111,9 @@ export async function chatView(engineId, sessionId, agent = '') {
     try {
       const q = new URLSearchParams({ limit: '40' });
       if (before) q.set('before', before);
-      const d = await api(`/v1/qml/sessions/${encodeURIComponent(c.session)}/messages?${q}`, { engine: c.engine, agent: c.agent });
+      const [d, kept] = await Promise.all([api(`/v1/qml/sessions/${encodeURIComponent(c.session)}/messages?${q}`, { engine: c.engine, agent: c.agent }),
+        api(`/api/chats/${encodeURIComponent(c.engine + ':' + c.session)}`).catch(() => ({}))]);
+      const stats = kept.answers || {};                       // when and how fast each answer was made
       // an answer that called tools comes as its text and tool_calls; tool results are messages of role tool (not shown).
       // The calls are the steps of the answer that follows them
       const page = [];
@@ -1057,7 +1158,7 @@ export async function chatView(engineId, sessionId, agent = '') {
           if (x.truncated) {
             try { at = await restOf(x); } catch (e) { at = x.text + ' …'; }
           }
-          page.push(answer(at, steps));
+          page.push({ ...answer(at, steps), stat: stats[x.id] });
           steps = []; outs = [];
         }
       }
@@ -1092,6 +1193,8 @@ export async function chatView(engineId, sessionId, agent = '') {
     if (!rq && c.ctrl) { c.stale = true; c.ctrl.abort(); }
   }
   document.addEventListener('visibilitychange', onVisible);
+  // the elapsed time of an answer in flight, whoever waits for it: run, waitDone, follow or /image
+  const tick = setInterval(() => { if (c.msgs.some(m => m.busy)) draw(); }, 1000);
 
   // in: none. out: none; a request of this session still in flight on the engine (its browser left before the end, the
   // relay reads it to its end) is shown as a busy answer with the stop button; when it ends the chat is loaded again
@@ -1101,7 +1204,8 @@ export async function chatView(engineId, sessionId, agent = '') {
     let rq;
     try { rq = await find(); } catch (e) { return; }
     if (!rq || c.busy || c.left) return;
-    const m = { role: 'assistant', text: '', think: '', steps: [], seen: new Set(), outputs: [], gate: [], gateRes: {}, calls: [], busy: true };
+    const m = { role: 'assistant', text: '', think: '', steps: [], seen: new Set(), outputs: [], gate: [], gateRes: {}, calls: [], busy: true,
+      t0: Date.now() - (rq.age_ms || 0) };                    // the time goes on from the request's start
     c.msgs.push(m);
     c.busy = true; c.reqId = rq.request_id || rq.id;
     drawSend(); draw();
@@ -1122,6 +1226,7 @@ export async function chatView(engineId, sessionId, agent = '') {
   if (c.session) { loadSettings(); loadPage(null).then(follow); }
   return { el, title: c.title || t('새 대화'), leave: () => {
     c.left = true; if (c.ctrl) c.ctrl.abort();
+    clearInterval(tick);
     document.removeEventListener('visibilitychange', onVisible);
     for (const p of pics.values()) p.then(u => u && URL.revokeObjectURL(u));
   }, shown: () => { grow(); if (!c.session) ta.focus(); } };

@@ -440,7 +440,7 @@ QML_API int qml_runner_supported(const qml_runner_model_t * m, char * why, size_
 //Func : qml_runner_create
 //buffers for steps of up to max_seqs sequences (allocated once); graphs are captured on first use of each step size. One
 //step (one graph) takes QML_ATTENTION_SEQS_MAX sequences where every kernel of the model's step takes that many rows, else
-//QML_TENSOR_MV_MAX_S; a call with more runs as consecutive steps
+//QML_TENSOR_MV_MAX_S (Qwen4 on compute capability 10.x without batch invariance: 128); a call with more runs as consecutive steps
 //  in: m — model description (copied, the layer table too); max_seqs (1 .. m->n_slots); out (out)
 // out: QML_OK, QML_ERR_INVALID_ARG (not supported: qml_runner_supported), QML_ERR_NO_MEMORY
 //------------------------------------------------------------

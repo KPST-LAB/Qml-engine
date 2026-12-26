@@ -68,9 +68,10 @@ conditions of every row are in [devices.md](manual/devices.md) section 5.
 | 2 x B200 | DeepSeek-V4.1-Flash | 5.63 ms; 3.29-3.53 ms with speculative decoding | |
 | H200 | Qwen4-35B-A3B BF16, multi-token prediction | 2.64 ms (379 tok/s) | 32: 3,630 tok/s |
 | H200 | DeepSeek-V4.1-Flash (GPU, host memory, SSD) | 12.74 ms; 11.1 ms with CPU expert threads | |
+| H200 | Muse Glimmer 1.5 30B, Meta INT4 GGUF; without and with the DFlash-2 drafter | 9.72 ms (103 tok/s); 4.26 ms (235 tok/s) | with the drafter, 4: 418 tok/s |
 | RTX A6000 | Qwen4-35B-A3B Q8_0 | 8.41 ms (119 tok/s) | 8: 313-316 tok/s |
 | RTX 4090 | Qwen4-35B-A3B Q8_0 (38 GB on 24 GB) | 9.00 ms (111 tok/s) | 8: 140.6 tok/s |
-| RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF; with the DFlash-2 drafter | 17.84 ms (56 tok/s); 6.12 ms (163 tok/s) | |
+| RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF; with the DFlash-2 drafter | 17.84 ms (56 tok/s); 5.34 ms (187 tok/s) | with the drafter, 4: 323 tok/s |
 | RTX 4090 | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 | 3.77 ms (265 tok/s) | |
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | 31 tok/s English, 38 tok/s Korean | |
 | RTX 4070 Laptop | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 (most experts in host memory) | 38.4-39.4 ms English, 33.3-34.0 ms Korean | |

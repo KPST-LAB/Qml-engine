@@ -20,6 +20,7 @@
 //   QML_PG_CONN_PERSIST (segment rows, chunk writes)
 //   QML_PG_CONN_FETCH   (segment reads)
 //   QML_PG_CONN_CONTROL (LISTEN qml_control, claims)
+//   QML_PG_CONN_QUESTION (LISTEN qml_control for the database interface)
 // Token log appends are batched per turn (multi-row INSERT or COPY);
 // latency of the remote round trip is paid once per turn, on the
 // persister thread, not per token.
@@ -47,7 +48,8 @@ typedef enum
     QML_PG_CONN_PERSIST = 1,
     QML_PG_CONN_FETCH   = 2,
     QML_PG_CONN_CONTROL = 3,
-    QML_PG_CONN_COUNT   = 4,
+    QML_PG_CONN_QUESTION = 4,
+    QML_PG_CONN_COUNT   = 5,
 } qml_pg_conn_role_t;
 
 //------------------------------------------------------------

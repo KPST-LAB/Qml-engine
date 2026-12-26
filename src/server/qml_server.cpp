@@ -218,6 +218,8 @@ struct chat_t
     // input the model saw (the session before each answer), the part of it that was computed, the output
     uint64_t             use_in = 0, use_new = 0, use_out = 0;
     int64_t              use_decode_us = 0;   // the passes' decode time, summed as use_out (qml.decode_ms)
+    int64_t              use_prefill_us = 0;  // the passes' prompt time, summed as use_new (timings.prompt_ms)
+    uint32_t             use_passes = 0;      // passes that made a token (each one's first token is prompt time)
     event *              wait_ev = nullptr;    // a streamed chat: the wait signal while nothing goes out (chat_wait)
     int64_t              t_out_us = 0;         // I/O thread: when the last chunk went out
     std::string          tool_now;             // under mu: the server tool running now ("" = none)
@@ -1144,6 +1146,31 @@ std::string usage(const chat_t * c, const qml_result_t & r)
 }
 
 //------------------------------------------------------------
+//Func : timings
+//the speed object beside the usage, with llama.cpp's names, which benchmark clients read: the prompt tokens computed and
+//their time (from the start of the prompt pass to the first token; waiting, restore and memory search are not in it), the
+//tokens after the first and their time, the proposals of --mtp-tokens / --draft-model. Summed over the model's passes
+//  in: c — chat (its sums); r — the result
+// out: ",\"timings\":{..}", "" when no pass ended
+//------------------------------------------------------------
+std::string timings(const chat_t * c, const qml_result_t & r)
+{
+    if (!c->use_in)
+        return std::string();
+    const double pms = QML_CAST(double, c->use_prefill_us) / 1e3, dms = QML_CAST(double, c->use_decode_us) / 1e3;
+    const double pn = QML_CAST(double, c->use_new), dn = QML_CAST(double, c->use_out > c->use_passes ? c->use_out - c->use_passes : 0);
+    char t[512];
+    int n = snprintf(t, sizeof t,
+                     ",\"timings\":{\"cache_n\":%llu,\"prompt_n\":%llu,\"prompt_ms\":%.3f,\"prompt_per_second\":%.3f,\"predicted_n\":%llu,"
+                     "\"predicted_ms\":%.3f,\"predicted_per_second\":%.3f",
+                     QML_CAST(unsigned long long, c->use_in > c->use_new ? c->use_in - c->use_new : 0), QML_CAST(unsigned long long, c->use_new), pms,
+                     pms > 0 ? pn * 1e3 / pms : 0.0, QML_CAST(unsigned long long, c->use_out), dms, dms > 0 ? dn * 1e3 / dms : 0.0);
+    if (r.n_draft && n > 0 && QML_CAST(size_t, n) < sizeof t)
+        snprintf(t + n, sizeof t - QML_CAST(size_t, n), ",\"draft_n\":%u,\"draft_n_accepted\":%u", r.n_draft, r.n_accepted);
+    return std::string(t) + "}";
+}
+
+//------------------------------------------------------------
 //Func : passes_res
 //the result for the qml extension object of a chat: decode_ms summed over the model's passes like usage.completion_tokens
 //(a server tool loop has several passes; the last pass alone made output / decode_ms read too fast)
@@ -1785,7 +1812,7 @@ void chat_wake(evutil_socket_t, short, void * arg)
                 b += ",\"index\":" + std::to_string(i + 1) + ",\"logprobs\":null,\"finish_reason\":\"" +
                      std::string(c->extra[i].res.status == QML_OK ? finish_reason(c->extra[i].res.finish) : "error") + "\"}";
             }
-            b += "],\"usage\":" + usage(c, res) + (c->router_sid.empty() ? std::string() : ",\"qml\":" + qml_ext(res, std::string(), std::string(), &c->client_ext)) + "}";
+            b += "],\"usage\":" + usage(c, res) + timings(c, res) + (c->router_sid.empty() ? std::string() : ",\"qml\":" + qml_ext(res, std::string(), std::string(), &c->client_ext)) + "}";
             send_json(c->req, 200, b);
             return chat_end(c);
         }
@@ -1831,7 +1858,7 @@ void chat_wake(evutil_socket_t, short, void * arg)
                  std::string(c->extra[i].res.status != QML_OK ? "error" : calls.empty() ? finish_reason(c->extra[i].res.finish) : "tool_calls") +
                  "\"}";
         }
-        b += "],\"usage\":" + usage(c, res) + ",\"qml\":" + qml_ext(passes_res(c, res), c->gate_note, c->runs_note, &c->client_ext, c->outputs_note) + "}";
+        b += "],\"usage\":" + usage(c, res) + timings(c, res) + ",\"qml\":" + qml_ext(passes_res(c, res), c->gate_note, c->runs_note, &c->client_ext, c->outputs_note) + "}";
         send_json(c->req, 200, b);
         static const bool k_trace = qml_env_flag(QML_ENV_REQ_TRACE, 0) != 0;
         if (k_trace && c->t_recv_us)
@@ -1886,13 +1913,13 @@ void chat_wake(evutil_socket_t, short, void * arg)
             out += chunk_json(c, "{}", calls.empty() ? fin : "tool_calls", "", "", ix);
         }
     if (done && c->completion)
-        out += cmpl_chunk(c, "", finish_reason(res.finish), ",\"usage\":" + usage(c, res)) + "data: [DONE]\n\n";
+        out += cmpl_chunk(c, "", finish_reason(res.finish), ",\"usage\":" + usage(c, res) + timings(c, res)) + "data: [DONE]\n\n";
     else if (done)
     {
         // the usage goes out once: on the chunk with no choices when the client asked for it (stream_options.include_usage),
         // otherwise on the last choice chunk
         out += chunk_json(c, "{}", c->stalled.load() ? "error" : c->calls.empty() ? finish_reason(res.finish) : "tool_calls",
-                          (c->include_usage ? std::string() : ",\"usage\":" + usage(c, res)) + ",\"qml\":" +
+                          (c->include_usage ? std::string() : ",\"usage\":" + usage(c, res) + timings(c, res)) + ",\"qml\":" +
                               qml_ext(passes_res(c, res), c->gate_note, c->runs_note, &c->client_ext, c->outputs_note));
         if (c->include_usage)
         {
@@ -1900,7 +1927,7 @@ void chat_wake(evutil_socket_t, short, void * arg)
             std::string u = "data: {\"id\":\"chatcmpl-" + std::to_string(c->req_id0) +
                             "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(c->created) + ",\"model\":";
             qml_json_escape(u, c->io->srv->p.model_name, strlen(c->io->srv->p.model_name));
-            out += u + ",\"choices\":[],\"usage\":" + usage(c, res) + "}\n\n";
+            out += u + ",\"choices\":[],\"usage\":" + usage(c, res) + timings(c, res) + "}\n\n";
         }
         out += "data: [DONE]\n\n";
     }
@@ -2253,6 +2280,8 @@ void answer_done(chat_t * c, const qml_result_t * res)
         c->use_new += res->n_prefill;
         c->use_out += res->n_generated;
         c->use_decode_us += res->t_decode_us;
+        c->use_prefill_us += res->t_prefill_us;
+        c->use_passes += res->n_generated ? 1u : 0u;
         if (res->status != QML_OK)
             c->err = qml_last_error_detail();
         c->done = !loop;                                  // a tool round: the answer continues after it

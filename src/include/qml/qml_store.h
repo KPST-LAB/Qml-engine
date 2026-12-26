@@ -157,6 +157,25 @@ typedef struct
 } qml_store_params_t;
 
 //------------------------------------------------------------
+//Type : qml_request_row_t
+//one row of qml_request without its texts (a question by SQL, QML_CMD_CHAT)
+//------------------------------------------------------------
+typedef struct
+{
+    int64_t  cmd_id;
+    char     tenant_id[QML_TENANT_ID_MAX];
+    char     user_id[QML_USER_ID_MAX];
+    char     session_id[QML_SESSION_ID_MAX];   // "" = a new session; the answer names it
+    int32_t  max_tokens;
+    float    temperature;
+    uint8_t  think;                            // qml_request_t think
+    uint8_t  rig_off;                          // qml_request_t rig_off
+    int32_t  result;                           // qml_status_t
+    uint32_t n_prompt, n_generated, n_restored, n_archived, n_injected;
+    uint8_t  stream;                           // 1 = the asker reads the answer while it is written (qml_request_part)
+} qml_request_row_t;
+
+//------------------------------------------------------------
 //Type : qml_rig_row_t
 //one indexed turn pair of a user's RIG: which session and turn it came from
 //------------------------------------------------------------
@@ -422,6 +441,21 @@ typedef struct
     // purpose. QML_ERR_UNSUPPORTED without a keyring, QML_ERR_INTEGRITY for another purpose or an altered text
     qml_status_t (*seal)(struct qml_store * s, const char * purpose, const char * plain, char ** out);
     qml_status_t (*unseal)(struct qml_store * s, const char * purpose, const char * sealed, char ** out);
+    // questions by SQL (QML_CMD_CHAT, rows of qml_request; used by server/qml_db_server). QML_ERR_UNSUPPORTED with a store
+    // that has no such table.
+    // claim: up to max PENDING questions become this process's; text[] malloc'd (free()); QML_EMPTY = none
+    qml_status_t (*request_claim)(struct qml_store * s, int32_t pid, size_t max, qml_request_row_t * rows, char ** text, size_t * n);
+    // put: n answers with their sessions and counts into their rows and the commands DONE / FAILED, one transaction
+    qml_status_t (*request_put)(struct qml_store * s, const qml_request_row_t * const * rows, const char * const * reply, const char * const * error, size_t n);
+    // wanted: QML_OK, QML_ERR_NOT_FOUND = the asker removed its row and waits no longer
+    qml_status_t (*request_wanted)(struct qml_store * s, int64_t cmd_id);
+    // recover: questions claimed by a process that is gone end as failed; first = 1: also those of this pid (at the start)
+    qml_status_t (*request_recover)(struct qml_store * s, int32_t pid, int first);
+    // parts: the next pieces of n running answers into qml_request_part, one transaction; a question whose row is gone gets none
+    qml_status_t (*request_parts)(struct qml_store * s, const int64_t * cmd_id, const int64_t * seq, const char * const * text, size_t n);
+    // wait: until a question may have come: QML_OK, QML_TIMEOUT. QML_ERR_UNSUPPORTED: the store has no such signal (SQLite: the
+    // caller watches the files). One thread only
+    qml_status_t (*request_wait)(struct qml_store * s, int32_t timeout_ms);
 } qml_store_ops_t;
 
 struct qml_meta_backend;

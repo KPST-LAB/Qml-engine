@@ -16,7 +16,7 @@ Starting the server: [install.md](install.md). The session and control API: [api
 | Option | Default | Meaning |
 |---|---|---|
 | `--store DIR` | required (not for a video model) | The store directory. Session metadata in SQLite, KV payload in LMDB |
-| `--store-pg SOCKET_DIR:DATABASE` | SQLite | Session metadata in PostgreSQL (Unix socket directory and database name). The KV payload stays in LMDB under `--store` |
+| `--store-pg SOCKET_DIR:DATABASE` | SQLite | Session metadata in PostgreSQL (Unix socket directory and database name). The KV payload stays in LMDB under `--store`. Questions by SQL: [db-interface.md](db-interface.md) section 5 |
 
 | Store kind | Metadata | KV payload | Library |
 |---|---|---|---|

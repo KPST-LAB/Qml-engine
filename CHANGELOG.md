@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Database interface** (`--interface db`, or `rest,db` beside HTTP): a program asks from SQL through the engine's own SQLite
+  database, with the functions of `qml_udf.so`, or through PostgreSQL (`--store-pg`) with `CALL qml_chat`; the answer comes
+  whole or in rows while it is made.
+  Sessions and conversation memory are the ones HTTP uses ([db-interface.md](docs/manual/db-interface.md)). HTTP alone stays
+  the default. A store opened by this version is not opened by an earlier one.
+- **Speeds in the answer:** `timings` beside `usage` (prompt and generation tokens, milliseconds and tokens a second, the
+  proposals of multi-token prediction and those kept), with the names llama.cpp uses, so benchmark programs show them.
+- **Qwen4-35B-A3B UD-IQ4_XS GGUF on the RTX 4090:** right answers, also from files that store the weights of one
+  hyper-connection in different formats. The whole model fits in 24 GB (`--expert-host off --prefill-batch 1024`),
+  also with `--mtp-tokens 1`: one user 185 -> 272 tokens/s, a 32K prompt at 6,400 tokens/s.
 - **Memory search and the last answer:** exchanges found by the memory search go in before the last exchange, not between it and
   the question, so a question about the last answer is no longer answered from an older one.
 - **Nemotron-Labs Cascade-3, long prompts:** better answers from the quantized GGUF file: long prompts now use the same
@@ -9,6 +19,12 @@
 - **Nemotron-Labs Cascade-3 on the B200 and the Jetson AGX Thor:** long prompts use an int8 kernel on the GPU's tensor cores.
   First token: B200, about 3,900 tokens 895 -> 682 ms; Thor, 4,669 tokens 5.6 -> 4.6 s.
 - **Qwen4-35B-A3B on the B200** (`--batch-invariant off`): 64 users 5,631 -> 5,731 tokens/s, one user 276 -> 279 tokens/s.
+- **Qwen4-35B-A3B on the B200, a new expert kernel:** with the default settings 64 users 5,758 -> 5,850 tokens/s, 32 users
+  3,942 -> 4,056, one user 279 -> 291; the answers are the same bits.
+- **Gemma 3 4B** opens with the default settings; before, the engine refused it ("sliding-window ring") on some pass sizes.
+- **Muse Glimmer 1.5 INT4 GGUF with the DFlash-2 drafter:** new kernels multiply the 4-bit weights by up to 16 token rows at
+  once, and the drafter now works for up to 4 requests at the same time. H200: one user 60 -> 235 tokens/s, 4 users
+  217 -> 418. RTX 4090: one user 164 -> 187, 4 users 160 -> 323. One user gets the same tokens as without the drafter.
 - **A client that sends the whole conversation:** a short question after an answer that filled the context no longer fails
   with HTTP 400. That answer goes to the archive, so the new answer does not know it.
 - **Copied programs** load the `libqml_*.so` files beside them; before, they looked in the folder of the build.

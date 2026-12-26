@@ -797,19 +797,23 @@ __global__ void __launch_bounds__(D) combine_sel_k(const qml_attention_t p, cons
 template <int D, int RW>
 __global__ void __launch_bounds__(256) combinew_k(const qml_attention_t p, const atab_t tab, uint32_t n_split, const float * ws)
 {
-    qml_tensor_griddep_wait();
     constexpr int NC = D / 32;                          // columns per lane
     constexpr int ZB = 32 / NC;                         // splits' values loaded at once (32 values)
     const uint32_t G = p.HQ / p.HKV;
     const int lane = threadIdx.x & 31;
     const uint32_t kvh = blockIdx.x % p.HKV, bt = blockIdx.x / p.HKV;
-    const rows_t rw = block_rows(tab, bt, G, RW);
+    // the sequence of the tile (one-token sequences: tile = sequence) and its position (written before the step) before the wait
+    rows_t rw;
+    rw.sq = bt, rw.i0 = 0, rw.n_tok = 1;
+    const uint32_t pos0 = pos0_of(tab, bt);
+    rw.pos_last = pos0;
+    qml_tensor_griddep_wait();
     for (uint32_t r = threadIdx.x >> 5; r < RW; r += 8)
     {
         const uint32_t ti = r / G;
         if (ti >= rw.n_tok)
             break;
-        const uint32_t pos = pos0_of(tab, rw.sq) + rw.i0 + ti, head = kvh * G + r % G, z0 = key_lo(p, pos) / SPLIT, nz = pos / SPLIT + 1 - z0;
+        const uint32_t pos = pos0 + rw.i0 + ti, head = kvh * G + r % G, z0 = key_lo(p, pos) / SPLIT, nz = pos / SPLIT + 1 - z0;
         const uint64_t tok = tab.tok[rw.sq] + rw.i0 + ti;
         const float * rec0 = ws + (((QML_CAST(uint64_t, bt) * p.HKV + kvh) * n_split + z0) * RW + r) * (D + 2);
         const uint64_t zs = QML_CAST(uint64_t, RW) * (D + 2);    // stride between splits
@@ -817,6 +821,13 @@ __global__ void __launch_bounds__(256) combinew_k(const qml_attention_t p, const
 #pragma unroll
         for (int j = 0; j < NC; j++)
             A[j] = 0.f;
+        // the gate's values on their way beside the first splits'
+        const __half * gt = p.gate ? QML_PTR_CAST(const __half *, p.gate) + (tok * p.HQ + head) * D : nullptr;
+        __half gh[NC];
+#pragma unroll
+        for (int j = 0; j < NC; j++)
+            if (gt)
+                gh[j] = gt[32 * j + lane];
         for (uint32_t c0 = 0; c0 < nz; c0 += 32)
         {
             const uint32_t nc = min(32u, nz - c0);
@@ -885,13 +896,12 @@ __global__ void __launch_bounds__(256) combinew_k(const qml_attention_t p, const
                 A[j] = merge1(A[j], 0.f, a, b);
         }
         const float inv = __frcp_rn(Lv);
-        const __half * gt = p.gate ? QML_PTR_CAST(const __half *, p.gate) + (tok * p.HQ + head) * D : nullptr;
 #pragma unroll
         for (int j = 0; j < NC; j++)
         {
             const int c = 32 * j + lane;
             const uint64_t at = (tok * p.HQ + head) * D + c;
-            const float o = finish1(A[j], inv, gt ? __half2float(gt[c]) : NAN);
+            const float o = finish1(A[j], inv, gt ? __half2float(gh[j]) : NAN);
             if (p.out_f32)
                 (QML_PTR_CAST(float *, p.out))[at] = o;
             else
@@ -1126,8 +1136,8 @@ __global__ void __launch_bounds__(128) swapw_k(const qml_attention_t p, const at
     __half * Kw = QML_PTR_CAST(__half *, smem) + QML_CAST(size_t, wi) * KT * LD;                 // per warp [KT][LD] keys (S)
     __half * Vs = QML_PTR_CAST(__half *, smem);                                         // then [128][LD] values (P V, half a split at a time)
     float * sS = QML_PTR_CAST(float *, QML_PTR_CAST(__half *, smem) + QML_CAST(size_t, 4) * KT * LD);       // [SPLIT][8] scores
-    __half * sP = QML_PTR_CAST(__half *, sS + SPLIT * 8);                             // [SPLIT][8] p (f16)
-    float * gs = QML_PTR_CAST(float *, sP + SPLIT * 8);                               // [8 groups][8 heads] group sums
+    __half * sP = QML_PTR_CAST(__half *, sS);                                         // [SPLIT][8][2] p (f16) in its score's place, first half
+    float * gs = sS + SPLIT * 8;                                                      // [8 groups][8 heads] group sums
     float * sM = gs + 64;                                                  // [4 warps][8] partial maxima
     const uint64_t slot = slot_of(tab, sq);
     const char * kbase = QML_PTR_CAST(const char *, p.pool) + p.k_off + QML_CAST(uint64_t, kvh) * D * 2;
@@ -1239,7 +1249,7 @@ __global__ void __launch_bounds__(128) swapw_k(const qml_attention_t p, const at
                     else
                         pv = exp2f(d);
                 }
-                sP[(gi * 32 + j + 4 * k) * 8 + h] = __float2half_rn(pv);
+                sP[((gi * 32 + j + 4 * k) * 8 + h) * 2] = __float2half_rn(pv);   // (this thread's own scores, read above)
                 sj = __fadd_rn(sj, pv);
             }
             const float pair = __fadd_rn(sj, __shfl_xor_sync(0xffffffffu, sj, 1));    // s0 + s1 (lanes j 0, 1), s2 + s3
@@ -1273,7 +1283,8 @@ __global__ void __launch_bounds__(128) swapw_k(const qml_attention_t p, const at
         for (int ks = 0; ks < 2; ks++)
         {
             const uint32_t kr = k0 - kb + ks * 16 + 2 * t;
-            __half2 h0 = __halves2half2(sP[kr * 8 + g], sP[(kr + 1) * 8 + g]), h1 = __halves2half2(sP[(kr + 8) * 8 + g], sP[(kr + 9) * 8 + g]);
+            const __half * pk = sP + (kr * 8 + g) * 2;                     // key kr; a key further: 16 values on
+            __half2 h0 = __halves2half2(pk[0], pk[16]), h1 = __halves2half2(pk[8 * 16], pk[9 * 16]);
             const uint32_t b[2] = {*QML_PTR_CAST(uint32_t *, &h0), *QML_PTR_CAST(uint32_t *, &h1)};
             for (int d = 0; d < DTW; d++)
             {
@@ -1407,8 +1418,8 @@ qml_tensor_status_t launch(bool in_block, const qml_attention_t * p, const atab_
 
 //------------------------------------------------------------
 //Func : launch_combine
-//the combine of one-token rows (16-row tiles), the same bits either way: combinew_k for several sequences whose splits all
-//fit its two batches in flight, combine_k otherwise (its many blocks read a long row's splits faster). H200 D 128 with the
+//the combine of one-token rows (16-row tiles), the same bits either way: combinew_k for sequences whose splits all fit its
+//two batches in flight (B200, D 256 with the split blocks, one sequence of 760 keys: 15.9 -> 15.3 us), combine_k otherwise (its many blocks read a long row's splits faster). H200 D 128 with the
 //split blocks: 32 sequences near position 1,000 27.5 -> 22.3 us, 64 sequences 54.0 -> 39.3; one sequence at 20K would go
 //17.7 -> 22.8
 //  in: D template; p; tab — one-token sequences; n_split; ws; st
@@ -1417,7 +1428,7 @@ qml_tensor_status_t launch(bool in_block, const qml_attention_t * p, const atab_
 template <int D>
 void launch_combine(const qml_attention_t * p, const atab_t & tab, uint32_t n_split, const float * ws, cudaStream_t st)
 {
-    if (tab.n > 1 && n_split <= 2 * (32 / (D / 32)))
+    if (n_split <= 2 * (32 / (D / 32)))
         qml_tensor_launch(combinew_k<D, 16>, dim3(tab.n * p->HKV), dim3(256), 0, st, *p, tab, n_split, ws);
     else
         qml_tensor_launch(combine_k<D, 16>, dim3(QML_CAST(unsigned, QML_CAST(uint64_t, tab.n) * 16 * p->HKV)), dim3(D), 0, st, *p, tab, n_split, ws);
@@ -1431,7 +1442,9 @@ void launch_combine(const qml_attention_t * p, const atab_t & tab, uint32_t n_sp
 template <int D>
 qml_tensor_status_t launch_swapw(const qml_attention_t * p, const atab_t & tab, float ls2, uint32_t n_split, float * ws, cudaStream_t st)
 {
-    const size_t sm = QML_CAST(size_t, 4) * KT * (D + 8) * 2 + QML_CAST(size_t, SPLIT) * 8 * (4 + 2) + (64 + 32) * 4;
+    // D 256: 76,160 bytes, three blocks an SM (B200; 80,256 bytes with the p of their own: two, and 64 sequences x 2 KV heads x
+    // 3 splits ran in two waves)
+    const size_t sm = QML_CAST(size_t, 4) * KT * (D + 8) * 2 + QML_CAST(size_t, SPLIT) * 8 * 4 + (64 + 32) * 4;
     int dev = 0, optin = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);

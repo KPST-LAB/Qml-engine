@@ -44,6 +44,7 @@ typedef enum
     QML_CMD_COMPACT      = 9, // merge an I-SKV delta chain into one checkpoint
     QML_CMD_EXPORT_QSF   = 10,
     QML_CMD_IMPORT_QSF   = 11,
+    QML_CMD_CHAT         = 12, // a question by SQL: its row of qml_request; taken by the database interface (server/qml_db_server.h) only
 } qml_cmd_type_t;
 
 //------------------------------------------------------------

@@ -1039,6 +1039,19 @@ const char * dec_kind_why(const qml_exec * x)
 qml_runner_w_t runner_w(const qml_exec * x, qml_tensor_role_t role, int32_t layer);
 
 //------------------------------------------------------------
+//Func : is_mhc_bf16
+//  in: x — executor (device, hyper-parameters set); L — its layers, weights set
+// out: true for gated hyper-connections with BF16 experts (Qwen4) on compute capability 10.x: the decode path's switches then differ from
+//      the GPU table's (dec_bf16_mma, dec_overlap)
+//------------------------------------------------------------
+bool is_mhc_bf16(const qml_exec * x, const std::vector<qml_runner_layer_t> & L)
+{
+    int cc = 0;
+    cudaDeviceGetAttribute(&cc, cudaDevAttrComputeCapabilityMajor, QML_CAST(int, x->be->device_index));
+    return cc == 10 && x->m->hparams.mhc_rank && x->spec->mhc == QML_SPEC_MHC_GATED && !L.empty() && L.back().gate_exps.type == QML_TENSOR_T_BF16;
+}
+
+//------------------------------------------------------------
 //Func : dec_model_fill
 //the decode path's model description from its layers and the executor (geometry, RoPE, experts, KV pool and its identity
 //block table, expert activation), checked by qml_runner_supported
@@ -1126,7 +1139,9 @@ bool dec_model_fill(qml_exec * x, std::vector<qml_runner_layer_t> & L, const qml
     m.mv_mma_min_s = QML_CAST(uint32_t, std::max<int64_t>(0, qml_env_int(QML_ENV_DEC_INT8_MMA,
                                                                  qml_gpu_tune(QML_CAST(int, x->be->device_index))->mv_mma_min_s)));
     m.mv_mma_order = qml_env_int(QML_ENV_DEC_INT8_MMA_ORDER, qml_gpu_tune(QML_CAST(int, x->be->device_index))->mv_mma_order) ? 1u : 0u;
-    m.dec_bf16_mma = qml_env_int(QML_ENV_DEC_BF16_MMA, qml_gpu_tune(QML_CAST(int, x->be->device_index))->dec_bf16_mma) ? 1u : 0u;
+    // gated hyper-connections with BF16 experts (Qwen4) on compute capability 10.x: on without the environment variable (B200, 32 / 64
+    // users, batch_invariant 1: 1,115 / 1,170 tok/s off, 3,551 / 4,844 on; TENSOR-CORE-PLAN 6.225)
+    m.dec_bf16_mma = qml_env_int(QML_ENV_DEC_BF16_MMA, qml_gpu_tune(QML_CAST(int, x->be->device_index))->dec_bf16_mma || is_mhc_bf16(x, L)) ? 1u : 0u;
     m.dec_overlap = x->dec_overlap && (x->n_gpus == 1 || x->mtp) ? 1u : 0u;                   // runner_open
     m.rs_half = x->rs_half.empty() ? nullptr : x->rs_half.data();
     m.batch_invariant = x->batch_invariant ? 1u : 0u;
@@ -1498,6 +1513,29 @@ void wconv_plan(qml_exec * x, const qml_model_base_t * mb, std::vector<uint32_t>
     // 5.14 us; 328 MB less device memory)
     const qml_device_ops_t * ops = qml_device_ops(QML_CAST(int, x->be->device_index));
     const bool q8r = ops && ops->mhc_q8r;                    // the device's value (RTX 4090, RTX A6000, Jetson AGX Orin and Thor)
+    // a site's down, up and inject weights are read as one type (qml_tensor_mhc_t.w_type): Q8_0R only when all of them are Q8_0,
+    // else bf16 for the whole site (unsloth Qwen4 UD-IQ4_XS: up in Q6_K beside down | inject in Q8_0)
+    auto hc_site = [](qml_tensor_role_t r) -> int
+    {
+        switch (r)
+        {
+        case QML_ROLE_MHC_ATTN_DOWN: case QML_ROLE_MHC_ATTN_UP: case QML_ROLE_MHC_ATTN_INJ: return 1;
+        case QML_ROLE_MHC_FFN_DOWN: case QML_ROLE_MHC_FFN_UP: case QML_ROLE_MHC_FFN_INJ: return 2;
+        case QML_ROLE_MHC_OUT_DOWN: case QML_ROLE_MHC_OUT_UP: return 3;
+        default: return 0;
+        }
+    };
+    auto site_q8 = [&](const qml_tensor_desc_t & d, int site)
+    {
+        for (uint32_t j = 0; j < mb->n_tensors; j++)
+        {
+            const qml_tensor_desc_t & o = mb->tensors[j];
+            if (o.layer == d.layer && hc_site(QML_CAST(qml_tensor_role_t, o.role)) == site &&
+                (qml_gguf_dtype_to_ggml(QML_CAST(qml_dtype_t, o.dtype)) != QML_TENSOR_T_Q8_0 || o.ne[0] % 256))
+                return false;
+        }
+        return true;
+    };
     for (uint32_t i = 0; i < mb->n_tensors; i++)
     {
         const qml_tensor_desc_t & d = mb->tensors[i];
@@ -1505,9 +1543,8 @@ void wconv_plan(qml_exec * x, const qml_model_base_t * mb, std::vector<uint32_t>
         const qml_tensor_role_t r = QML_CAST(qml_tensor_role_t, d.role);
         qml_exec::wconv_t c;
         c.i = i;
-        const bool hc = r == QML_ROLE_MHC_ATTN_DOWN || r == QML_ROLE_MHC_ATTN_UP || r == QML_ROLE_MHC_ATTN_INJ || r == QML_ROLE_MHC_FFN_DOWN ||
-                        r == QML_ROLE_MHC_FFN_UP || r == QML_ROLE_MHC_FFN_INJ || r == QML_ROLE_MHC_OUT_DOWN || r == QML_ROLE_MHC_OUT_UP;
-        if (hc && q8r && gt == QML_TENSOR_T_Q8_0 && d.ne[0] % 256 == 0)
+        const int hc = hc_site(r);
+        if (hc && q8r && site_q8(d, hc))
             c.kind = 5;
         else if ((hc || r == QML_ROLE_PLE_KEY || r == QML_ROLE_PLE_VALUE) && gt >= 0 && qml_tensor_dequant_block(gt, nullptr, nullptr))
             c.kind = 1;
@@ -2619,8 +2656,11 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
     }
     // step overlap: the GPU table's switch, and on without batch invariance (the next step's graph launch, about 1 ms on the
     // host, runs while the GPU computes the current step). --gpus: qml_runner_step_stages (the hand-over and the
-    // tokens queued ahead too), Mistral 5 only so far; not with experts in host memory
-    x->dec_overlap = qml_env_int(QML_ENV_DEC_OVERLAP, qml_gpu_tune(QML_CAST(int, x->be->device_index))->dec_overlap || !x->batch_invariant) != 0;
+    // tokens queued ahead too), Mistral 5 only so far; not with experts in host memory. Batch invariance on: Qwen4 on the B200 without MTP
+    // (tok/s at 32 / 64 users 3,836 / 5,642 -> 3,910 / 5,720, the same bits; the second part of the states 2.1 GB for 64 slots; with MTP
+    // 64 users gained nothing)
+    x->dec_overlap = qml_env_int(QML_ENV_DEC_OVERLAP, qml_gpu_tune(QML_CAST(int, x->be->device_index))->dec_overlap || !x->batch_invariant ||
+                                                          (is_mhc_bf16(x, L) && !x->mtp && !x->expert_host)) != 0;
     if (x->n_gpus > 1 ? x->spec->layer != QML_SPEC_LAYER_WIDE || x->expert_host : x->spec->layer == QML_SPEC_LAYER_WIDE)
         x->dec_overlap = false;
     // recurrent and n-gram states in two parts of 2 n_slots rows (qml_runner_model_t.rs_half): an MTP check keeps the states
@@ -3824,98 +3864,163 @@ int draft_take(qml_exec * x, uint32_t slot, uint64_t owner, int32_t pos0, uint32
     return 0;
 }
 
+constexpr uint32_t k_draft_rows = 16;      // rows of a step with proposals at most: what the device sets' several-row matvec takes at once
+constexpr uint32_t k_draft_min = 4;        // rows of a sequence at least when several share them (3 proposals)
+
+//------------------------------------------------------------
+//Func : draft_rows
+//  in: x
+// out: rows of a decode step with proposals at most (the runner's step holds max(slots, proposals + 1) rows: runner_open)
+//------------------------------------------------------------
+uint32_t draft_rows(const qml_exec * x)
+{
+    return std::min(k_draft_rows, std::max(x->n_slots, x->dft_n + 1));
+}
+
 //------------------------------------------------------------
 //Func : draft_step
-//one greedy decode row with the drafter (qml_exec_set_draft): the row's token and the proposals of the step before (the
-//leading ones given) checked — batch_invariant 1: as rows of one decode step of the slot (each row's bits those of decoding
-//it alone, its id drawn as the decode step draws it: the tokens of decoding without the drafter); 0: one prefill pass, each
-//row's greedy id from its final-norm row (the drafter's argmax over the output layer) — the proposals kept while each
-//equals the id drawn before it, the kept rows' context to the drafter, then its
-//proposals after the last id drawn
-//  in: x; batch — one sequence, one row (n_drafts > 1, drafts_out, accepted_out, tokens_out)
+//a greedy decode row of each sequence with the drafter (qml_exec_set_draft): the row's token and the proposals of the step
+//before (the leading ones given) checked — batch_invariant 1: as rows of one decode step of the slots (each row's bits those
+//of decoding it alone, its id drawn as the decode step draws it: the tokens of decoding without the drafter), several
+//sequences sharing the draft_rows rows evenly; 0: one prefill pass of one sequence, each row's greedy id from its
+//final-norm row (the drafter's argmax over the output layer) — the proposals kept while each equals the id drawn before it,
+//the kept rows' context to the drafter, then its proposals after the last id drawn
+//  in: x; batch — sequences of one row (n_drafts > 1, drafts_out, accepted_out, tokens_out); more than one: batch_invariant 1
 // out: status
 //------------------------------------------------------------
 qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
 {
-    const qml_batch_seq_t & sq = batch->seqs[0];
-    const uint32_t slot = QML_CAST(uint32_t, sq.slot), nd = batch->n_drafts, E = x->m->hparams.n_embd;
-    const int32_t p = sq.pos0;
-    std::vector<int32_t> toks(1, batch->tokens[sq.tok_offset]);
-    for (uint32_t j = 0; j < nd && batch->drafts_in && batch->drafts_in[j] >= 0 && QML_CAST(uint32_t, p) + 1 + toks.size() <= x->max_tokens; j++)
-        toks.push_back(batch->drafts_in[j]);
-    const uint32_t n = QML_CAST(uint32_t, toks.size());
-    for (uint32_t j = 0; j < nd; j++)
+    const uint32_t S = batch->n_seqs, nd = batch->n_drafts, E = x->m->hparams.n_embd;
+    const uint32_t np = S > 1 ? std::min(nd, draft_rows(x) / S - 1) : nd;   // a sequence's proposals
+    std::vector<int32_t> toks;
+    std::vector<uint32_t> at(S + 1, 0);                             // sequence s's rows: at[s] .. at[s + 1]
+    qml_status_t st = QML_OK;
+    for (uint32_t j = 0; j < S * nd; j++)
         batch->drafts_out[j] = -1, batch->accepted_out[j] = -1;
-    qml_status_t st = qml_kv_pool_reserve(x->pool, slot, QML_CAST(uint32_t, p) + n);
-    if (st != QML_OK)
-        return st;
-    if (x->ring_r)
+    for (uint32_t s = 0; s < S; s++)
     {
-        std::vector<int64_t> at;
-        uint32_t nr = 0, rb = 0;
-        bool rc = false;
-        if ((st = ring_prepare(x, slot, QML_CAST(uint32_t, p), n, at, &nr, &rb, &rc)) != QML_OK)
+        const qml_batch_seq_t & sq = batch->seqs[s];
+        const uint32_t slot = QML_CAST(uint32_t, sq.slot), p = QML_CAST(uint32_t, sq.pos0);
+        const int32_t * dr = batch->drafts_in ? batch->drafts_in + s * nd : nullptr;
+        toks.push_back(batch->tokens[sq.tok_offset]);
+        for (uint32_t j = 0; j < np && dr && dr[j] >= 0 && p + 2 + j <= x->max_tokens; j++)
+            toks.push_back(dr[j]);
+        at[s + 1] = QML_CAST(uint32_t, toks.size());
+        const uint32_t n = at[s + 1] - at[s];
+        if ((st = qml_kv_pool_reserve(x->pool, slot, p + n)) != QML_OK)
             return st;
+        if (x->ring_r)
+        {
+            std::vector<int64_t> ra;
+            uint32_t nr = 0, rb = 0;
+            bool rc = false;
+            if ((st = ring_prepare(x, slot, p, n, ra, &nr, &rb, &rc)) != QML_OK)
+                return st;
+        }
     }
+    const uint32_t N = at[S];
     const int64_t t0 = now_us();
-    std::vector<int32_t> ids(n, -1);
+    std::vector<int32_t> ids(N, -1);
     std::string err;
     if (x->batch_invariant)
     {
         // batch_invariant 1: the rows as rows of one decode step (each by the decode kernels as alone at its row, its id drawn
         // as the decode step draws it): the ids those of decoding without the drafter
-        const qml_sampling_params_t & sp = *batch->sampling[0];
-        std::vector<qml_runner_seq_t> ds(n);
-        std::vector<float> tp(n, sp.temperature), tpp(n, sp.top_p), mp(n, sp.min_p);
-        std::vector<int32_t> tk(n, sp.top_k);
-        std::vector<uint64_t> sd(n, sp.seed);
-        for (uint32_t j = 0; j < n; j++)
-            ds[j] = { toks[j], slot, QML_CAST(uint32_t, p) + j, p + sq.pos_delta + QML_CAST(int32_t, j), sq.think_off ? 1u : 0u, 0u, 0 };
-        st = qml_runner_step_tokens(x->dec, ds.data(), n, tp.data(), tk.data(), tpp.data(), mp.data(), sd.data(), ids.data());
+        std::vector<qml_runner_seq_t> ds(N);
+        std::vector<float> tp(N), tpp(N), mp(N);
+        std::vector<int32_t> tk(N);
+        std::vector<uint64_t> sd(N);
+        for (uint32_t s = 0; s < S; s++)
+        {
+            const qml_batch_seq_t & sq = batch->seqs[s];
+            const qml_sampling_params_t & sp = *batch->sampling[s];
+            for (uint32_t i = at[s]; i < at[s + 1]; i++)
+            {
+                const uint32_t j = i - at[s];
+                ds[i] = { toks[i], QML_CAST(uint32_t, sq.slot), QML_CAST(uint32_t, sq.pos0) + j, sq.pos0 + sq.pos_delta + QML_CAST(int32_t, j), sq.think_off ? 1u : 0u, 0u, 0 };
+                tp[i] = sp.temperature, tpp[i] = sp.top_p, mp[i] = sp.min_p, tk[i] = sp.top_k, sd[i] = sp.seed;
+            }
+        }
+        st = qml_runner_step_tokens(x->dec, ds.data(), N, tp.data(), tk.data(), tpp.data(), mp.data(), sd.data(), ids.data());
         cudaDeviceSynchronize();
     }
     else
     {
-        qml_runner_pass_seq_t ps = { slot, QML_CAST(uint32_t, p), n, p + sq.pos_delta, 0, 0, 0, sq.think_off ? 1u : 0u, n };
-        std::vector<float> hrow(QML_CAST(size_t, n) * E);
-        qml_runner_hidden_t hid = { 0, n, hrow.data() };
+        const qml_batch_seq_t & sq = batch->seqs[0];
+        qml_runner_pass_seq_t ps = { QML_CAST(uint32_t, sq.slot), QML_CAST(uint32_t, sq.pos0), N, sq.pos0 + sq.pos_delta, 0, 0, 0, sq.think_off ? 1u : 0u, N };
+        std::vector<float> hrow(QML_CAST(size_t, N) * E);
+        qml_runner_hidden_t hid = { 0, N, hrow.data() };
         st = qml_runner_prefill_out(x->dec, toks.data(), &ps, 1, nullptr, nullptr, 0, &hid, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
         cudaDeviceSynchronize();
-        if (st == QML_OK && dflash2_argmax(x->dft, hrow.data(), n, ids.data(), err) != 0)
+        if (st == QML_OK && dflash2_argmax(x->dft, hrow.data(), N, ids.data(), err) != 0)
             st = qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_IO), "--draft-model: %s", err.c_str());
     }
     const int64_t t1 = now_us();
-    if (st != QML_OK)
+    x->dft_us[0] += t1 - t0;
+    std::vector<uint32_t> dsl;                                      // the sequences the drafter goes on with: slots, anchors, positions, places
+    std::vector<int32_t> dan, dps;
+    std::vector<int32_t *> dto;
+    for (uint32_t s = 0; s < S; s++)
     {
-        if (x->ring_r)
-            x->rs_pos[slot] = -1, std::fill(x->ring_row[slot].begin(), x->ring_row[slot].end(), -1);
-        x->dft_end[slot] = -1;
-        return st;
+        const qml_batch_seq_t & sq = batch->seqs[s];
+        const uint32_t slot = QML_CAST(uint32_t, sq.slot), n = at[s + 1] - at[s];
+        if (st != QML_OK)
+        {
+            if (x->ring_r)
+                x->rs_pos[slot] = -1, std::fill(x->ring_row[slot].begin(), x->ring_row[slot].end(), -1);
+            x->dft_end[slot] = -1;
+            continue;
+        }
+        const int32_t * tk = toks.data() + at[s], * id = ids.data() + at[s];
+        uint32_t a = 0;
+        batch->tokens_out[s] = id[0];
+        while (a + 1 < n && tk[a + 1] == id[a])
+        {
+            batch->accepted_out[s * nd + a] = id[a + 1];
+            a++;
+        }
+        x->rs_pos[slot] = sq.pos0 + QML_CAST(int32_t, a) + 1, x->rs_owner[slot] = sq.owner_hash;
+        x->dft_steps++, x->dft_proposed += n - 1, x->dft_accepted += a;
+        // the kept rows' context, then the proposals after the last id drawn (at pos0 + a + 1)
+        const int64_t t2 = now_us();
+        if (draft_take(x, slot, sq.owner_hash, sq.pos0, at[s], a + 1) == 0)
+            dsl.push_back(slot), dan.push_back(id[a]), dps.push_back(sq.pos0 + QML_CAST(int32_t, a) + 1), dto.push_back(batch->drafts_out + s * nd);
+        x->dft_us[2] += now_us() - t2;
     }
-    uint32_t a = 0;
-    batch->tokens_out[0] = ids[0];
-    while (a + 1 < n && toks[a + 1] == ids[a])
-    {
-        batch->accepted_out[a] = ids[a + 1];
-        a++;
-    }
-    x->rs_pos[slot] = p + QML_CAST(int32_t, a) + 1, x->rs_owner[slot] = sq.owner_hash;
-    x->dft_steps++, x->dft_proposed += n - 1, x->dft_accepted += a;
-    // the kept rows' context, then the proposals after the last id drawn (at p + a + 1)
-    const int64_t t2 = now_us();
-    const bool took = draft_take(x, slot, sq.owner_hash, p, 0, a + 1) == 0;
     const int64_t t3 = now_us();
-    if (took && dflash2_draft(x->dft, slot, ids[a], p + QML_CAST(int32_t, a) + 1, nd, batch->drafts_out, err) != 0)
+    if (!dsl.empty() && dflash2_draft(x->dft, QML_CAST(uint32_t, dsl.size()), dsl.data(), dan.data(), dps.data(), np, dto.data(), err) != 0)
     {
         qml_log(QML_LOG_WARN, "exec", "--draft-model: %s", err.c_str());
-        for (uint32_t j = 0; j < nd; j++)
-            batch->drafts_out[j] = -1;
+        std::fill(batch->drafts_out, batch->drafts_out + S * nd, -1);
     }
-    const int64_t t4 = now_us();
-    x->dft_us[0] += t1 - t0, x->dft_us[1] += t2 - t1, x->dft_us[2] += t3 - t2, x->dft_us[3] += t4 - t3;
+    x->dft_us[3] += now_us() - t3;
+    if (st != QML_OK)
+        return st;
     x->st.n_forward++;
-    x->st.us_compute += t4 - t0;
+    x->st.us_compute += now_us() - t0;
     return QML_OK;
+}
+
+//------------------------------------------------------------
+//Func : draft_takes
+//  in: x; batch
+// out: true when draft_step takes the pass: a drafter, room for its proposals, every sequence one greedy decode row (more than
+//      one sequence: batch_invariant 1 and k_draft_min rows for each)
+//------------------------------------------------------------
+bool draft_takes(const qml_exec * x, const qml_batch_t * batch)
+{
+    if (!x->dft || batch->n_drafts < 2 || !batch->drafts_out || !batch->accepted_out || !batch->tokens_out || !batch->sampling || batch->n_rows ||
+        batch->n_hidden || (batch->n_seqs > 1 && (!x->batch_invariant || batch->n_seqs * k_draft_min > draft_rows(x))))
+        return false;
+    for (uint32_t s = 0; s < batch->n_seqs; s++)
+    {
+        const qml_batch_seq_t & sq = batch->seqs[s];
+        const qml_sampling_params_t * sp = batch->sampling[s];
+        if (sq.n_tokens != 1 || sq.is_prefill || sq.want_logits != 1 || sq.full_attn || !sp || sp->temperature > 0.0f || sp->ignore_eos ||
+            sp->block_char_china || sp->block_char_other)
+            return false;
+    }
+    return true;
 }
 } // namespace
 
@@ -4161,11 +4266,8 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
     for (uint32_t i = 0; i < batch->n_rows && x->n_gpus > 1; i++)
         if (batch->rows[i].pos_hw || batch->rows[i].n_deepstack || batch->rows[i].bidir)
             return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "--gpus: this model's input rows (images) of a pass are not taken by the layer split");
-    // --draft-model: one greedy decode row with proposal slots (the step before's proposals checked, the next asked for)
-    if (x->dft && batch->n_drafts > 1 && batch->drafts_out && batch->accepted_out && batch->tokens_out && batch->sampling && S == 1 &&
-        batch->seqs[0].n_tokens == 1 && !batch->seqs[0].is_prefill && batch->seqs[0].want_logits == 1 && batch->sampling[0] &&
-        batch->sampling[0]->temperature <= 0.0f && !batch->sampling[0]->ignore_eos && !batch->sampling[0]->block_char_china &&
-        !batch->sampling[0]->block_char_other && !batch->n_rows && !batch->n_hidden && !full)
+    // --draft-model: greedy decode rows with proposal slots (the step before's proposals checked, the next asked for)
+    if (draft_takes(x, batch))
         return draft_step(x, batch);
     if (logits && dec_pass(x, batch))
     {

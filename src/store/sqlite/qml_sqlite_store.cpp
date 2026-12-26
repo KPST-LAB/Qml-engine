@@ -430,6 +430,18 @@ qml_status_t sq_migrate(qml_meta_backend_t * m, int32_t * out_version)
             return a;
         }
     }
+    // 15 -> 16: qml_request.stream; added only when missing
+    stmt_t rc(m, QML_SQL_HAS_REQUEST_STREAM);
+    const bool has_stream = rc && sqlite3_step(rc) == SQLITE_ROW;
+    if (v == 15 && !has_stream)
+    {
+        qml_status_t a = exec_sql(m, QML_SQL_MIGRATE_TO_16);
+        if (a != QML_OK)
+        {
+            exec_sql(m, QML_SQL_ROLLBACK);
+            return a;
+        }
+    }
     qml_status_t r = exec_sql(m, QML_SQL_BEGIN QML_DDL_ALL);
     if (r == QML_OK)
         r = exec_sql(m, QML_SQL_SET_VERSION_COMMIT);
@@ -621,6 +633,16 @@ qml_status_t sq_rig_lex_in(qml_meta_backend_t * m, uint64_t scope_hash, uint64_t
     return rc == SQLITE_DONE || rc == SQLITE_ROW ? QML_OK : db_err(m, "memory lex session");
 }
 
+//------------------------------------------------------------
+//Func : sq_sync_full
+//  in: m — backend; on — 1 = a commit waits for the disk, 0 = it does not
+// out: QML_OK, QML_ERR_IO
+//------------------------------------------------------------
+qml_status_t sq_sync_full(qml_meta_backend_t * m, int on)
+{
+    return exec_sql(m, on ? QML_SQL_PRAGMA_SYNC_FULL : QML_SQL_PRAGMA_SYNC_NORMAL);
+}
+
 const qml_meta_ops_t k_sqlite_ops = {
     sq_open, sq_close, sq_migrate, sq_begin, sq_commit, sq_rollback, mo_savepoint, mo_fence, mo_session_alloc, mo_session_get,
     mo_session_put, mo_session_del, mo_session_lock, mo_session_renew, mo_session_unlock, mo_session_set_date, mo_log_append, mo_log_read,
@@ -634,6 +656,8 @@ const qml_meta_ops_t k_sqlite_ops = {
     mo_block_delete_archive, mo_seg_mac_put, mo_seg_mac_get, mo_audit_head, mo_turn_span, mo_turn_rows, mo_turn_near,
     sq_rig_lex_in, mo_session_set_vocab, mo_rig_time_rows, mo_rig_segments, mo_rig_segment_put,
     mo_images, mo_image_put, mo_rig_vec_put, mo_key_owners,
+    mo_request_claim, mo_request_put, mo_request_pending, mo_request_wanted, mo_request_recover, sq_sync_full,
+    mo_request_part, nullptr,
 };
 } // namespace
 

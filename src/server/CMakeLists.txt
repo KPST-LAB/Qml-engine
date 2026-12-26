@@ -24,7 +24,7 @@ if(EVENT_CORE_LIB AND EVENT_EXTRA_LIB AND EVENT_PTHREADS_LIB AND EVENT_INCLUDE)
     file(WRITE ${PROJECT_BINARY_DIR}/gen/qml_docs_page.h
          "// generated from qml_docs.html by CMake; do not edit\n"
          "static const char k_docs_html[] = R\"QMLDOCS(${QML_DOCS_TEXT})QMLDOCS\";\n")
-    add_library(qml_server_obj OBJECT qml_server.cpp)
+    add_library(qml_server_obj OBJECT qml_server.cpp qml_db_server.cpp)
     set_target_properties(qml_server_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(qml_server_obj PUBLIC ${EVENT_INCLUDE})
     target_include_directories(qml_server_obj PRIVATE ${PROJECT_BINARY_DIR}/gen)
@@ -48,3 +48,11 @@ if(EVENT_CORE_LIB AND EVENT_EXTRA_LIB AND EVENT_PTHREADS_LIB AND EVENT_INCLUDE)
 else()
     message(STATUS "libevent (core, extra, pthreads) not found: server and qml_serve not built")
 endif()
+
+# qml_udf.so: SQLite functions that ask the engine through its own database (qml_serve --interface db); a client of the
+# engine, linked with none of its libraries
+add_library(qml_udf MODULE udf/qml_udf.cpp)
+set_target_properties(qml_udf PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
+get_target_property(QML_SQLITE_INC ${QML_SQLITE_TARGET} INTERFACE_INCLUDE_DIRECTORIES)
+target_include_directories(qml_udf PRIVATE ${QML_SQLITE_INC})
+target_link_libraries(qml_udf PRIVATE ${CMAKE_DL_LIBS})

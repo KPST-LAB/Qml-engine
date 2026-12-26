@@ -298,3 +298,11 @@ textarea.in.mono{font-size:12.5px;line-height:1.6}
 /* the user's message: its copy button shows on hover (always on touch screens) */
 .m-user-act{opacity:0;transition:opacity .15s}.m-user:hover .m-user-act,.m-user:focus-within .m-user-act{opacity:1}
 @media (hover:none){.m-user-act{opacity:1}}
+.castgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px}
+.castlist{max-height:60vh;overflow:auto}
+.castitem{display:flex;flex-direction:column;align-items:center;gap:6px;padding:8px 4px;border:1px solid var(--b1);border-radius:var(--r2);background:#fff;color:var(--t1);cursor:pointer}
+.castitem[aria-pressed=true]{border-color:var(--blue);box-shadow:0 0 0 1px var(--blue) inset}
+.castpic{display:flex;align-items:center;justify-content:center;border-radius:50%;flex:none}
+.castown{width:64px;height:64px;background:#eee no-repeat -10px -6px/252px 168px}
+.castnew{width:64px;height:64px;border:1px dashed var(--b1);color:var(--t2,inherit)}
+.castitem .ell{max-width:100%}

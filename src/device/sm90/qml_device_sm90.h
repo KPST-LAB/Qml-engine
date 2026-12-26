@@ -101,6 +101,15 @@ qml_tensor_status_t sm90_dense(const qml_tensor_dense_call_t * c, cudaStream_t s
 int sm90_dense_set_supported(const qml_tensor_dense_call_t * c, uint32_t n);
 qml_tensor_status_t sm90_dense_set(const qml_tensor_dense_call_t * c, uint32_t n, cudaStream_t st);
 
+//------------------------------------------------------------
+//Func : sm90_mvq_rows_supported / sm90_mvq_rows
+//the device set's mvq_rows_supported / mvq_rows (device/qml_device.h; qml_device_sm90_mv.cu)
+//  in: as qml_device_ops_t
+// out: as qml_device_ops_t
+//------------------------------------------------------------
+int sm90_mvq_rows_supported(const qml_tensor_mv_t * p);
+qml_tensor_status_t sm90_mvq_rows(const qml_tensor_mv_t * p, cudaStream_t st);
+
 #ifdef __cplusplus
 }
 #endif

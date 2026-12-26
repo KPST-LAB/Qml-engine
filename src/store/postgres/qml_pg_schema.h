@@ -22,11 +22,12 @@
 #ifndef QML_PG_SCHEMA_H
 #define QML_PG_SCHEMA_H
 
-#define QML_PG_SCHEMA_VERSION 6   // 2: qml_iskv_segment.mac (keyed MAC of sessions without the encryption option);
+#define QML_PG_SCHEMA_VERSION 7   // 2: qml_iskv_segment.mac (keyed MAC of sessions without the encryption option);
                                   // 3: qml_tenant generation caps (max_tokens, max_n, max_grammar_bytes, grammar_ms);
                                   // 4: qml_session.vocab_fp (tokenizer of the token log);
                                   // 5: qml_rig_segment (segment starts of --rig-segments);
-                                  // 6: qml_image (images of a session's rows)
+                                  // 6: qml_image (images of a session's rows);
+                                  // 7: qml_request, qml_request_part, qml_chat, qml_session_delete (questions by SQL)
 
 //------------------------------------------------------------
 //Func : QML_PG_ADVISORY_KEY
@@ -142,5 +143,133 @@
     "DROP TRIGGER IF EXISTS qml_control_notify ON qml_control_cmd;"                                            \
     "CREATE TRIGGER qml_control_notify AFTER INSERT ON qml_control_cmd "                                       \
     "FOR EACH STATEMENT EXECUTE FUNCTION qml_control_notify();"
+
+//------------------------------------------------------------
+//Func : QML_PG_DDL_REQUEST
+//questions by SQL, run once for a database below schema 7 (not at every start: CREATE TRIGGER and ALTER TABLE wait for the
+//transactions of callers that wait for an engine). qml_request, qml_request_part: as in SQLite, and kind 0 = a row that a
+//program put and removes itself, 1 = the question of CALL qml_chat, 2 = CALL qml_session_delete.
+//Rights: a user gets columns of qml_request only (docs/manual/db-interface.md), never qml_control_cmd. The row's user is
+//current_user (default, not granted), rows of others are hidden (row-level security), and the command is put by the trigger
+//qml_request_post, which runs as the owner; PUBLIC may not execute it: a trigger of somebody's own table would delete sessions.
+//A CALL holds the advisory lock (oid of qml_request, cmd_id) until it ends in any way: a free lock = nobody waits
+//(pg_request_wanted). The oid keeps the stores of one database apart.
+//------------------------------------------------------------
+static const char * const QML_PG_DDL_REQUEST = R"SQL(
+CREATE TABLE IF NOT EXISTS qml_request (
+  cmd_id BIGINT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'local', user_id TEXT NOT NULL DEFAULT current_user,
+  session_id TEXT NOT NULL DEFAULT '', text TEXT NOT NULL, max_tokens BIGINT NOT NULL DEFAULT 0,
+  temperature DOUBLE PRECISION NOT NULL DEFAULT 0, think BIGINT NOT NULL DEFAULT 0, rig_off BIGINT NOT NULL DEFAULT 0,
+  reply TEXT, error TEXT NOT NULL DEFAULT '', n_prompt BIGINT NOT NULL DEFAULT 0, n_generated BIGINT NOT NULL DEFAULT 0,
+  n_restored BIGINT NOT NULL DEFAULT 0, n_archived BIGINT NOT NULL DEFAULT 0, n_injected BIGINT NOT NULL DEFAULT 0,
+  stream BIGINT NOT NULL DEFAULT 0, kind BIGINT NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_request_call ON qml_request (cmd_id) WHERE kind <> 0;
+CREATE TABLE IF NOT EXISTS qml_request_part (
+  cmd_id BIGINT NOT NULL REFERENCES qml_request ON DELETE CASCADE, seq BIGINT NOT NULL, text TEXT NOT NULL,
+  PRIMARY KEY (cmd_id, seq));
+ALTER TABLE qml_request ENABLE ROW LEVEL SECURITY;
+ALTER TABLE qml_request_part ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS qml_request_own ON qml_request;
+CREATE POLICY qml_request_own ON qml_request USING (user_id = current_user::text) WITH CHECK (user_id = current_user::text);
+DROP POLICY IF EXISTS qml_request_part_own ON qml_request_part;
+CREATE POLICY qml_request_part_own ON qml_request_part FOR SELECT
+  USING (EXISTS (SELECT 1 FROM qml_request q WHERE q.cmd_id = qml_request_part.cmd_id));
+DO $do$ BEGIN
+EXECUTE format($f$
+CREATE OR REPLACE FUNCTION %1$I.qml_request_post() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = %1$I, pg_temp AS $b$
+DECLARE who text := NEW.tenant_id || '::' || NEW.user_id;
+BEGIN
+  IF NEW.cmd_id IS NOT NULL THEN RETURN NEW; END IF;       -- the owner put the command itself
+  IF strpos(NEW.tenant_id, '::') + strpos(NEW.user_id, '::') > 0 THEN RAISE EXCEPTION 'tenant or user contains ::'; END IF;
+  IF NEW.kind = 2 AND NEW.session_id = '' THEN RAISE EXCEPTION 'no session named'; END IF;
+  INSERT INTO %1$I.qml_control_cmd (target_pid, cmd_type, target_key, issuer, created_at)
+    VALUES (0, CASE WHEN NEW.kind = 2 THEN 8 ELSE 12 END, CASE WHEN NEW.session_id = '' THEN '' ELSE who || '::' || NEW.session_id END,
+            who, extract(epoch FROM now())::bigint) RETURNING cmd_id INTO NEW.cmd_id;
+  RETURN NEW;
+END $b$;
+REVOKE EXECUTE ON FUNCTION %1$I.qml_request_post() FROM PUBLIC;
+DROP TRIGGER IF EXISTS qml_request_post ON %1$I.qml_request;
+CREATE TRIGGER qml_request_post BEFORE INSERT ON %1$I.qml_request FOR EACH ROW EXECUTE FUNCTION %1$I.qml_request_post();
+
+CREATE OR REPLACE FUNCTION %1$I.qml_request_notify() RETURNS trigger LANGUAGE plpgsql AS $b$
+BEGIN PERFORM pg_notify('qml_request', NEW.cmd_id::text); RETURN NULL; END $b$;
+DROP TRIGGER IF EXISTS qml_request_notify ON %1$I.qml_request;
+CREATE TRIGGER qml_request_notify AFTER UPDATE ON %1$I.qml_request FOR EACH ROW WHEN (NEW.stream = 1)
+  EXECUTE FUNCTION %1$I.qml_request_notify();
+DROP TRIGGER IF EXISTS qml_request_notify ON %1$I.qml_request_part;
+CREATE TRIGGER qml_request_notify AFTER INSERT ON %1$I.qml_request_part FOR EACH ROW EXECUTE FUNCTION %1$I.qml_request_notify();
+
+CREATE OR REPLACE FUNCTION %1$I.qml_request_deleted() RETURNS trigger LANGUAGE plpgsql AS $b$
+BEGIN                                                      -- the end of a session's delete, for its CALL
+  IF NEW.status = 2 THEN DELETE FROM %1$I.qml_request WHERE cmd_id = NEW.cmd_id;
+  ELSE UPDATE %1$I.qml_request SET error = CASE WHEN (-NEW.result & 65535) = 9 THEN 'busy'
+         ELSE 'the session was not deleted (' || NEW.result || ')' END WHERE cmd_id = NEW.cmd_id;
+  END IF;
+  RETURN NULL;
+END $b$;
+DROP TRIGGER IF EXISTS qml_request_deleted ON %1$I.qml_control_cmd;
+CREATE TRIGGER qml_request_deleted AFTER UPDATE ON %1$I.qml_control_cmd FOR EACH ROW WHEN (NEW.cmd_type = 8 AND NEW.status >= 2)
+  EXECUTE FUNCTION %1$I.qml_request_deleted();
+
+CREATE OR REPLACE PROCEDURE %1$I.qml_chat(INOUT session text, IN text text, INOUT reply text DEFAULT NULL,
+  IN max_tokens integer DEFAULT 1024, IN think boolean DEFAULT NULL, IN timeout_ms integer DEFAULT 300000) LANGUAGE plpgsql AS $b$
+DECLARE
+  id bigint; k integer; t integer := '%1$I.qml_request'::regclass::oid::integer; ses text; rep text; err text; began timestamptz := clock_timestamp();
+BEGIN
+  INSERT INTO %1$I.qml_request (session_id, text, max_tokens, think, kind)
+    VALUES (coalesce(qml_chat.session, ''), qml_chat.text, qml_chat.max_tokens, CASE qml_chat.think WHEN true THEN 2 WHEN false THEN 1 ELSE 0 END, 1)
+    RETURNING cmd_id INTO id;
+  k := (id & 2147483647)::integer;
+  PERFORM pg_advisory_lock(t, k), set_config('synchronous_commit', 'off', true);
+  COMMIT;                                                  -- the engine sees the question
+  SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+  PERFORM pg_advisory_xact_lock(t, k);
+  PERFORM pg_advisory_unlock(t, k);
+  LOOP
+    SELECT q.session_id, q.reply, q.error INTO ses, rep, err FROM %1$I.qml_request q WHERE q.cmd_id = id;
+    IF NOT FOUND THEN RAISE EXCEPTION 'the question was removed'; END IF;
+    EXIT WHEN rep IS NOT NULL OR err <> '';
+    IF clock_timestamp() > began + qml_chat.timeout_ms * interval '1 millisecond' THEN
+      err := 'no answer within ' || qml_chat.timeout_ms || ' ms';
+      EXIT;
+    END IF;
+    PERFORM pg_sleep(CASE WHEN clock_timestamp() < began + interval '1 second' THEN 0.002 ELSE 0.01 END);
+  END LOOP;
+  DELETE FROM %1$I.qml_request q WHERE q.cmd_id = id;      -- not answered yet: cancels it
+  COMMIT;
+  IF err <> '' THEN RAISE EXCEPTION '%%', err; END IF;
+  session := ses;
+  reply := rep;
+END $b$;
+
+CREATE OR REPLACE PROCEDURE %1$I.qml_session_delete(IN session text) LANGUAGE plpgsql AS $b$
+DECLARE
+  id bigint; k integer; t integer := '%1$I.qml_request'::regclass::oid::integer; err text;
+BEGIN
+  FOR n IN 1 .. 100 LOOP
+    INSERT INTO %1$I.qml_request (session_id, text, kind) VALUES (coalesce(qml_session_delete.session, ''), '', 2) RETURNING cmd_id INTO id;
+    k := (id & 2147483647)::integer;
+    PERFORM pg_advisory_lock(t, k);
+    COMMIT;
+    SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+    PERFORM pg_advisory_xact_lock(t, k);
+    PERFORM pg_advisory_unlock(t, k);
+    LOOP
+      SELECT q.error INTO err FROM %1$I.qml_request q WHERE q.cmd_id = id;
+      IF NOT FOUND THEN RETURN; END IF;
+      EXIT WHEN err <> '';
+      PERFORM pg_sleep(0.005);
+    END LOOP;
+    DELETE FROM %1$I.qml_request q WHERE q.cmd_id = id;
+    COMMIT;
+    IF err <> 'busy' THEN RAISE EXCEPTION '%%', err; END IF;
+    PERFORM pg_sleep(0.05);                                -- the last turn is still being stored
+  END LOOP;
+  RAISE EXCEPTION 'the session is in use';
+END $b$;
+$f$, current_schema());
+END $do$;
+)SQL";
 
 #endif // QML_PG_SCHEMA_H

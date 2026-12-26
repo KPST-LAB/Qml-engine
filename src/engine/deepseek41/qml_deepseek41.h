@@ -21,7 +21,7 @@ struct deepseek41_opts_t
     std::string engram;       // eng.bin
     int         slots = 8;    // sequences at once
     int         ctx = 4096;   // positions a sequence holds
-    int         tmax = 512;   // rows a pass holds (route ids of a pass up to 4,096: tmax x 6)
+    int         tmax = 0;     // rows a pass holds; 0: one GPU 512 (its cache kernel takes 4,096 route ids: tmax x 6), two GPUs 2,048
     int         expert_cpu = 0;   // CPU workers for the experts in RAM (0: off)
     int         gpus = 1;         // 1, or 2: tensor parallel over GPUs 0 and 1 (every expert on the GPUs)
     int         mtp_tokens = 0;   // 0, or 5 (with gpus 2): DSpark drafts of the model's own drafter layers (deepseek41_spec_step)

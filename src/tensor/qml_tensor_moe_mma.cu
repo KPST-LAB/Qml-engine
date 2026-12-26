@@ -16,6 +16,7 @@
 //   mmaq_k<GU> mma_k for quantized experts (block types of 32 or 256 values): whole blocks of the weight tile go through the ring
 //              as they are and are decoded in shared memory to the bf16 values of qml_tensor_dequant_bf16_experts, so the results
 //              are mma_k's on the expanded weights without writing and reading them in global memory
+//              A device kind may take both products of a pass of few rows an expert (qml_tensor_moe_ffn_t.products: B200)
 //   wsum_k     a token's slots added in order (each product rounded)
 // A gathered row's results depend only on its own column: the same bits for any routing or pass size.
 // Every kernel waits first (qml_tensor_griddep_wait; mma_k's down on sm_100 after its first weight loads) and is launched by qml_tensor_launch (PDL, tensor/qml_tensor_launch.cuh).
@@ -116,7 +117,7 @@ __device__ __forceinline__ void mma16816(float * d, const uint32_t * a, const ui
 //the ranking): token t's input row as bf16, read and converted once (a thread converts 8 values, all loaded before their
 //conversion; two 16-byte loads when the input rows are 16-byte aligned); mma_k reads a chunk's rows through tok, so no row is
 //copied per entry
-//  in: ids, ids_nb1 (bytes); k; n_tok; n_expert; np; gidx (out) [n_tok k]; chunks (out); meta (out): chunks, rows; tok (out)
+//  in: ids, ids_nb1 (bytes); k; n_tok; n_expert; np; gidx (out) [n_tok k]; chunks (out); meta (out): chunks, rows, 0, 0; tok (out)
 //      [rows]: the token of a gathered row; in, in_nb2 (bytes), wide — input rows 16-byte aligned; hidden (a multiple of 8);
 //      xb (out) [n_tok][hidden]
 // out: none
@@ -187,7 +188,7 @@ __global__ void __launch_bounds__(1024) route_k(const int32_t * ids, size_t ids_
                 chunks[cbase[e] + j] = { e, base[e] + j * np, min(np, c - j * np), 0 };
         }
         if (e == QML_CAST(int, blockDim.x) - 1)
-            meta[0] = qo + q, meta[1] = ro + r;
+            meta[0] = qo + q, meta[1] = ro + r, meta[2] = meta[3] = 0;
     }
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += blockDim.x)
@@ -784,7 +785,11 @@ qml_tensor_status_t qml_tensor_moe_mma_ffn(qml_tensor_moe_mma_t * m, const qml_t
         return QML_TENSOR_E_ARG;
     const int E = QML_CAST(int, f->hidden), F = QML_CAST(int, f->width), NE = QML_CAST(int, f->n_expert), k = QML_CAST(int, f->k_used), T = QML_CAST(int, f->n_tokens);
     // chunk width by the mean rows per expert: a wider chunk reads each expert's weights fewer times
-    const int mean = T * k / NE, np = mean <= 12 ? 16 : mean <= 24 ? 32 : 64, NP = f->gate_type == QML_TENSOR_T_BF16 ? np : q_chunk(f->gate_type, f->down_type, np);
+    const int mean = T * k / NE, np = mean <= 12 ? 16 : mean <= 24 ? 32 : 64;
+    // the device kind's products (f->products: the same bits): chunks of 8 rows up to a row an expert (B200: 1 .. 32 tokens 0.4 .. 2 us
+    // shorter than with 16, 64 tokens as long or 0.7 us longer)
+    const bool dev = f->products && f->gate_type == QML_TENSOR_T_BF16 && np == 16 && !f->cache_slot && E % 128 == 0 && F % 128 == 0 && E >= 384 && F >= 384;
+    const int NP = dev ? (T * k <= NE ? 8 : 16) : f->gate_type == QML_TENSOR_T_BF16 ? np : q_chunk(f->gate_type, f->down_type, np);
     const int rows_cap = T * k + NE * NP, chunks_cap = (T * k + NP - 1) / NP + NE;
     auto al = [](size_t b) { return (b + 255) / 256 * 256; };
     // gidx [T k], chunks, meta, tok [rows] (the token of a gathered row), xg bf16 [T][E] (the tokens' rows), act bf16 [rows][F], y f32 [rows][E]
@@ -825,9 +830,20 @@ qml_tensor_status_t qml_tensor_moe_mma_ffn(qml_tensor_moe_mma_t * m, const qml_t
         if (q != QML_TENSOR_OK)
             return q;
     }
-    qml_tensor_status_t r = f->gate_type != QML_TENSOR_T_BF16 ? QML_TENSOR_OK : launch_np<true>(NP, QML_PTR_CAST(const uint8_t *, f->gate), QML_PTR_CAST(const uint8_t *, f->up), f->gate_nb1, F, E, chunks_cap, chunks, meta, xg, tok,
+    if (dev)
+    {
+        qml_tensor_moe_products_t p{};
+        p.gate = f->gate, p.up = f->up, p.down = f->down, p.gate_nb1 = f->gate_nb1, p.down_nb1 = f->down_nb1, p.hidden = f->hidden, p.width = f->width;
+        p.n_expert = f->n_expert, p.np = QML_CAST(uint32_t, NP), p.rows_cap = QML_CAST(uint32_t, rows_cap), p.chunks = chunks, p.meta = meta, p.xb = xg, p.tok = tok;
+        p.act = act, p.y = y;
+        const qml_tensor_status_t q = f->products(&p, st);
+        if (q != QML_TENSOR_OK)
+            return q;
+    }
+    const bool own = f->gate_type == QML_TENSOR_T_BF16 && !dev;
+    qml_tensor_status_t r = !own ? QML_TENSOR_OK : launch_np<true>(NP, QML_PTR_CAST(const uint8_t *, f->gate), QML_PTR_CAST(const uint8_t *, f->up), f->gate_nb1, F, E, chunks_cap, chunks, meta, xg, tok,
                                         act, nullptr, st);
-    if (r == QML_TENSOR_OK && f->gate_type == QML_TENSOR_T_BF16)
+    if (r == QML_TENSOR_OK && own)
         r = launch_np<false>(NP, QML_PTR_CAST(const uint8_t *, f->down), QML_PTR_CAST(const uint8_t *, f->down), f->down_nb1, E, F, chunks_cap, chunks, meta, act, tok, nullptr, y,
                              st);
     if (r != QML_TENSOR_OK)

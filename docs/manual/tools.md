@@ -72,7 +72,7 @@ from the network or the server's files.
 | `document` | `pandoc` 2.19 or later (the tool uses `--embed-resources` and `--sandbox`); the `weasyprint` Python package for PDF; Nanum fonts (NanumSquare, NanumGothic) for Korean text; D2Coding or NanumGothicCoding for code (optional) | none |
 | `diagram` | Graphviz (`dot`); the NanumSquare font | none |
 | `slide` | The `weasyprint` package; poppler-utils (`pdftoppm`) for PNG and for the layout checks; `pandoc` for PPTX; Nanum fonts (NanumSquare, NanumGothic). Optional: Pillow (`PIL`) for the readability checks, skipped without it | none |
-| `image` | A GPU, `torch` and `diffusers`; a model folder in diffusers layout (first one used: Tongyi-MAI/Z-Image-Turbo) | `QML_IMAGE_MODEL` (model folder). Remote mode instead: `QML_IMAGE_REMOTE_URL`, `QML_IMAGE_REMOTE_SECRET_FILE` (the remote server's gateway secret; that server needs `--auth gateway` and a tool policy of tenant `default` that allows `image`) |
+| `image` | A GPU, `torch` and `diffusers`; a model folder in diffusers layout (first one used: Tongyi-MAI/Z-Image-Turbo) | `QML_IMAGE_MODEL` (model folder); `QML_IMAGE_CHARACTERS` (folder for characters, section 3; needs the `opencv-python-headless` package; unset: no characters). Remote mode instead: `QML_IMAGE_REMOTE_URL`, `QML_IMAGE_REMOTE_SECRET_FILE` (the remote server's gateway secret; that server needs `--auth gateway` and a tool policy of tenant `default` that allows `image`) |
 | `video` | Python standard library; a second `qml_serve` serving a video model (Videos API) | `QML_VIDEO_REMOTE_URL`, `QML_VIDEO_REMOTE_KEY_FILE` (one key of the video server's `--api-key-file`) |
 
 Notes:
@@ -167,6 +167,30 @@ tool server: see [generation.md](generation.md) sections 6 and 7.
 
    A good answer has `"is_error": false` and the picture's address in `outputs[0].url`. When the model could not be
    loaded, every call answers with the reason (`image model: ...`).
+
+A result names the seed of the picture. The same prompt, size and seed give the same picture again; a small change of the
+prompt with the same seed keeps most of it.
+
+#### Characters: the same person in several pictures
+
+With `QML_IMAGE_CHARACTERS` in `env` the image server has two more tools, and `image__create` takes `characters`:
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `image__create_character` | `name`, `look` (English: age, hair, face, clothes), `seed` (optional) | A character picture: six close-ups of one invented person on a 1536 x 1024 PNG, kept as the caller's attachment `character-NAME-HHMMSS.png` |
+| `image__list_characters` | `pictures` (optional: also a sheet of the faces) | The example characters of the folder: `number`, `name`, `look` |
+| `image__create` | also `characters`: numbers of examples and links `/v1/qml/attachments/ID/content` of the caller's character pictures. In `prompt`, `{3}` or `{NAME}` stands for the person, once each | The scene, 1536 x 1024 when no size is given |
+
+- The scene is drawn from words. Each head is then drawn again from the character picture and kept only when it is one face
+  at the same angle and closer to the character; the result names the characters whose head stayed as first drawn.
+  Heads turned to the side stay more often, and a smile can come out weaker than written.
+- A character picture belongs to the user who made it. The tool gets it only through the engine, which passes on files the caller may read,
+  and keeps nothing after the call. Any other picture, a photo included, is refused.
+- All pictures of one call together may have 16 MB: about seven own characters in a scene.
+- The folder holds `yunet.onnx` and `sface.onnx` (the face detector and the face recognizer of the OpenCV model zoo) and
+  `characters.json`. Without examples that file is `{"characters": []}`; the form of an example stands in `image.py`.
+- GPU memory: about 37 GB at the peak of a scene with characters. The attention code follows Z-Image's transformer in diffusers;
+  other picture models work without characters only.
 
 ### kind http: a REST service as a tool
 

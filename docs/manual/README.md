@@ -13,6 +13,7 @@ How to build, run and use qml-engine, one document a feature. The full API refer
 | [convert.md](convert.md) | Model files: GGUF, Hugging Face folders and their weight images, `qml_convert`, DeepSeek-V4.1's expert store |
 | [multi-gpu.md](multi-gpu.md) | Models larger than GPU memory and several GPUs: `--gpus`, `--expert-host`, `--expert-peer`, CPU expert workers |
 | [api.md](api.md) | Using the server from OpenAI clients: chat, streaming, tools, images, generation endpoints, engine headers |
+| [db-interface.md](db-interface.md) | Asking the engine from SQL through its own database, beside or in place of HTTP |
 | [accounts.md](accounts.md) | API keys, tenants, gateway authentication, administrator and tenant roles |
 | [web-ui.md](web-ui.md) | The engine's web UI: install, sign-up and approval, personal API keys, administrator screens |
 | [tools.md](tools.md) | Tool servers (MCP), their required programs, tool policy, approvals, remote MCP connections |

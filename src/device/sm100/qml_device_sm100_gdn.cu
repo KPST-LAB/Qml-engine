@@ -1065,13 +1065,14 @@ __device__ __forceinline__ void fc_epi(uint32_t tl, int r, int hc, const uint8_t
 //Delta^T P^T, S += Delta~^T K (K MN-major). Warps 8 - 11 write O^T out of its two stages. IB (bf16 q / k / v): TMA writes the
 //tiles (bf16, Q unscaled) into k_fs1 input stages; the products that read them take bf16 (the state's copy, T diag(beta) and
 //Delta~ as bf16 operands), P and S Q~^T times the scale
-//  in: q, k, v, g, beta and strides; Hk, Hv, head_map, scale; tab, m — the launch's sequences; st_in, st_out; out
+//  in: q, k, v, g, beta and strides; Hk, Hv, head_map, scale; tab, m — the launch's sequences; st_in, st_out; out; to; st_bf — IB: 1 =
+//      every chunk starts from the state rounded to the pool's bf16 (a sequence cut between chunks gives the same bits), 0 = fp32 sums
 // out: none
 //------------------------------------------------------------
 template <int IB> __global__ void __launch_bounds__(NF, 1) gdn_fc_k(const __grid_constant__ CUtensorMap tq, const __grid_constant__ CUtensorMap tk,
                                                   const __grid_constant__ CUtensorMap tv, const float * g, const float * beta, uint32_t Hk, uint32_t Hv,
                                                   uint32_t head_map, float scale, const seqs_t tab, uint32_t m, const __nv_bfloat16 * st_in,
-                                                  __nv_bfloat16 * st_out, float * out, const __grid_constant__ CUtensorMap to)
+                                                  __nv_bfloat16 * st_out, float * out, const __grid_constant__ CUtensorMap to, uint32_t st_bf)
 {
     extern __shared__ uint8_t dsm[];
     uint8_t * base = dsm + ((1024u - (sa(dsm) & 1023u)) & 1023u);
@@ -1256,7 +1257,7 @@ template <int IB> __global__ void __launch_bounds__(NF, 1) gdn_fc_k(const __grid
                 uint8_t * st = fin + s * k_fin_a, * po = fpo + ps * k_fpo;
                 const float * G = QML_PTR_CAST(const float *, st + 49152), * B = G + C, * EB = B + 3 * C;
                 mwait(bfull(s), (cc / FS) & 1);
-                if (!pt)
+                if (pt < 32 && sm100_elect())
                 {
                     asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
 #pragma unroll
@@ -1339,8 +1340,9 @@ template <int IB> __global__ void __launch_bounds__(NF, 1) gdn_fc_k(const __grid
                     {
                         const float a = __bfloat162float(__float2bfloat16_rn(__uint_as_float(r[kk]))), bb = __bfloat162float(__float2bfloat16_rn(__uint_as_float(r[kk + 1])));
                         pk[kk / 2] = IB ? b2_of(a, bb) : h2_of(fminf(fmaxf(a, -65504.0f), 65504.0f), fminf(fmaxf(bb, -65504.0f), 65504.0f));
-                        // IB: the sums stay fp32 (FlashInfer's), only the operand copy is rounded
-                        r[kk] = __float_as_uint((IB ? __uint_as_float(r[kk]) : a) * eg), r[kk + 1] = __float_as_uint((IB ? __uint_as_float(r[kk + 1]) : bb) * eg);
+                        // IB without st_bf: the sums stay fp32 (FlashInfer's), only the operand copy is rounded
+                        const bool raw = IB && !st_bf;
+                        r[kk] = __float_as_uint((raw ? __uint_as_float(r[kk]) : a) * eg), r[kk + 1] = __float_as_uint((raw ? __uint_as_float(r[kk + 1]) : bb) * eg);
                     }
                     TST16(tl + F_SA + gq * 16, pk);
                     TST32(tl + F_S + gq * 32, r);
@@ -1349,7 +1351,7 @@ template <int IB> __global__ void __launch_bounds__(NF, 1) gdn_fc_k(const __grid
                 asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
                 asm volatile("bar.sync 2, 128;" ::: "memory");
                 const uint32_t to = F_O + ob * 64;
-                if (!ct)
+                if (ct < 32 && sm100_elect())
                 {
                     if (cc >= 2)
                         mwait(bar + 12 + ob, ((cc >> 1) - 1) & 1);
@@ -1384,7 +1386,7 @@ template <int IB> __global__ void __launch_bounds__(NF, 1) gdn_fc_k(const __grid
                 asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
                 asm volatile("bar.sync 2, 128;" ::: "memory");
                 mwait(bar + 4 + ps, (cc >> 1) & 1);                // the prep tiles of this chunk
-                if (!ct)
+                if (ct < 32 && sm100_elect())
                 {
                     asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
                     uint8_t * Tb = po, * Th = po + 8192;
@@ -1415,7 +1417,7 @@ template <int IB> __global__ void __launch_bounds__(NF, 1) gdn_fc_k(const __grid
                 asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
                 asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
                 asm volatile("bar.sync 2, 128;" ::: "memory");
-                if (!ct)
+                if (ct < 32 && sm100_elect())
                 {
                     asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
                     const uint8_t * Pq = po + 16384;
@@ -1639,7 +1641,7 @@ qml_tensor_status_t run_chunks(const qml_tensor_gdn_t * p, const qml_tensor_seq_
         // the two launches: 2 x 448 0.063 / 0.073, 16 x 448 0.247 / 0.324, 64 x 448 0.852 / 1.201, 4 x 1,920 0.227 / 0.298; one
         // sequence (32 tiles) is slower there: 1 x 3,776 0.328 / 0.283). Its bits differ from the two launches': without batch
         // invariance only (qml_tensor_gdn_t.any_order), where a sequence's values may depend on the pass
-        if (fc_set && p->any_order && sms > 0 && m * p->Hv >= 64)
+        if (fc_set && p->any_order && sms > 0 && (p->fixed_order || m * p->Hv >= 64))
         {
             CUtensorMap tq, tk, tv, to{};
             if (!fc_maps(&tq, p->q, p->q_ts, p->Hk, p->n_all, ib) || !fc_maps(&tk, p->k, p->k_ts, p->Hk, p->n_all, ib) ||
@@ -1647,9 +1649,11 @@ qml_tensor_status_t run_chunks(const qml_tensor_gdn_t * p, const qml_tensor_seq_
                 return QML_TENSOR_E_CUDA;
             (ib ? gdn_fc_k<1> : gdn_fc_k<0>)<<<std::min<uint32_t>(QML_CAST(uint32_t, sms), m * p->Hv), NF, ib ? k_smemf1 : k_smemf, st>>>(tq, tk, tv, p->g, p->beta, p->Hk, p->Hv, p->head_map, scale, tab, m,
                                                                                                 QML_PTR_CAST(const __nv_bfloat16 *, p->state_in),
-                                                                                                QML_PTR_CAST(__nv_bfloat16 *, p->state_out), p->out, to);
+                                                                                                QML_PTR_CAST(__nv_bfloat16 *, p->state_out), p->out, to, p->fixed_order);
             continue;
         }
+        if (p->fixed_order)
+            return QML_TENSOR_E_SPACE;                          // no other kernel gives these bits
         if (sms <= 0 || two_us >= one_us)
         {
             gdn_k<0><<<dim3(m, p->Hv), NT, k_smem, st>>>(p->q, p->k, p->v, p->g, p->beta, p->q_ts, p->k_ts, p->v_ts, p->Hk, p->Hv, p->head_map, scale, tab,
@@ -1724,8 +1728,11 @@ qml_tensor_status_t sm100_gdn(const qml_tensor_gdn_t * p, const qml_tensor_seq_p
     qml_tensor_gdn_t cont = *p;
     cont.state_in = p->state_out;
     qml_tensor_status_t r = QML_TENSOR_OK;
+    qml_tensor_gdn_t first = *p;
+    if (p->fixed_order)
+        first.any_order = 0;                                    // gdn_recur at any head lengths (gdn_recur_w only where every head has one token)
     if (!head.empty())
-        r = qml_tensor_gdn_recurrent(p, head.data(), QML_CAST(uint32_t, head.size()), st);
+        r = qml_tensor_gdn_recurrent(&first, head.data(), QML_CAST(uint32_t, head.size()), st);
     if (r == QML_TENSOR_OK && !body_first.empty())
         r = run_chunks(p, body_first.data(), QML_CAST(uint32_t, body_first.size()), st);
     if (r == QML_TENSOR_OK && !body_cont.empty())

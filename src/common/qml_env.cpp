@@ -43,14 +43,14 @@ const qml_env_desc_t k_env[] = {   // in the order of qml_env_id_t (indexed by i
     { "QML_DEC_INT8_MMA_ORDER", QML_ENV_OPERATION, "the GPU table's mv_mma_order",
       "0: the tensor-core matmuls add in the dp4a path's order (the same bits for any number of sequences); 1: their own "
       "order (faster; a sequence's bits then change when the step's sequences cross QML_DEC_INT8_MMA)" },
-    { "QML_DEC_BF16_MMA", QML_ENV_OPERATION, "the GPU table's dec_bf16_mma (0 on every generation: off)",
+    { "QML_DEC_BF16_MMA", QML_ENV_OPERATION, "the GPU table's dec_bf16_mma (0 on every generation: off); Qwen4 with BF16 experts on the B200: 1",
       "1: BF16 weights of the runner's decode step on bf16 tensor cores for any number of sequences (dense matmuls with "
       "inputs rounded to bf16, experts on the short-pass expert block; batch invariant, other bits than 0)" },
     { "QML_DEC_GPU_SAMPLE", QML_ENV_OPERATION, "the GPU table's dec_gpu_sample (1 on sm90, sm100 and sm89)",
       "1: decode steps choose the next tokens on the GPU (qml_tensor_sample: seeded hash, Gumbel-max, the same token for any "
       "batch) and copy only their ids, when no request of the step asks for logprobs, a grammar, a penalty, ignore_eos or "
       "several answers; greedy tokens as on the host, drawn ones by another random stream" },
-    { "QML_DEC_OVERLAP", QML_ENV_OPERATION, "the GPU table's dec_overlap (0 on every generation: off; on with --batch-invariant off)",
+    { "QML_DEC_OVERLAP", QML_ENV_OPERATION, "the GPU table's dec_overlap (0 on every generation: off; on with --batch-invariant off, and for Qwen4 with BF16 experts on the B200 without MTP)",
       "1: with QML_DEC_GPU_SAMPLE, a decode step queues the next step of the same sequences (the tokens it chose, copied on the "
       "GPU) before its ids are read, so the GPU runs while the engine handles them; a different next step drops it. Models "
       "without recurrent layers or a sliding-window ring" },

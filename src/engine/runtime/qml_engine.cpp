@@ -6500,7 +6500,8 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
                 const bool chk = !gac.empty() && gpu_drawn && on_gpu(k);
                 if (chk && q->mtp_drafts.size() == nd)
                 {
-                    q->res.n_draft += QML_CAST(uint32_t, nd);
+                    // (--draft-model with several requests: fewer than nd proposals, the rest -1)
+                    q->res.n_draft += QML_CAST(uint32_t, std::count_if(q->mtp_drafts.begin(), q->mtp_drafts.end(), [](int32_t t) { return t >= 0; }));
                     for (size_t j = 0; j < nd && gac[k * nd + j] >= 0; j++)
                         q->res.n_accepted++;
                 }
@@ -7204,6 +7205,42 @@ uint64_t ring_bytes_of(const qml_hparams_t & h)
 }
 
 //------------------------------------------------------------
+//Func : ring_fit
+//raises swa_ring to the next multiple of 256 entries that fills whole chunks of the ring pool (exec create takes a slot as
+//swa_ring entries): an entry of Gemma 3 4B has 118,784 bytes and a chunk 512 entries, so its ring of 9,472 entries was refused.
+//The pool tells its own entry pitch and span: one without memory is made for each size. A size that fits stays as it is
+//  in/out: h — hparams
+//  in: device — CUDA device of the ring
+// out: none
+//------------------------------------------------------------
+void ring_fit(qml_hparams_t * h, int device)
+{
+    const uint64_t bytes = ring_bytes_of(*h);
+    if (!bytes)
+        return;
+    qml_qkvf_geometry_t g;
+    memset(&g, 0, sizeof g);
+    g.bytes_per_token = bytes / h->swa_ring;
+    for (uint32_t r = (h->swa_ring + 255) / 256 * 256, t = 0; t < 64; t++, r += 256)
+    {
+        qml_kv_pool_params_t pp;
+        memset(&pp, 0, sizeof pp);
+        pp.n_slots = 1, pp.max_tokens = r, pp.budget_bytes = 0, pp.device = QML_CAST(int32_t, device), pp.chunk_mode = QML_KV_CHUNK_TOKEN_ALIGNED;
+        qml_kv_pool_t * probe = nullptr;
+        qml_kv_pool_stats_t s{};
+        if (qml_kv_pool_create(&g, &pp, &probe) != QML_OK)
+            return;                                             // exec create names the reason
+        qml_kv_pool_stats(probe, &s);
+        qml_kv_pool_destroy(probe);
+        if (s.token_stride && s.span_bytes == QML_CAST(uint64_t, r) * s.token_stride)
+        {
+            h->swa_ring = r;
+            return;
+        }
+    }
+}
+
+//------------------------------------------------------------
 //Func : expert_role
 //  in: r — a tensor role
 // out: true for the expert tensors of a MoE layer (gate, up, down, gate | up), the ones --expert-host keeps in host memory
@@ -7552,6 +7589,9 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
     qml_hparams_t & hp = e->model->hparams;
     if (hp.swa_ring && !qml_env_get(QML_ENV_SWA_RING_MARGIN) && std::max(e->p.n_batch, e->p.n_batch_prefill) > 512)
         hp.swa_ring = (hp.n_swa + std::max(e->p.n_batch, e->p.n_batch_prefill) + 256 + 255) / 256 * 256;
+    const bool one_gpu = e->be->kind == QML_BACKEND_CUDA && p->n_gpus <= 1;   // --gpus: exec fits each GPU's entry width instead
+    if (one_gpu)
+        ring_fit(&hp, QML_CAST(int, e->be->device_index));
     e->n_vocab = e->model->hparams.n_vocab;
     // 0 = the model's trained length (32768 when the model does not say)
     const uint32_t trained = e->model->hparams.n_ctx_train;
@@ -7615,6 +7655,8 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
             {
                 const uint32_t r0 = (rh.n_swa + 512 + 255) / 256 * 256;
                 rh.swa_ring = std::min(rh.swa_ring, r0);
+                if (one_gpu)
+                    ring_fit(&rh, QML_CAST(int, e->be->device_index));
                 ring = std::min(ring_bytes_of(rh) * p->n_slots, share);
                 ring_budget = ring;
                 qml_log(QML_LOG_INFO, "engine", "sliding-window ring: %u entries a slot, %.2f GiB for the rings of all slots (mapped as "

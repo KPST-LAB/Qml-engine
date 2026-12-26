@@ -71,7 +71,7 @@
 #define QML_SQL_CONTROL_NEXT \
     "SELECT cmd_id, target_node, target_pid, cmd_type, target_hash, target_key, dest_key, created_at " \
     "FROM qml_control_cmd WHERE status = 0 AND target_node IN ($1, 0) AND target_pid IN ($2, 0) " \
-    "ORDER BY cmd_id LIMIT 1 FOR UPDATE SKIP LOCKED;"
+    "AND cmd_type <> 12 ORDER BY cmd_id LIMIT 1 FOR UPDATE SKIP LOCKED;"
 
 #define QML_SQL_CONTROL_POST \
     "INSERT INTO qml_control_cmd (target_node, target_pid, cmd_type, status, target_hash, target_key, " \
@@ -492,6 +492,34 @@
 
 // control commands: the connection that waits for them (trigger pg_notify, qml_pg_schema.h)
 #define QML_PG_SQL_LISTEN_CONTROL "LISTEN qml_control;"
+
+// questions by SQL (12 = QML_CMD_CHAT; tables, rights and procedures: QML_PG_DDL_REQUEST), as in qml_sqlite_sql.h
+#define QML_SQL_REQUEST_NEXT                                                                                    \
+    "SELECT cmd_id FROM qml_control_cmd WHERE status = 0 AND cmd_type = 12 AND target_node IN ($1, 0) "          \
+    "AND target_pid IN ($2, 0) ORDER BY cmd_id LIMIT $3;"
+#define QML_SQL_REQUEST_GET                                                                                     \
+    "SELECT tenant_id, user_id, session_id, text, max_tokens, temperature, think, rig_off, stream "             \
+    "FROM qml_request WHERE cmd_id = $1;"
+#define QML_SQL_REQUEST_CLAIM "UPDATE qml_control_cmd SET status = 1, target_pid = $1 WHERE cmd_id = $2 AND status = 0;"
+#define QML_SQL_REQUEST_CLAIMED "SELECT cmd_id, target_pid FROM qml_control_cmd WHERE status = 1 AND cmd_type = 12;"
+#define QML_SQL_REQUEST_PUT                                                                                     \
+    "UPDATE qml_request SET session_id = $1, reply = $2, error = $3, n_prompt = $4, n_generated = $5, "         \
+    "n_restored = $6, n_archived = $7, n_injected = $8 WHERE cmd_id = $9;"
+#define QML_SQL_REQUEST_PART                                                                                    \
+    "INSERT INTO qml_request_part (cmd_id, seq, text) SELECT $1, $2, $3 "                                       \
+    "WHERE EXISTS (SELECT 1 FROM qml_request WHERE cmd_id = $1);"
+#define QML_SQL_REQUEST_WANTED "SELECT 1 FROM qml_request WHERE cmd_id = $1;"
+#define QML_SQL_REQUEST_LOST                                                                                    \
+    "UPDATE qml_request SET error = 'the engine stopped before the answer was written' WHERE cmd_id = $1;"
+#define QML_SQL_SESSION_DEL_REQUEST "DELETE FROM qml_request WHERE tenant_id = $1 AND user_id = $2 AND session_id = $3;"
+// rows of a CALL (kind 1, 2) that has ended without them: its lock is free. One question ($1), all of them
+#define QML_PG_SQL_REQUEST_LEFT "DELETE FROM qml_request WHERE kind <> 0 AND pg_try_advisory_xact_lock(tableoid::integer, (cmd_id & 2147483647)::int)"
+#define QML_PG_SQL_REQUEST_LEFT_ONE QML_PG_SQL_REQUEST_LEFT " AND cmd_id = $1;"
+#define QML_PG_SQL_REQUEST_LEFT_ALL QML_PG_SQL_REQUEST_LEFT ";"
+
+// commits that do not wait for the disk (pg_sync_full)
+#define QML_PG_SQL_SYNC_OFF "SET synchronous_commit = off;"
+#define QML_PG_SQL_SYNC_DEFAULT "SET synchronous_commit TO DEFAULT;"
 
 // connection setup (qml_pg_connect): notices off; the store's schema (created when missing) as search_path, quoted
 // ("%s" = schema name); the statement timeout ("%d" = ms)

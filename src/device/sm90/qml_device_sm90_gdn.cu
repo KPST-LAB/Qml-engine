@@ -958,11 +958,11 @@ qml_tensor_status_t run_chunks(const qml_tensor_gdn_t * p, const qml_tensor_seq_
 //------------------------------------------------------------
 //Func : sm90_gdn_supported
 //  in: p — layer call
-// out: 1 when sm90_gdn takes it: head dims 128, one decay per head, no value scale, bf16 state pools, 16-byte aligned rows
+// out: 1 when sm90_gdn takes it: head dims 128, one decay per head, no value scale, fp32 inputs, bf16 state pools, 16-byte aligned rows
 //------------------------------------------------------------
 int sm90_gdn_supported(const qml_tensor_gdn_t * p)
 {
-    return p && p->Sk == D && p->Sv == D && !p->g_ch && !p->v_scale && p->state_type == QML_TENSOR_T_BF16 && p->Hk && p->Hv % p->Hk == 0 && p->Hk <= p->Hv &&
+    return p && p->Sk == D && p->Sv == D && !p->g_ch && !p->v_scale && p->in_type == QML_TENSOR_T_F32 && p->state_type == QML_TENSOR_T_BF16 && p->Hk && p->Hv % p->Hk == 0 && p->Hk <= p->Hv &&
            p->q_ts % 4 == 0 && p->k_ts % 4 == 0 && p->v_ts % 4 == 0 &&
            (QML_PTR_CAST(uintptr_t, p->q) | QML_PTR_CAST(uintptr_t, p->k) | QML_PTR_CAST(uintptr_t, p->v) | QML_PTR_CAST(uintptr_t, p->out)) % 16 == 0;
 }

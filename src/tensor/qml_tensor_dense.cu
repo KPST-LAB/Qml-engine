@@ -26,6 +26,7 @@ struct qml_tensor_dense
 {
     uint32_t                                             max_tokens = 0;
     bool                                                 by_rows = false;   // qml_tensor_dense_by_rows
+    bool                                                 one_plan = false;  // qml_tensor_dense_one_plan
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, int>, qml_tensor_gemm_plan_t *> plans;   // (n, k, rows range, bf16 results)
     void *                                               x = nullptr, * wb = nullptr;
     size_t                                               x_bytes = 0, wb_bytes = 0;
@@ -121,7 +122,7 @@ qml_tensor_status_t qml_tensor_dense_matmul(qml_tensor_dense_t * d, const qml_te
         return QML_TENSOR_E_ARG;
     // the plan of the pass's rows range: powers of two from 256 up to max_tokens (an algorithm chosen for 1,024 rows ran 257
     // rows at 1.4 times the 256-row time: H200, Qwen3.5-27B)
-    uint32_t m = 256;
+    uint32_t m = d->one_plan ? d->max_tokens : 256;
     while (m < c->n_tokens && m < d->max_tokens)
         m *= 2;
     m = std::min(m, d->max_tokens);
@@ -173,6 +174,17 @@ void qml_tensor_dense_by_rows(qml_tensor_dense_t * d)
 {
     if (d)
         d->by_rows = true;
+}
+
+//------------------------------------------------------------
+//Func : qml_tensor_dense_one_plan
+//  in: d
+// out: none (set right after qml_tensor_dense_create)
+//------------------------------------------------------------
+void qml_tensor_dense_one_plan(qml_tensor_dense_t * d)
+{
+    if (d)
+        d->one_plan = true;
 }
 
 //------------------------------------------------------------

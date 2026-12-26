@@ -12,6 +12,7 @@
 // are closed and captured, sessions unlocked).
 
 #include "server/qml_server.h"
+#include "server/qml_db_server.h"
 #include "qml/qml_control.h"
 #include "security/qml_keyring.h"
 #include "gen/qml_gen_video.h"
@@ -101,6 +102,7 @@ const opt_t k_opts[] = {
     {"--model", "M.gguf|HF_DIR", "required", OPER, "the model: a GGUF file or a Hugging Face folder", "m.gguf"},
     {"--store", "DIR", "required", OPER, "the session store (SQLite meta and LMDB payload)", "st"},
     {"--host", "H", "127.0.0.1", OPER, "address to listen on", "127.0.0.1"},
+    {"--interface", "rest|db|rest,db", "rest", OPER, "how clients reach the engine: rest = HTTP, db = rows of the store's own database (qml_udf.so, PostgreSQL procedures; docs/manual/db-interface.md)", "rest,db"},
     {"--port", "P", "8080", OPER, "port, 1..65535", "18080"},
     {"--slots", "N", "4", OPER, "sessions resident on the GPU at once", "4"},
     {"--ctx", "N", "the model's trained length", OPER, "context length of a session", "8192"},
@@ -293,6 +295,7 @@ int main(int argc, char ** argv)
     std::string model, store, host = "127.0.0.1", system_text, key_file, tenant = "default";
     int port = 8080, slots = 4, ctx = 0, batch = -1, prefill_batch = -1, io = 2, max_q = 64, n_predict = 0, grammar_ms = 5000, window = -1, keep = 0, repair_first = 1, archive_first = 1, rig_k = 3, rig_cache_mb = 0, rig_budget = 1024;
     std::string kv_store = "raw";                             // stored session KV as computed by default (int8: storage option)
+    std::string interface = "rest";                           // --interface
     std::string kv_dtype = "f16";                             // K and V rows on the GPU
     std::string restore_cost = "on";
     int restore_min_ms = 150;
@@ -347,6 +350,7 @@ int main(int argc, char ** argv)
         given_text += (given_text.empty() ? "" : " ") + a + (*od->value ? std::string(" ") + (a == "--system" ? "..." : v) : std::string());
         if (a == "--model") model = v;
         else if (a == "--store") store = v;
+        else if (a == "--interface") interface = v;
         else if (a == "--host") host = v;
         else if (a == "--port") { if (!whole(v, 1, 65535, &port)) return refuse(std::string("--port: a whole number in 1..65535, not ") + v); }
         else if (a == "--slots") slots = atoi(v);
@@ -534,6 +538,11 @@ int main(int argc, char ** argv)
         return refuse("--draft-model: with --mtp-tokens 2 .. 15, one GPU, no --expert-store");
     if (gpus > 1 && expert_store_cpu)
         return refuse("--expert-store-cpu: not with --gpus 2 (every expert is on the GPUs)");
+    const bool by_rest = interface != "db", by_db = interface != "rest";
+    if (interface != "rest" && interface != "db" && interface != "rest,db" && interface != "db,rest")
+        return refuse("--interface: rest, db or rest,db, not " + interface);
+    if (by_db && video_model_dir(model))
+        return refuse("--interface db: a video model has the HTTP interface only");
     if (!image_dir.empty() && !video_model_dir(model))
         return refuse("--image-model: with a video model folder as --model");
     if (!music_dir.empty() && !video_model_dir(model))
@@ -879,22 +888,38 @@ int main(int argc, char ** argv)
     if (warm_up)
         warm_up_engine(e);
     qml_server_t * s = nullptr;
-    r = qml_server_create(e, &sp, &s);
+    if (by_rest)
+        r = qml_server_create(e, &sp, &s);
+    qml_db_server_t * db = nullptr;
+    const bool rest_ok = r == QML_OK;
+    if (rest_ok && by_db)
+        r = qml_db_server_create(e, &db);
     if (r != QML_OK)
     {
-        fprintf(stderr, "server: %s (%s)\n", qml_status_str(r), qml_last_error_detail());
+        fprintf(stderr, "%s: %s (%s)\n", rest_ok ? "database interface" : "server", qml_status_str(r), qml_last_error_detail());
+        if (s)
+            qml_server_destroy(s);
         qml_engine_destroy(e);
         return 1;
     }
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
-    printf("qml_serve: %s on http://%s:%u (%d slots, ctx %u)\n", sp.model_name, host.c_str(), qml_server_port(s), slots, qml_engine_max_ctx(e));
+    if (s)
+        printf("qml_serve: %s on http://%s:%u (%d slots, ctx %u)\n", sp.model_name, host.c_str(), qml_server_port(s), slots, qml_engine_max_ctx(e));
+    if (db)
+    {
+        const qml_store_params_t & st = qml_engine_store(e)->params;
+        const std::string where = st.profile == QML_STORE_LOCAL ? st.sqlite.path : std::string(st.pg.dbname) + " (PostgreSQL), schema " + st.pg.schema;
+        printf("qml_serve: %s on the database %s (%d slots, ctx %u)\n", sp.model_name, where.c_str(), slots, qml_engine_max_ctx(e));
+    }
     fflush(stdout);
     while (!g_stop)
         pause();
     printf("qml_serve: stopping\n");
-    qml_server_destroy(s);
+    qml_db_server_destroy(db);
+    if (s)
+        qml_server_destroy(s);
     qml_engine_destroy(e);
     return 0;
 }

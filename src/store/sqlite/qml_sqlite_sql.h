@@ -171,6 +171,18 @@
 #define QML_SQL_MIGRATE_TO_12 QML_SQL_BEGIN "ALTER TABLE qml_session ADD COLUMN vocab_fp BLOB;" QML_SQL_COMMIT
 
 //------------------------------------------------------------
+//Func : QML_SQL_HAS_REQUEST_STREAM
+//one row when qml_request already has the stream column (sq_migrate)
+//------------------------------------------------------------
+#define QML_SQL_HAS_REQUEST_STREAM "SELECT 1 FROM pragma_table_info('qml_request') WHERE name = 'stream';"
+
+//------------------------------------------------------------
+//Func : QML_SQL_MIGRATE_TO_16
+//schema 15 -> 16: qml_request.stream, in its own transaction (sq_migrate)
+//------------------------------------------------------------
+#define QML_SQL_MIGRATE_TO_16 QML_SQL_BEGIN "ALTER TABLE qml_request ADD COLUMN stream INTEGER NOT NULL DEFAULT 0;" QML_SQL_COMMIT
+
+//------------------------------------------------------------
 //Func : QML_SQL_MIGRATE_TO_11
 //schema 1..10 -> 11: qml_tenant generation caps (0 = no cap), in its own transaction (sq_migrate)
 //------------------------------------------------------------
@@ -818,11 +830,13 @@
 
 //------------------------------------------------------------
 //Func : QML_SQL_CONTROL_NEXT
-//oldest PENDING command for a node / pid or any (sq_control_claim); ?1 node_id, ?2 pid
+//oldest PENDING command for a node / pid or any (sq_control_claim), without the questions by SQL (12 = QML_CMD_CHAT,
+//QML_SQL_REQUEST_NEXT); ?1 node_id, ?2 pid
 //------------------------------------------------------------
 #define QML_SQL_CONTROL_NEXT                                                                                            \
     "SELECT cmd_id, target_node, target_pid, cmd_type, target_hash, target_key, dest_key, created_at "                  \
-    "FROM qml_control_cmd WHERE status = 0 AND target_node IN (?, 0) AND target_pid IN (?, 0) ORDER BY cmd_id LIMIT 1;"
+    "FROM qml_control_cmd WHERE status = 0 AND target_node IN (?, 0) AND target_pid IN (?, 0) "                         \
+    "AND cmd_type <> 12 ORDER BY cmd_id LIMIT 1;"
 
 //------------------------------------------------------------
 //Func : QML_SQL_CONTROL_CLAIM
@@ -835,6 +849,32 @@
 //result of a command (sq_control_finish); ?1 status, ?2 result, ?3 finished_at, ?4 cmd_id
 //------------------------------------------------------------
 #define QML_SQL_CONTROL_FINISH "UPDATE qml_control_cmd SET status = ?, result = ?, finished_at = ? WHERE cmd_id = ?;"
+
+//------------------------------------------------------------
+//Func : QML_SQL_REQUEST_*
+//questions by SQL (12 = QML_CMD_CHAT). NEXT: PENDING ones, oldest first; ?1 node_id, ?2 pid, ?3 how many. GET: a question's
+//row; ?1 cmd_id. CLAIM: PENDING -> CLAIMED by ?1 pid; ?2 cmd_id. CLAIMED: those not answered yet with their claimers.
+//PUT: the answer; ?1 .. ?8 values, ?9 cmd_id. PART: a piece of it, none when the question's row is gone; ?1 cmd_id, ?2 seq,
+//?3 text. WANTED: is the row there; LOST: its engine is gone; ?1 cmd_id. SESSION_DEL: the questions of a deleted session; ?1 tenant, ?2 user, ?3 session
+//------------------------------------------------------------
+#define QML_SQL_REQUEST_NEXT                                                                                  \
+    "SELECT cmd_id FROM qml_control_cmd WHERE status = 0 AND cmd_type = 12 AND target_node IN (?, 0) "        \
+    "AND target_pid IN (?, 0) ORDER BY cmd_id LIMIT ?;"
+#define QML_SQL_REQUEST_GET                                                                                   \
+    "SELECT tenant_id, user_id, session_id, text, max_tokens, temperature, think, rig_off, stream "           \
+    "FROM qml_request WHERE cmd_id = ?;"
+#define QML_SQL_REQUEST_CLAIM "UPDATE qml_control_cmd SET status = 1, target_pid = ? WHERE cmd_id = ? AND status = 0;"
+#define QML_SQL_REQUEST_CLAIMED "SELECT cmd_id, target_pid FROM qml_control_cmd WHERE status = 1 AND cmd_type = 12;"
+#define QML_SQL_REQUEST_PUT                                                                                   \
+    "UPDATE qml_request SET session_id = ?, reply = ?, error = ?, n_prompt = ?, n_generated = ?, "            \
+    "n_restored = ?, n_archived = ?, n_injected = ? WHERE cmd_id = ?;"
+#define QML_SQL_REQUEST_PART                                                                                  \
+    "INSERT INTO qml_request_part (cmd_id, seq, text) SELECT ?1, ?2, ?3 "                                     \
+    "WHERE EXISTS (SELECT 1 FROM qml_request WHERE cmd_id = ?1);"
+#define QML_SQL_REQUEST_WANTED "SELECT 1 FROM qml_request WHERE cmd_id = ?;"
+#define QML_SQL_REQUEST_LOST                                                                                  \
+    "UPDATE qml_request SET error = 'the engine stopped before the answer was written' WHERE cmd_id = ?;"
+#define QML_SQL_SESSION_DEL_REQUEST "DELETE FROM qml_request WHERE tenant_id = ? AND user_id = ? AND session_id = ?;"
 
 //------------------------------------------------------------
 //Func : QML_SQL_CONTROL_GET

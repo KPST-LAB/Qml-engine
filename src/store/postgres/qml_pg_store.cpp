@@ -484,6 +484,8 @@ qml_status_t pg_migrate(qml_meta_backend_t * m, int32_t * out_version)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_STORE, QML_E_UNSUPPORTED), "schema version %d newer than %d", v, QML_PG_SCHEMA_VERSION);
     }
     r = exec_sql(c, QML_PG_DDL_ALL);
+    if (r == QML_OK && v < 7)
+        r = exec_sql(c, QML_PG_DDL_REQUEST);
     if (r == QML_OK)
         r = exec_sql(c, QML_PG_SQL_SCHEMA_VERSION_SET);
     if (r != QML_OK)
@@ -739,22 +741,15 @@ qml_status_t pg_rig_lex_in(qml_meta_backend_t * m, uint64_t scope_hash, uint64_t
 }
 
 //------------------------------------------------------------
-//Func : pg_wait_control
-//sleeps until a notification on qml_control (a command posted by any process) or the timeout
-//  in: m — backend; timeout_ms — limit
+//Func : wait_on
+//sleeps until a notification on a listening connection (a command posted by any process) or the timeout
+//  in: c — connection, NULL = only sleep; timeout_ms — limit
 // out: QML_OK (woken), QML_TIMEOUT
 //------------------------------------------------------------
-qml_status_t pg_wait_control(qml_meta_backend_t * m, int32_t timeout_ms)
+qml_status_t wait_on(PGconn * c, int32_t timeout_ms)
 {
-    PGconn * c = QML_PTR_CAST(PGconn *, S(m)->pub.conn[QML_PG_CONN_CONTROL]);
-    if (!c || !S(m)->pub.listening)
-    {
-        usleep(QML_CAST(useconds_t, timeout_ms) * 1000);
-        return QML_TIMEOUT;
-    }
     auto drain = [&]() {
         bool got = false;
-        PQconsumeInput(c);
         while (PGnotify * n = PQnotifies(c))
         {
             got = true;
@@ -762,12 +757,78 @@ qml_status_t pg_wait_control(qml_meta_backend_t * m, int32_t timeout_ms)
         }
         return got;
     };
+    if (!c || !PQconsumeInput(c))                             // a lost connection is readable for ever
+    {
+        usleep(QML_CAST(useconds_t, timeout_ms) * 1000);
+        return QML_TIMEOUT;
+    }
     if (drain())
         return QML_OK;
     struct pollfd pf = { PQsocket(c), POLLIN, 0 };
-    if (poll(&pf, 1, timeout_ms) <= 0)
+    if (poll(&pf, 1, timeout_ms) <= 0 || !PQconsumeInput(c))
         return QML_TIMEOUT;
     return drain() ? QML_OK : QML_TIMEOUT;
+}
+
+//------------------------------------------------------------
+//Func : pg_wait_control
+//  in: m — backend; timeout_ms — limit
+// out: QML_OK (woken), QML_TIMEOUT
+//------------------------------------------------------------
+qml_status_t pg_wait_control(qml_meta_backend_t * m, int32_t timeout_ms)
+{
+    return wait_on(S(m)->pub.listening ? QML_PTR_CAST(PGconn *, S(m)->pub.conn[QML_PG_CONN_CONTROL]) : nullptr, timeout_ms);
+}
+
+//------------------------------------------------------------
+//Func : pg_request_wait
+//as pg_wait_control on a connection of its own, opened by the first call: a notification wakes one waiter per connection
+//  in: m — backend; timeout_ms — limit
+// out: QML_OK (woken), QML_TIMEOUT
+//------------------------------------------------------------
+qml_status_t pg_request_wait(qml_meta_backend_t * m, int32_t timeout_ms)
+{
+    struct pg_conn *& c = S(m)->pub.conn[QML_PG_CONN_QUESTION];
+    if (!c && qml_pg_connect(&S(m)->pub.params, &c) == QML_OK && exec_sql(QML_PTR_CAST(PGconn *, c), QML_PG_SQL_LISTEN_CONTROL) == QML_OK)
+        return QML_OK;                                        // what came before LISTEN
+    return wait_on(QML_PTR_CAST(PGconn *, c), timeout_ms);
+}
+
+//------------------------------------------------------------
+//Func : pg_request_wanted
+//a CALL that has ended leaves its row: removed here
+//  in: m — backend; cmd_id
+// out: QML_OK, QML_ERR_NOT_FOUND
+//------------------------------------------------------------
+qml_status_t pg_request_wanted(qml_meta_backend_t * m, int64_t cmd_id)
+{
+    stmt_t p(m, QML_PG_SQL_REQUEST_LEFT_ONE);
+    bind_i64(p, 1, cmd_id);
+    step(p);
+    return mo_request_wanted(m, cmd_id);
+}
+
+//------------------------------------------------------------
+//Func : pg_request_recover
+//mo_request_recover, and the rows of CALLs that have ended
+//  in: m — backend; pid — this process; first — 1 = also claims under its own number
+// out: QML_OK, QML_ERR_IO
+//------------------------------------------------------------
+qml_status_t pg_request_recover(qml_meta_backend_t * m, int32_t pid, int first)
+{
+    stmt_t p(m, QML_PG_SQL_REQUEST_LEFT_ALL);
+    const qml_status_t r = step_done(m, p, "request rows left");
+    return r == QML_OK ? mo_request_recover(m, pid, first) : r;
+}
+
+//------------------------------------------------------------
+//Func : pg_sync_full
+//  in: m — backend; on — 1 = a commit waits for the disk as the server is set, 0 = it does not
+// out: QML_OK, QML_ERR_IO
+//------------------------------------------------------------
+qml_status_t pg_sync_full(qml_meta_backend_t * m, int on)
+{
+    return exec_sql(conn(m), on ? QML_PG_SQL_SYNC_DEFAULT : QML_PG_SQL_SYNC_OFF);
 }
 
 //------------------------------------------------------------
@@ -796,6 +857,8 @@ const qml_meta_ops_t k_pg_ops = {
     mo_block_delete_archive, mo_seg_mac_put, mo_seg_mac_get, mo_audit_head, mo_turn_span, mo_turn_rows, mo_turn_near,
     pg_rig_lex_in, mo_session_set_vocab, mo_rig_time_rows, mo_rig_segments, mo_rig_segment_put,
     mo_images, mo_image_put, mo_rig_vec_put, mo_key_owners,
+    mo_request_claim, mo_request_put, mo_request_pending, pg_request_wanted, pg_request_recover, pg_sync_full,
+    mo_request_part, pg_request_wait,
 };
 } // namespace
 

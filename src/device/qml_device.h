@@ -111,7 +111,7 @@ typedef struct
     // says whether the kernel takes the call (0: the caller uses qml_tensor_gdn_aligned). NULL entries: the kind has none
     int             (*gdn_supported)(const qml_tensor_gdn_t * p);
     qml_tensor_status_t (*gdn)(const qml_tensor_gdn_t * p, const qml_tensor_seq_pos_t * seqs, uint32_t n_seqs, cudaStream_t st);
-    // a gated hyper-connection site's read of many rows (sm_100a: also a decode step's 33 .. 64, with mix_coef's mix), arguments as
+    // a gated hyper-connection site's read of many rows (sm_100a: also a decode step's 33 .. 128, with mix_coef's mix), arguments as
     // qml_tensor_mhc_route (W_up's product and the read in one tensor-core kernel: other bits than the tensor library's). mhc_supported says whether the kind takes the site
     // (0: the caller uses qml_tensor_mhc_route). NULL entries: the kind has none
     int             (*mhc_supported)(const qml_tensor_mhc_t * p);
@@ -146,6 +146,9 @@ typedef struct
     // whether the kind takes the call (0: the caller uses qml_tensor_matvec). NULL entries: the kind has none
     int             (*mvq_rows_supported)(const qml_tensor_mv_t * p);
     qml_tensor_status_t (*mvq_rows)(const qml_tensor_mv_t * p, cudaStream_t st);
+    // a decode step's expert products between qml_tensor_moe_mma_ffn's sorting and its weighted sum (its caller sets it as
+    // qml_tensor_moe_ffn_t.products): the bits of the tensor library's kernels. NULL: the kind has none
+    qml_tensor_status_t (*moe_products)(const qml_tensor_moe_products_t * p, cudaStream_t st);
 } qml_device_ops_t;
 
 //------------------------------------------------------------

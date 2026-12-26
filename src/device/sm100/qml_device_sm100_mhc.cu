@@ -14,7 +14,7 @@
 //                0.5 tanh(0.5 g) + 0.5; other bits than g_term_k's exact form): W_up's output never reaches memory (the tensor
 //                library's GEMM path writes it, 16 KB a row, and g_term_k reads it back); one block an SM over the jobs, the
 //                normed streams in and the outputs out by TMA (vLLM's hc_up_gate_mix_kernel moves its data the same way)
-// A decode step's 33 .. 64 rows (fp32 streams, with the previous site's mix or not) take two kernels (few_route): mhc_few_down_k
+// A decode step's 33 .. 128 rows (fp32 streams, with the previous site's mix or not) take two kernels (few_route): mhc_few_down_k
 // (mix, RMS, W_down, SiLU) and mhc_few_up_k (W_up, the read).
 // The workspace rows keep the tensor library's layout (qml_tensor_mhc_t.ws).
 
@@ -27,6 +27,7 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <type_traits>
 
 namespace
 {
@@ -69,10 +70,11 @@ __device__ __forceinline__ void f8_of(const __nv_bfloat16 * p, float v[8])
 //256 w8 .. 256 w8 + 255 as g_scale_k's warp i 8 + w8: the same bits); r_i = rsqrt of the stream's mean square (into the
 //inject slot), n_i = x_i r_i norm_w_i rounded to bf16 at the row's workspace start, and with w_inj each warp's sum of W_inj
 //row j times those values into the partials at op + 32 j + 8 i + w8 (mhc_silu_k adds the 32 in g_scale_k's order)
-//  in: x — bf16 streams [rows][n][E]; n, E (E / 256 = 8); norm_w; R; ws, wst; eps; w_inj (or NULL); op
+//  in: X — float or __nv_bfloat16; x — streams [rows][n][E]; n, E (E / 256 = 8); norm_w; R; ws, wst; eps; w_inj (or NULL); op
 // out: none
 //------------------------------------------------------------
-__global__ void __launch_bounds__(256) mhc_scale_k(const __nv_bfloat16 * x, uint32_t n, uint32_t E, const float * norm_w, uint32_t R, float * ws, uint32_t wst,
+template <class X>
+__global__ void __launch_bounds__(256) mhc_scale_k(const X * x, uint32_t n, uint32_t E, const float * norm_w, uint32_t R, float * ws, uint32_t wst,
                                                    float eps, const __nv_bfloat16 * w_inj, uint32_t op)
 {
     __shared__ float ss[8];
@@ -82,7 +84,14 @@ __global__ void __launch_bounds__(256) mhc_scale_k(const __nv_bfloat16 * x, uint
     const float4 ga = *QML_PTR_CAST(const float4 *, norm_w + k), gb = *QML_PTR_CAST(const float4 *, norm_w + k + 4);
     qml_tensor_griddep_wait();
     float xv[8];
-    f8_of(x + QML_CAST(size_t, row) * nE + k, xv);
+    const X * xr = x + QML_CAST(size_t, row) * nE + k;
+    if constexpr (sizeof(X) == 4)
+    {
+        const float4 f0 = *QML_PTR_CAST(const float4 *, xr), f1 = *QML_PTR_CAST(const float4 *, xr + 4);
+        xv[0] = f0.x, xv[1] = f0.y, xv[2] = f0.z, xv[3] = f0.w, xv[4] = f1.x, xv[5] = f1.y, xv[6] = f1.z, xv[7] = f1.w;
+    }
+    else
+        f8_of(xr, xv);
     const float4 a4 = make_float4(xv[0], xv[1], xv[2], xv[3]), b4 = make_float4(xv[4], xv[5], xv[6], xv[7]);
     float t = 0.f;
     t = __fmaf_rn(a4.x, a4.x, t), t = __fmaf_rn(a4.y, a4.y, t), t = __fmaf_rn(a4.z, a4.z, t), t = __fmaf_rn(a4.w, a4.w, t);
@@ -430,13 +439,16 @@ __device__ __forceinline__ void cl_put(uint32_t a, uint32_t q, float v)
 }
 
 constexpr uint32_t k_few_nt = 32;      // token rows a CTA of the decode kernels takes (the MMA's N)
-constexpr uint32_t k_few_dt = 32;      // token rows a CTA of mhc_few_down_k takes
+constexpr uint32_t k_few_rows = 128;   // rows of a decode step at most
 constexpr uint32_t k_few_tg = 3;       // token groups of mhc_few_down_k: 2 x 3 clusters of 16 are resident at once on 148 SMs (8 are not)
-constexpr uint32_t k_few_tc = 2 * k_few_dt < 32 ? 32 : 2 * k_few_dt;   // its Tensor Memory columns (W_down's and W_inj's sums)
+constexpr uint32_t k_few_wide = 48;    // token rows a CTA of mhc_few_down_k takes for a step of more than 32 k_few_tg rows (else 32): three groups still
+template <uint32_t DT> constexpr uint32_t k_few_tc = DT > 32 ? 128 : 64;   // its Tensor Memory columns (W_down's and W_inj's sums; a power of 2)
 constexpr uint32_t k_few_cl = 16;      // CTAs of a cluster of mhc_few_down_k: 8,192 values of a flattened row in chunks of 512
 constexpr uint32_t k_few_ck = 512;
-constexpr uint32_t k_few_w = k_few_ck / 64 * 16384, k_few_wj = k_few_ck / 64 * 1024, k_few_x = k_few_ck / 64 * k_few_dt * 128;
-constexpr size_t k_few_down_smem = k_few_w + k_few_wj + k_few_x + k_few_cl * (k_few_dt * 10 + 8) * 4 + 1024;
+constexpr uint32_t k_few_w = k_few_ck / 64 * 16384, k_few_wj = k_few_ck / 64 * 1024;
+template <uint32_t DT> constexpr uint32_t k_few_x = k_few_ck / 64 * DT * 128;   // the rows' tiles
+template <uint32_t DT> constexpr uint32_t k_few_jr = DT / k_few_cl;             // W_inj's token rows a CTA reduces
+template <uint32_t DT> constexpr size_t k_few_down_smem = k_few_w + k_few_wj + k_few_x<DT> + k_few_cl * (DT * 10 + 4 * k_few_jr<DT>) * 4 + 1024;
 constexpr size_t k_few_up_smem = 65536 + 4 * k_few_nt * 128 + 1024;
 
 //------------------------------------------------------------
@@ -448,10 +460,11 @@ constexpr size_t k_few_up_smem = 65536 + 4 * k_few_nt * 128 + 1024;
 //and the products (M 128, N 32, K 512; row block 0 also W_inj's 4 rows into more columns). Every CTA puts its sums and squares into the shared memory
 //of the CTA that finishes them (CTA q: outputs 8 q .. 8 q + 7), which adds the 4 chunks of a stream, times its r, over the streams:
 //z = silu(d / 4) as bf16 at oz, the inject weights 2 sigmoid(j / 4) into coef, r into the inject slot
-//  in: tw — W_down (box 64 x 128); tj — W_inj (box 64 x 8); x [rows][4][E]; E (2,048); norm_w; rows; tr — token rows a block (up to k_few_dt); ws, wst; oz — float
+//  in: tw — W_down (box 64 x 128); tj — W_inj (box 64 x 8); x [rows][4][E]; E (2,048); norm_w; rows; tr — token rows a block (up to DT, 32 or 48); ws, wst; oz — float
 //      offset of z in a workspace row; os — of r; coef (or NULL); eps; mc, mh, mh_rs, ma, xw — qml_tensor_mhc_t's mix (mc NULL: none)
 // out: none
 //------------------------------------------------------------
+template <uint32_t DT>
 __global__ void __launch_bounds__(544, 1) mhc_few_down_k(const __grid_constant__ CUtensorMap tw, const __grid_constant__ CUtensorMap tj, const float * x,
                                                          uint32_t E, const float * norm_w, uint32_t rows, uint32_t tr, float * ws, uint32_t wst, uint32_t oz, uint32_t os,
                                                          float * coef, float eps, const float * mc, const float * mh, uint64_t mh_rs, const float * ma, float * xw)
@@ -460,8 +473,8 @@ __global__ void __launch_bounds__(544, 1) mhc_few_down_k(const __grid_constant__
     __shared__ __align__(8) uint64_t full, done;
     __shared__ uint32_t tbs;
     uint8_t * sw = dsm + ((1024u - (sa(dsm) & 1023u)) & 1023u), * sj = sw + k_few_w, * sx = sj + k_few_wj;
-    // this CTA's outputs: [chunk][token row][8 sums of W_down], W_inj's sums [chunk][2 token rows][4], the squares [chunk][token row][2]
-    float * red = QML_PTR_CAST(float *, sx + k_few_x), * rj = red + k_few_cl * k_few_dt * 8, * rq = rj + k_few_cl * 8;
+    // this CTA's outputs: [chunk][token row][8 sums of W_down], W_inj's sums [chunk][DT / 16 token rows][4], the squares [chunk][token row][2]
+    float * red = QML_PTR_CAST(float *, sx + k_few_x<DT>), * rj = red + k_few_cl * DT * 8, * rq = rj + k_few_cl * 4 * k_few_jr<DT>;
     const uint32_t tid = threadIdx.x, warp = tid / 32, lane = tid % 32, q = blockIdx.y, i = q / 4, e0 = (q % 4) * k_few_ck, r0 = blockIdx.z * tr;
     const uint32_t nr = min(rows - r0, tr), nE = 4 * E, cw = 24;
     const bool inj = coef && !blockIdx.x;
@@ -473,7 +486,7 @@ __global__ void __launch_bounds__(544, 1) mhc_few_down_k(const __grid_constant__
     }
     if (warp == 0)
     {
-        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;" ::"r"(sa(&tbs)), "r"(k_few_tc));
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;" ::"r"(sa(&tbs)), "r"(k_few_tc<DT>));
         asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
     }
     __syncthreads();
@@ -506,49 +519,57 @@ __global__ void __launch_bounds__(544, 1) mhc_few_down_k(const __grid_constant__
             ga[hf] = *QML_PTR_CAST(const float4 *, g), gb[hf] = *QML_PTR_CAST(const float4 *, g + 4);
         }
         qml_tensor_griddep_wait();
-        constexpr int NP = k_few_dt / 8;                                // pieces a lane
-        float4 xa[NP], xb[NP], ha[NP], hb[NP], aa[NP], ab[NP];
-        float mv[NP];
+        // pieces a lane; NB of them read at once (six with the mix's rows do not fit a thread's registers: 544 threads, 120 each)
+        constexpr int NP = DT / 8, NB = DT > 32 ? 3 : 4;
+        float4 xa[NP], xb[NP];
 #pragma unroll
-        for (int p = 0; p < NP; p++)
+        for (int p0 = 0; p0 < NP; p0 += NB)
         {
-            const uint32_t c = warp + 16 * p, tk = c / 2, e = e0 + (c & 1) * 256 + lane * 8;
-            xa[p] = xb[p] = ha[p] = hb[p] = aa[p] = ab[p] = make_float4(0.f, 0.f, 0.f, 0.f), mv[p] = 0.f;
-            if (tk >= nr)
-                continue;
-            const size_t gr = r0 + tk;
-            const float * xp = x + gr * nE + i * E + e;
-            xa[p] = *QML_PTR_CAST(const float4 *, xp), xb[p] = *QML_PTR_CAST(const float4 *, xp + 4);
-            if (mc)
-            {
-                mv[p] = mc[gr * cw + i];
-                ha[p] = *QML_PTR_CAST(const float4 *, mh + gr * mh_rs + e), hb[p] = *QML_PTR_CAST(const float4 *, mh + gr * mh_rs + e + 4);
-                aa[p] = *QML_PTR_CAST(const float4 *, ma + gr * E + e), ab[p] = *QML_PTR_CAST(const float4 *, ma + gr * E + e + 4);
-            }
-        }
+            float4 ha[NB], hb[NB], aa[NB], ab[NB];
+            float mv[NB];
 #pragma unroll
-        for (int p = 0; p < NP; p++)
-        {
-            const uint32_t c = warp + 16 * p, tk = c / 2, hf = c & 1, e = hf * 256 + lane * 8;
-            if (tk >= tr)                                            // no row there: the product's columns are not read
-                break;
-            float4 u = xa[p], v = xb[p];
-            if (mc)
+            for (int j = 0; j < NB; j++)
             {
-                // the mix of the site before, as g_mix_k: x_i + coef_i (h - a)
-                const float m = mv[p];
-                u = make_float4(u.x + m * (ha[p].x - aa[p].x), u.y + m * (ha[p].y - aa[p].y), u.z + m * (ha[p].z - aa[p].z), u.w + m * (ha[p].w - aa[p].w));
-                v = make_float4(v.x + m * (hb[p].x - ab[p].x), v.y + m * (hb[p].y - ab[p].y), v.z + m * (hb[p].z - ab[p].z), v.w + m * (hb[p].w - ab[p].w));
+                const int p = p0 + j;
+                const uint32_t c = warp + 16 * p, tk = c / 2, e = e0 + (c & 1) * 256 + lane * 8;
+                xa[p] = xb[p] = ha[j] = hb[j] = aa[j] = ab[j] = make_float4(0.f, 0.f, 0.f, 0.f), mv[j] = 0.f;
+                if (tk >= nr)
+                    continue;
+                const size_t gr = r0 + tk;
+                const float * xp = x + gr * nE + i * E + e;
+                xa[p] = *QML_PTR_CAST(const float4 *, xp), xb[p] = *QML_PTR_CAST(const float4 *, xp + 4);
+                if (mc)
+                {
+                    mv[j] = mc[gr * cw + i];
+                    ha[j] = *QML_PTR_CAST(const float4 *, mh + gr * mh_rs + e), hb[j] = *QML_PTR_CAST(const float4 *, mh + gr * mh_rs + e + 4);
+                    aa[j] = *QML_PTR_CAST(const float4 *, ma + gr * E + e), ab[j] = *QML_PTR_CAST(const float4 *, ma + gr * E + e + 4);
+                }
             }
-            xa[p] = u, xb[p] = v;
-            const float4 a4 = ga[hf], b4 = gb[hf];
-            const __nv_bfloat162 p0 = __floats2bfloat162_rn(u.x * a4.x, u.y * a4.y), p1 = __floats2bfloat162_rn(u.z * a4.z, u.w * a4.w);
-            const __nv_bfloat162 p2 = __floats2bfloat162_rn(v.x * b4.x, v.y * b4.y), p3 = __floats2bfloat162_rn(v.z * b4.z, v.w * b4.w);
-            uint4 k4;
-            k4.x = *QML_PTR_CAST(const uint32_t *, &p0), k4.y = *QML_PTR_CAST(const uint32_t *, &p1);
-            k4.z = *QML_PTR_CAST(const uint32_t *, &p2), k4.w = *QML_PTR_CAST(const uint32_t *, &p3);
-            // K group e / 64, row tk, 16-byte piece ^ row % 8 (128-byte swizzle)
-            *QML_PTR_CAST(uint4 *, sx + (e / 64) * (k_few_dt * 128) + tk * 128 + ((((e % 64) / 8) ^ (tk & 7)) << 4)) = k4;
+#pragma unroll
+            for (int j = 0; j < NB; j++)
+            {
+                const int p = p0 + j;
+                const uint32_t c = warp + 16 * p, tk = c / 2, hf = c & 1, e = hf * 256 + lane * 8;
+                if (tk >= tr)                                        // no row there: the product's columns are not read
+                    break;
+                float4 u = xa[p], v = xb[p];
+                if (mc)
+                {
+                    // the mix of the site before, as g_mix_k: x_i + coef_i (h - a)
+                    const float m = mv[j];
+                    u = make_float4(u.x + m * (ha[j].x - aa[j].x), u.y + m * (ha[j].y - aa[j].y), u.z + m * (ha[j].z - aa[j].z), u.w + m * (ha[j].w - aa[j].w));
+                    v = make_float4(v.x + m * (hb[j].x - ab[j].x), v.y + m * (hb[j].y - ab[j].y), v.z + m * (hb[j].z - ab[j].z), v.w + m * (hb[j].w - ab[j].w));
+                }
+                xa[p] = u, xb[p] = v;
+                const float4 a4 = ga[hf], b4 = gb[hf];
+                const __nv_bfloat162 q0 = __floats2bfloat162_rn(u.x * a4.x, u.y * a4.y), q1 = __floats2bfloat162_rn(u.z * a4.z, u.w * a4.w);
+                const __nv_bfloat162 q2 = __floats2bfloat162_rn(v.x * b4.x, v.y * b4.y), q3 = __floats2bfloat162_rn(v.z * b4.z, v.w * b4.w);
+                uint4 k4;
+                k4.x = *QML_PTR_CAST(const uint32_t *, &q0), k4.y = *QML_PTR_CAST(const uint32_t *, &q1);
+                k4.z = *QML_PTR_CAST(const uint32_t *, &q2), k4.w = *QML_PTR_CAST(const uint32_t *, &q3);
+                // K group e / 64, row tk, 16-byte piece ^ row % 8 (128-byte swizzle)
+                *QML_PTR_CAST(uint4 *, sx + (e / 64) * (DT * 128) + tk * 128 + ((((e % 64) / 8) ^ (tk & 7)) << 4)) = k4;
+            }
         }
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncthreads();
@@ -567,7 +588,7 @@ __global__ void __launch_bounds__(544, 1) mhc_few_down_k(const __grid_constant__
             }
             const float t = warp_sum(u.x * u.x + u.y * u.y + u.z * u.z + u.w * u.w + v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
             if (lane < k_few_cl)
-                cl_put(sa(rq + (q * k_few_dt + tk) * 2 + hf), lane, t);
+                cl_put(sa(rq + (q * DT + tk) * 2 + hf), lane, t);
         }
     }
     if (warp == 16)
@@ -578,19 +599,19 @@ __global__ void __launch_bounds__(544, 1) mhc_few_down_k(const __grid_constant__
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             mbar_wait(&full, 0);
             asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
-            // bf16 A (weight rows) and B (token rows), fp32 sums, M 128, N k_few_dt
-            const uint32_t idesc = (1u << 4) | (1u << 7) | (1u << 10) | ((k_few_dt >> 3) << 17) | ((128u >> 4) << 24);
+            // bf16 A (weight rows) and B (token rows), fp32 sums, M 128, N DT
+            const uint32_t idesc = (1u << 4) | (1u << 7) | (1u << 10) | ((DT >> 3) << 17) | ((128u >> 4) << 24);
             for (uint32_t kg = 0; kg < k_few_ck / 64; kg++)
 #pragma unroll
                 for (uint32_t k = 0; k < 4; k++)
                 {
-                    const uint64_t b = desc_k(sx + kg * (k_few_dt * 128)) + 2 * k;
+                    const uint64_t b = desc_k(sx + kg * (DT * 128)) + 2 * k;
                     const uint32_t ac = (kg | k) ? 1u : 0u;
                     asm volatile("{\n.reg .pred p;\nsetp.ne.b32 p, %4, 0;\ntcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n}"
                                  ::"r"(tb), "l"(desc_k(sw + kg * 16384) + 2 * k), "l"(b), "r"(idesc), "r"(ac));
                     if (inj)                                         // rows 4 .. 127 of this product: other tiles' bytes, not read
                         asm volatile("{\n.reg .pred p;\nsetp.ne.b32 p, %4, 0;\ntcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n}"
-                                     ::"r"(tb + k_few_dt), "l"(desc_k(sj + kg * 1024) + 2 * k), "l"(b), "r"(idesc), "r"(ac));
+                                     ::"r"(tb + DT), "l"(desc_k(sj + kg * 1024) + 2 * k), "l"(b), "r"(idesc), "r"(ac));
                 }
             asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(sa(&done)) : "memory");
         }
@@ -599,33 +620,33 @@ __global__ void __launch_bounds__(544, 1) mhc_few_down_k(const __grid_constant__
     {
         mbar_wait(&done, 0);
         asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
-        uint32_t g[k_few_dt], j[k_few_dt];
+        uint32_t g[DT], j[DT];
         const uint32_t tl = tb + ((warp * 32) << 16);
 #pragma unroll
-        for (uint32_t c = 0; c < k_few_dt; c += 8)
+        for (uint32_t c = 0; c < DT; c += 8)
             TLD8((g + c), tl + c);
         if (inj && !warp)
 #pragma unroll
-            for (uint32_t c = 0; c < k_few_dt; c += 8)
-                TLD8((j + c), tl + k_few_dt + c);
+            for (uint32_t c = 0; c < DT; c += 8)
+                TLD8((j + c), tl + DT + c);
         asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
 #pragma unroll
-        for (uint32_t c = 0; c < k_few_dt; c++)
+        for (uint32_t c = 0; c < DT; c++)
             if (c < nr)
-                cl_put(sa(red + (q * k_few_dt + c) * 8 + tid % 8), tid / 8, __uint_as_float(g[c]));
+                cl_put(sa(red + (q * DT + c) * 8 + tid % 8), tid / 8, __uint_as_float(g[c]));
         if (inj && tid < 4)
 #pragma unroll
-            for (uint32_t c = 0; c < k_few_dt; c++)
+            for (uint32_t c = 0; c < DT; c++)
                 if (c < nr)
-                    cl_put(sa(rj + (q * 2 + c / k_few_cl) * 4 + tid), c % k_few_cl, __uint_as_float(j[c]));
+                    cl_put(sa(rj + (q * k_few_jr<DT> + c / k_few_cl) * 4 + tid), c % k_few_cl, __uint_as_float(j[c]));
         asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
     }
     cl_sync();
-    // CTA q: outputs 8 q .. + 7 of every token row (4 a thread), and W_inj's 4 of token rows q, q + 16
-    if (tid < 2 * k_few_dt + 2)
+    // CTA q: outputs 8 q .. + 7 of every token row (4 a thread), and W_inj's 4 of token rows q, q + 16, ..
+    if (tid < 2 * DT + k_few_jr<DT>)
     {
-        const bool jn = tid >= 2 * k_few_dt;
-        const uint32_t w = tid - 2 * k_few_dt, tk = jn ? q + w * k_few_cl : tid / 2, o = jn ? 0u : q * 8 + (tid & 1) * 4;
+        const bool jn = tid >= 2 * DT;
+        const uint32_t w = tid - 2 * DT, tk = jn ? q + w * k_few_cl : tid / 2, o = jn ? 0u : q * 8 + (tid & 1) * 4;
         if (tk < nr && (!jn || inj))
         {
             float r[4];
@@ -638,8 +659,8 @@ __global__ void __launch_bounds__(544, 1) mhc_few_down_k(const __grid_constant__
 #pragma unroll
                 for (uint32_t c = 4 * k; c < 4 * k + 4; c++)
                 {
-                    const float2 e2 = *QML_PTR_CAST(const float2 *, rq + (c * k_few_dt + tk) * 2);
-                    const float4 v = *QML_PTR_CAST(const float4 *, jn ? rj + (c * 2 + w) * 4 : red + (c * k_few_dt + tk) * 8 + (tid & 1) * 4);
+                    const float2 e2 = *QML_PTR_CAST(const float2 *, rq + (c * DT + tk) * 2);
+                    const float4 v = *QML_PTR_CAST(const float4 *, jn ? rj + (c * k_few_jr<DT> + w) * 4 : red + (c * DT + tk) * 8 + (tid & 1) * 4);
                     t += e2.x + e2.y, u.x += v.x, u.y += v.y, u.z += v.z, u.w += v.w;
                 }
                 r[k] = rsqrtf(t / QML_CAST(float, E) + eps);
@@ -661,7 +682,7 @@ __global__ void __launch_bounds__(544, 1) mhc_few_down_k(const __grid_constant__
     }
     __syncthreads();
     if (warp == 0)
-        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" ::"r"(tb), "r"(k_few_tc));
+        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" ::"r"(tb), "r"(k_few_tc<DT>));
 }
 
 //------------------------------------------------------------
@@ -816,7 +837,7 @@ uint32_t sm_count()
 
 //------------------------------------------------------------
 //Func : few_route
-//the read of a decode step's rows (33 .. 64, fp32 streams; sm100_mhc_supported) with the previous site's mix or not:
+//the read of a decode step's rows (33 .. 128, fp32 streams; sm100_mhc_supported) with the previous site's mix or not:
 //mhc_few_down_k and mhc_few_up_k. Workspace row: z (bf16 [R]) at its start, r in the inject slot
 //  in: p — the site; st
 // out: status
@@ -825,13 +846,16 @@ qml_tensor_status_t few_route(const qml_tensor_mhc_t * p, cudaStream_t st)
 {
     static const encode_fn f = encode_of();
     const bool set = qml_tensor_per_device<bool>([&] {
-        return cudaFuncSetAttribute(mhc_few_down_k, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k_few_down_smem)) == cudaSuccess &&
-               cudaFuncSetAttribute(mhc_few_down_k, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+        return cudaFuncSetAttribute(mhc_few_down_k<32>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k_few_down_smem<32>)) == cudaSuccess &&
+               cudaFuncSetAttribute(mhc_few_down_k<32>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+               cudaFuncSetAttribute(mhc_few_down_k<k_few_wide>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k_few_down_smem<k_few_wide>)) == cudaSuccess &&
+               cudaFuncSetAttribute(mhc_few_down_k<k_few_wide>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
                cudaFuncSetAttribute(mhc_few_up_k, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k_few_up_smem)) == cudaSuccess;
     });
     if (!f || !set)
         return cudaGetLastError(), QML_TENSOR_E_SPACE;
     const uint32_t E = p->E, R = p->rank, nE = 4 * E, wst = 2 * nE + R + 4, OS = 2 * nE + R, tg = (p->rows + k_few_nt - 1) / k_few_nt;
+    const bool wide = p->rows > 32 * k_few_tg;
     auto enc = [&](CUtensorMap * t, const void * d, uint32_t rank, const cuuint64_t * dims, const cuuint64_t * strides, const cuuint32_t * box) {
         const cuuint32_t es[3] = { 1, 1, 1 };
         return f(t, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, rank, QML_CONST_CAST(void *, d), dims, strides, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
@@ -845,14 +869,14 @@ qml_tensor_status_t few_route(const qml_tensor_mhc_t * p, cudaStream_t st)
     if (!enc(&tw, p->w_down, 2, ddw, sdw, bw) || (coef && !enc(&tj, p->w_inj, 2, ddj, sdw, bj)) || !enc(&tz, p->ws, 2, ddz, sdz, bz) || !enc(&tu, p->w_up, 3, ddu, sdu, bu))
         return QML_TENSOR_E_CUDA;
     cudaLaunchConfig_t lc{};
-    lc.gridDim = dim3(R / 128, k_few_cl, k_few_tg), lc.blockDim = dim3(544), lc.dynamicSmemBytes = k_few_down_smem, lc.stream = st;
+    lc.gridDim = dim3(R / 128, k_few_cl, k_few_tg), lc.blockDim = dim3(544), lc.dynamicSmemBytes = wide ? k_few_down_smem<k_few_wide> : k_few_down_smem<32>, lc.stream = st;
     cudaLaunchAttribute at[2];
     at[0].id = cudaLaunchAttributeClusterDimension;
     at[0].val.clusterDim.x = 1, at[0].val.clusterDim.y = k_few_cl, at[0].val.clusterDim.z = 1;
     at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[1].val.programmaticStreamSerializationAllowed = 1;
     lc.attrs = at, lc.numAttrs = qml_tensor_pdl_on() ? 2 : 1;
-    if (cudaLaunchKernelEx(&lc, mhc_few_down_k, tw, tj, p->x, E, p->norm_w, p->rows, (p->rows + k_few_tg - 1) / k_few_tg, p->ws, wst, 0u, OS, coef, p->eps, p->mix_coef, p->mix_h, p->mix_h_rs, p->mix_a,
+    if (cudaLaunchKernelEx(&lc, wide ? mhc_few_down_k<k_few_wide> : mhc_few_down_k<32>, tw, tj, p->x, E, p->norm_w, p->rows, (p->rows + k_few_tg - 1) / k_few_tg, p->ws, wst, 0u, OS, coef, p->eps, p->mix_coef, p->mix_h, p->mix_h_rs, p->mix_a,
                            p->x_out) != cudaSuccess)
         return QML_TENSOR_E_CUDA;
     return qml_tensor_launch(mhc_few_up_k, dim3(E / 32, tg), dim3(160), k_few_up_smem, st, tu, tz, p->mix_coef ? p->x_out : p->x, E, p->norm_w, p->rows, p->ws, wst, 0u, OS,
@@ -864,13 +888,13 @@ qml_tensor_status_t few_route(const qml_tensor_mhc_t * p, cudaStream_t st)
 //------------------------------------------------------------
 //Func : few_supported
 //  in: p — a site
-// out: true when few_route takes it: the gated kind, bf16 weights, 33 .. 64 rows of fp32 streams, 4 streams of 2,048, rank 256, the
+// out: true when few_route takes it: the gated kind, bf16 weights, 33 .. 128 rows of fp32 streams, 4 streams of 2,048, rank 256, the
 //      rows and weights 16-byte aligned, on a GPU whose SMs hold mhc_few_down_k's clusters at once
 //------------------------------------------------------------
 bool few_supported(const qml_tensor_mhc_t * p)
 {
     const auto al = [](const void * q) { return QML_PTR_CAST(uintptr_t, q) % 16 == 0; };
-    return p->rows > k_few_nt && p->rows <= 2 * k_few_nt && p->x_type == QML_TENSOR_T_F32 && p->w_type != QML_TENSOR_T_Q8_0R && p->n == 4 && p->rank == 256 &&
+    return !p->fixed_order && p->rows > k_few_nt && p->rows <= k_few_rows && p->x_type == QML_TENSOR_T_F32 && p->w_type != QML_TENSOR_T_Q8_0R && p->n == 4 && p->rank == 256 &&
            p->E * 4 == k_few_cl * k_few_ck && (p->h || p->h_bf) && p->ws && p->norm_w && p->w_down && p->w_up && p->h_rs % 4 == 0 && al(p->x) && al(p->ws) &&
            al(p->norm_w) && al(p->w_up) && al(p->w_down) && al(p->w_inj) && (!p->w_inj || (p->coef && al(p->coef))) && sm_count() >= 4 * k_few_cl &&
            (!p->mix_coef || (p->mix_h && p->mix_a && p->x_out && p->x_out != p->x && al(p->mix_h) && al(p->mix_a) && al(p->x_out) && p->mix_h_rs % 4 == 0));
@@ -915,13 +939,14 @@ bool tile_maps(CUtensorMap m[6], const float * ws, uint32_t wst, uint32_t S, con
 //  in: p — a site (qml_tensor_mhc_route's arguments)
 // out: 1 when sm100_mhc_route takes it: the gated kind, more than 64 rows through dense, bf16 streams, no mix, 4 streams of E
 //      with 4 E = 32 x 256, rank 256, the rows and weights 16-byte aligned; h or h_bf (h NULL: h_bf alone; a NULL: not written);
-//      or few_supported's 33 .. 64 rows
+//      or few_supported's 33 .. 128 rows; with fixed_order any row count and fp32 or bf16 streams (dense: one plan)
 //------------------------------------------------------------
 int sm100_mhc_supported(const qml_tensor_mhc_t * p)
 {
     if (p && p->kind == QML_TENSOR_MHC_GATED && few_supported(p))
         return 1;
-    return p && p->kind == QML_TENSOR_MHC_GATED && p->rows > 64 && p->dense && p->x_type == QML_TENSOR_T_BF16 && !p->mix_coef && p->n == 4 && p->rank == 256 &&
+    const bool fx = p && p->fixed_order && p->w_type != QML_TENSOR_T_Q8_0R && (p->x_type == QML_TENSOR_T_F32 || p->x_type == QML_TENSOR_T_BF16) && p->rows;
+    return p && p->kind == QML_TENSOR_MHC_GATED && p->dense && (fx || (!p->fixed_order && p->rows > 64 && p->x_type == QML_TENSOR_T_BF16)) && !p->mix_coef && p->n == 4 && p->rank == 256 &&
            p->E * 4 == k_sp * 256 && (p->h || p->h_bf) && p->ws && p->norm_w && p->w_down && p->w_up && p->h_rs % 4 == 0 &&
            QML_PTR_CAST(uintptr_t, p->x) % 16 == 0 && QML_PTR_CAST(uintptr_t, p->ws) % 16 == 0 && QML_PTR_CAST(uintptr_t, p->norm_w) % 16 == 0 &&
            QML_PTR_CAST(uintptr_t, p->w_up) % 16 == 0 && QML_PTR_CAST(uintptr_t, p->w_down) % 16 == 0 && QML_PTR_CAST(uintptr_t, p->h) % 16 == 0 &&
@@ -965,8 +990,11 @@ qml_tensor_status_t sm100_mhc_route(const qml_tensor_mhc_t * p, cudaStream_t st)
         c.w_type = QML_TENSOR_T_BF16, c.w = p->w_down, c.w_nb1 = QML_CAST(size_t, nE) * 2, c.n = inj_gemm ? n_di : R, c.k = nE, c.in = ws, c.in_nb1 = row_b, c.n_tokens = S;
         c.out = ws + OD, c.out_nb1 = row_b, c.in_type = QML_TENSOR_T_BF16;
         qml_tensor_status_t q;
-        if (qml_tensor_launch(mhc_scale_k, dim3(n, S), dim3(256), 0, st, QML_PTR_CAST(const __nv_bfloat16 *, p->x) + QML_CAST(size_t, r0) * nE, n, E, p->norm_w, R,
-                              ws, wst, p->eps, coef && !inj_gemm ? QML_PTR_CAST(const __nv_bfloat16 *, p->w_inj) : nullptr, OP) != cudaSuccess)
+        auto scale = [&](auto * x) {
+            return qml_tensor_launch(mhc_scale_k<std::remove_cv_t<std::remove_pointer_t<decltype(x)>>>, dim3(n, S), dim3(256), 0, st, x + QML_CAST(size_t, r0) * nE, n, E,
+                                     p->norm_w, R, ws, wst, p->eps, coef && !inj_gemm ? QML_PTR_CAST(const __nv_bfloat16 *, p->w_inj) : nullptr, OP);
+        };
+        if ((p->x_type == QML_TENSOR_T_F32 ? scale(p->x) : scale(QML_PTR_CAST(const __nv_bfloat16 *, p->x))) != cudaSuccess)
             return QML_TENSOR_E_CUDA;
         if ((q = qml_tensor_dense_matmul(p->dense, &c, st)) != QML_TENSOR_OK)
             return q;

@@ -29,6 +29,7 @@
 namespace
 {
 const uint32_t k_topk_max = 32;          // candidates per position the walk takes at most
+const uint32_t k_blocks = 4;             // blocks of a proposal pass at most (dflash2_draft)
 const uint32_t k_inject_rows = 256;      // rows of one injection call (the int8 rows' buffer)
 const uint32_t k_parts = 64;             // slices of a logits row the top-k / argmax first stage takes (one block each)
 
@@ -344,11 +345,12 @@ inline unsigned grid_of(size_t n)
 //------------------------------------------------------------
 //Func : mm
 //out[t] = W x[t] for T rows: the device set's int8 kernel (int8 codes of the rows first), else qml_tensor_matvec in calls of
-//QML_TENSOR_MV_MAX_S rows
-//  in: d; w; x, x_rs; T; out, out_rs
+//QML_TENSOR_MV_MAX_S rows. A proposal's products (prop) go to the device set's several-row matvec where it takes them
+//(H200, 16 rows, 19,968 x 6,656 Q4_K: 115 us with the int8 kernel, 50 with it)
+//  in: d; w; x, x_rs; T; out, out_rs; prop — 1: the proposals' own pass (the result only proposes: any order of the sums)
 // out: 0 / -1
 //------------------------------------------------------------
-int mm(dflash2 * d, const w_t & w, const float * x, size_t x_rs, uint32_t T, float * out, size_t out_rs)
+int mm(dflash2 * d, const w_t & w, const float * x, size_t x_rs, uint32_t T, float * out, size_t out_rs, bool prop = false)
 {
     if (w.i8)
     {
@@ -358,6 +360,14 @@ int mm(dflash2 * d, const w_t & w, const float * x, size_t x_rs, uint32_t T, flo
         qp.x = x, qp.x_rs = x_rs, qp.S = T, qp.K = w.K, qp.q = d->xq, qp.d = d->xd, qp.s = d->xs;
         if (qml_tensor_quant_rows(&qp, d->st) != QML_TENSOR_OK)
             return -1;
+        if (prop && d->ops->mvq_rows_supported && d->ops->mvq_rows)
+        {
+            qml_tensor_mv_t p{};
+            p.w_type = w.type, p.w = w.d, p.nb1 = w.nb1, p.n_out = w.n, p.K = w.K, p.S = T, p.xq = d->xq, p.xd = d->xd, p.xs = d->xs;
+            p.out = out, p.out_rs = out_rs, p.op = QML_TENSOR_MV_STORE;
+            if (d->ops->mvq_rows_supported(&p))
+                return d->ops->mvq_rows(&p, d->st) == QML_TENSOR_OK ? 0 : -1;
+        }
         qml_device_i8_gemm_t g{ w.type, w.d, w.nb1, w.n, w.K, d->xq, d->xd, T, out, out_rs, d->xs, 1u };
         return d->ops->i8_gemm(&g, d->st) == QML_TENSOR_OK ? 0 : -1;
     }
@@ -591,23 +601,23 @@ dflash2 * dflash2_open(const char * path, const dflash2_target_t & t, uint32_t n
     if (!miss.empty())
         return fail("tensor " + miss);
     // context rows and buffers
-    const uint32_t B = d->B, KX = std::max(d->n_tap * E, d->F);
-    d->xq_rows = d->ops && d->ops->i8_rows ? d->ops->i8_rows(std::max<uint32_t>(k_inject_rows, B)) : std::max<uint32_t>(k_inject_rows, QML_TENSOR_MV_MAX_S);
+    const uint32_t B = d->B, T = k_blocks * B, KX = std::max(d->n_tap * E, d->F);
+    d->xq_rows = d->ops && d->ops->i8_rows ? d->ops->i8_rows(std::max<uint32_t>(k_inject_rows, T)) : std::max<uint32_t>(std::max<uint32_t>(k_inject_rows, T), QML_TENSOR_MV_MAX_S);
     d->xq_rows = std::max<uint32_t>(d->xq_rows, QML_TENSOR_MV_MAX_S), d->xq_k = KX;
     d->xq = dev_alloc<int8_t>(d, QML_CAST(size_t, d->xq_rows) * KX);
     d->xd = dev_alloc<float>(d, QML_CAST(size_t, d->xq_rows) * KX / 32), d->xs = dev_alloc<float>(d, QML_CAST(size_t, d->xq_rows) * KX / 32);
-    d->h = dev_alloc<float>(d, QML_CAST(size_t, B) * E), d->xn = dev_alloc<float>(d, QML_CAST(size_t, B) * E);
-    d->xc = dev_alloc<float>(d, QML_CAST(size_t, B) * E), d->o = dev_alloc<float>(d, QML_CAST(size_t, B) * E);
-    d->q = dev_alloc<float>(d, QML_CAST(size_t, B) * HQD), d->att = dev_alloc<float>(d, QML_CAST(size_t, B) * HQD);
-    d->kb = dev_alloc<float>(d, QML_CAST(size_t, B) * KVD), d->vb = dev_alloc<float>(d, QML_CAST(size_t, B) * KVD);
-    d->dyn = dev_alloc<float>(d, QML_CAST(size_t, B) * P);
-    d->g = dev_alloc<float>(d, QML_CAST(size_t, B) * d->F), d->u = dev_alloc<float>(d, QML_CAST(size_t, B) * d->F);
+    d->h = dev_alloc<float>(d, QML_CAST(size_t, T) * E), d->xn = dev_alloc<float>(d, QML_CAST(size_t, T) * E);
+    d->xc = dev_alloc<float>(d, QML_CAST(size_t, T) * E), d->o = dev_alloc<float>(d, QML_CAST(size_t, T) * E);
+    d->q = dev_alloc<float>(d, QML_CAST(size_t, T) * HQD), d->att = dev_alloc<float>(d, QML_CAST(size_t, T) * HQD);
+    d->kb = dev_alloc<float>(d, QML_CAST(size_t, T) * KVD), d->vb = dev_alloc<float>(d, QML_CAST(size_t, T) * KVD);
+    d->dyn = dev_alloc<float>(d, QML_CAST(size_t, T) * P);
+    d->g = dev_alloc<float>(d, QML_CAST(size_t, T) * d->F), d->u = dev_alloc<float>(d, QML_CAST(size_t, T) * d->F);
     d->logits = dev_alloc<float>(d, QML_CAST(size_t, B) * t.n_vocab), d->sel = dev_alloc<float>(d, QML_CAST(size_t, B) * d->R);
     d->fi = dev_alloc<float>(d, QML_CAST(size_t, k_inject_rows) * E);
     d->gi = dev_alloc<float>(d, QML_CAST(size_t, k_inject_rows) * E), d->ki = dev_alloc<float>(d, QML_CAST(size_t, k_inject_rows) * KVD);
     d->vi = dev_alloc<float>(d, QML_CAST(size_t, k_inject_rows) * KVD);
     d->ti = dev_alloc<int32_t>(d, QML_CAST(size_t, B) * k_parts * d->TOPK), d->tv = dev_alloc<float>(d, QML_CAST(size_t, B) * k_parts * d->TOPK);
-    d->ids = dev_alloc<int32_t>(d, B), d->cand = dev_alloc<int32_t>(d, QML_CAST(size_t, B) * d->TOPK), d->cval = dev_alloc<float>(d, QML_CAST(size_t, B) * d->TOPK);
+    d->ids = dev_alloc<int32_t>(d, T), d->cand = dev_alloc<int32_t>(d, QML_CAST(size_t, B) * d->TOPK), d->cval = dev_alloc<float>(d, QML_CAST(size_t, B) * d->TOPK);
     const size_t pin_bytes = std::max<size_t>(QML_CAST(size_t, B) * (d->TOPK * 8 + d->R * 4 + 4), QML_CAST(size_t, B) * E * 4);
     if (cudaMallocHost(&d->pin, pin_bytes) != cudaSuccess)
         d->pin = nullptr;
@@ -684,76 +694,89 @@ int dflash2_inject(dflash2 * d, uint32_t slot, int32_t pos0, uint32_t T, const f
 //------------------------------------------------------------
 //Func : dflash2_draft
 //------------------------------------------------------------
-int dflash2_draft(dflash2 * d, uint32_t slot, int32_t anchor, int32_t pos, uint32_t n, int32_t * out, std::string & err)
+int dflash2_draft(dflash2 * d, uint32_t S, const uint32_t * slot, const int32_t * anchor, const int32_t * pos, uint32_t n, int32_t * const * out, std::string & err)
 {
-    if (slot >= d->n_slots || n == 0 || n > d->B - 1 || anchor < 0)
+    if (S == 0 || S > k_blocks || n == 0 || n > d->B - 1 || S * n > d->B)
         return err = "drafter: arguments", -1;
-    const uint32_t E = d->E, B = d->B, HQD = d->HQ * d->D, KVD = d->HKV * d->D, G = E / d->GS, P = 2 * d->KS * G, V = d->t.n_vocab;
-    // the block: the anchor, then masks
+    for (uint32_t s = 0; s < S; s++)
+        if (slot[s] >= d->n_slots || anchor[s] < 0)
+            return err = "drafter: arguments", -1;
+    const uint32_t E = d->E, B = d->B, T = S * B, HQD = d->HQ * d->D, KVD = d->HKV * d->D, G = E / d->GS, P = 2 * d->KS * G, V = d->t.n_vocab;
+    // the blocks: the anchor, then masks
     int32_t * hid = QML_PTR_CAST(int32_t *, d->pin);
-    hid[0] = anchor;
-    for (uint32_t i = 1; i < B; i++)
-        hid[i] = d->mask_id;
-    if (cudaMemcpyAsync(d->ids, hid, B * 4, cudaMemcpyHostToDevice, d->st) != cudaSuccess)
+    for (uint32_t i = 0; i < T; i++)
+        hid[i] = i % B ? d->mask_id : anchor[i / B];
+    if (cudaMemcpyAsync(d->ids, hid, T * 4, cudaMemcpyHostToDevice, d->st) != cudaSuccess)
         return err = "drafter: ids", -1;
     qml_tensor_embed_t em{};
-    em.table_type = d->t.tok_type, em.table = d->t.tok, em.nb1 = d->t.tok_nb1, em.n_vocab = V, em.E = E, em.n = B, em.ids = d->ids, em.scale = 1.0f, em.out = d->h;
+    em.table_type = d->t.tok_type, em.table = d->t.tok, em.nb1 = d->t.tok_nb1, em.n_vocab = V, em.E = E, em.n = T, em.ids = d->ids, em.scale = 1.0f, em.out = d->h;
     if (qml_tensor_embed_rows(&em, d->st) != QML_TENSOR_OK)
         return err = "drafter: token rows", -1;
     if (d->t.tok_scale)
-        scale_rows_k<<<dim3(8, B), 256, 0, d->st>>>(d->h, E, d->ids, d->t.tok_scale);
+        scale_rows_k<<<dim3(8, T), 256, 0, d->st>>>(d->h, E, d->ids, d->t.tok_scale);
     const float scale = 1.0f / sqrtf(QML_CAST(float, d->D));
-    const size_t BE = QML_CAST(size_t, B) * E;
+    const size_t BE = QML_CAST(size_t, B) * E;                      // values of a block
     for (uint32_t l = 0; l < d->L; l++)
     {
         const layer_t & y = d->layers[l];
         const size_t lo = QML_CAST(size_t, l) * d->W * KVD;
         // attention: norm, convolution in, Q / K / V, head norms, RoPE, attention, output, convolution out, residual
-        if (qml_tensor_rmsnorm(d->h, E, B, E, y.attn_norm, d->eps, d->xn, E, QML_TENSOR_T_F32, d->st) != QML_TENSOR_OK ||
-            mm(d, y.aproj, d->xn, E, B, d->dyn, P) != 0)
+        if (qml_tensor_rmsnorm(d->h, E, T, E, y.attn_norm, d->eps, d->xn, E, QML_TENSOR_T_F32, d->st) != QML_TENSOR_OK ||
+            mm(d, y.aproj, d->xn, E, T, d->dyn, P, true) != 0)
             return err = "drafter: attention norm", -1;
-        conv_k<<<dim3(8, B), 256, 0, d->st>>>(d->xn, d->dyn, P, y.abase, E, G, d->GS, d->KS, 0, d->xc);
-        if (mm(d, y.wq, d->xc, E, B, d->q, HQD) != 0 || mm(d, y.wk, d->xc, E, B, d->kb, KVD) != 0 || mm(d, y.wv, d->xc, E, B, d->vb, KVD) != 0 ||
-            qml_tensor_rmsnorm(d->q, d->D, B * d->HQ, d->D, y.q_norm, d->eps, d->q, d->D, QML_TENSOR_T_F32, d->st) != QML_TENSOR_OK ||
-            qml_tensor_rmsnorm(d->kb, d->D, B * d->HKV, d->D, y.k_norm, d->eps, d->kb, d->D, QML_TENSOR_T_F32, d->st) != QML_TENSOR_OK)
+        for (uint32_t s = 0; s < S; s++)
+            conv_k<<<dim3(8, B), 256, 0, d->st>>>(d->xn + s * BE, d->dyn + QML_CAST(size_t, s) * B * P, P, y.abase, E, G, d->GS, d->KS, 0, d->xc + s * BE);
+        if (mm(d, y.wq, d->xc, E, T, d->q, HQD, true) != 0 || mm(d, y.wk, d->xc, E, T, d->kb, KVD, true) != 0 || mm(d, y.wv, d->xc, E, T, d->vb, KVD, true) != 0 ||
+            qml_tensor_rmsnorm(d->q, d->D, T * d->HQ, d->D, y.q_norm, d->eps, d->q, d->D, QML_TENSOR_T_F32, d->st) != QML_TENSOR_OK ||
+            qml_tensor_rmsnorm(d->kb, d->D, T * d->HKV, d->D, y.k_norm, d->eps, d->kb, d->D, QML_TENSOR_T_F32, d->st) != QML_TENSOR_OK)
             return err = "drafter: Q / K / V", -1;
-        rope_neox_k<<<dim3(d->HQ, B), 64, 0, d->st>>>(d->q, d->HQ, d->D, pos, d->rope_base);
-        rope_neox_k<<<dim3(d->HKV, B), 64, 0, d->st>>>(d->kb, d->HKV, d->D, pos, d->rope_base);
-        attn_k<<<dim3(d->HQ, B), 128, 0, d->st>>>(d->q, d->kc[slot] + lo, d->vc[slot] + lo, d->tag[slot], d->W, d->kb, d->vb, B, d->HQ, d->HKV, pos, scale, d->att);
-        if (mm(d, y.wo, d->att, HQD, B, d->o, E) != 0)
+        for (uint32_t s = 0; s < S; s++)
+        {
+            const size_t qo = QML_CAST(size_t, s) * B * HQD, ko = QML_CAST(size_t, s) * B * KVD;
+            rope_neox_k<<<dim3(d->HQ, B), 64, 0, d->st>>>(d->q + qo, d->HQ, d->D, pos[s], d->rope_base);
+            rope_neox_k<<<dim3(d->HKV, B), 64, 0, d->st>>>(d->kb + ko, d->HKV, d->D, pos[s], d->rope_base);
+            attn_k<<<dim3(d->HQ, B), 128, 0, d->st>>>(d->q + qo, d->kc[slot[s]] + lo, d->vc[slot[s]] + lo, d->tag[slot[s]], d->W, d->kb + ko, d->vb + ko, B, d->HQ, d->HKV,
+                                                      pos[s], scale, d->att + qo);
+        }
+        if (mm(d, y.wo, d->att, HQD, T, d->o, E, true) != 0)
             return err = "drafter: attention output", -1;
-        conv_k<<<dim3(8, B), 256, 0, d->st>>>(d->o, d->dyn, P, y.abase, E, G, d->GS, d->KS, 1, d->xc);
-        add_k<<<grid_of(BE), 256, 0, d->st>>>(d->h, d->xc, BE);
+        for (uint32_t s = 0; s < S; s++)
+            conv_k<<<dim3(8, B), 256, 0, d->st>>>(d->o + s * BE, d->dyn + QML_CAST(size_t, s) * B * P, P, y.abase, E, G, d->GS, d->KS, 1, d->xc + s * BE);
+        add_k<<<grid_of(S * BE), 256, 0, d->st>>>(d->h, d->xc, S * BE);
         // FFN: norm, convolution in, gate / up / down, convolution out, residual
-        if (qml_tensor_rmsnorm(d->h, E, B, E, y.ffn_norm, d->eps, d->xn, E, QML_TENSOR_T_F32, d->st) != QML_TENSOR_OK ||
-            mm(d, y.fproj, d->xn, E, B, d->dyn, P) != 0)
+        if (qml_tensor_rmsnorm(d->h, E, T, E, y.ffn_norm, d->eps, d->xn, E, QML_TENSOR_T_F32, d->st) != QML_TENSOR_OK ||
+            mm(d, y.fproj, d->xn, E, T, d->dyn, P, true) != 0)
             return err = "drafter: FFN norm", -1;
-        conv_k<<<dim3(8, B), 256, 0, d->st>>>(d->xn, d->dyn, P, y.fbase, E, G, d->GS, d->KS, 0, d->xc);
-        if (mm(d, y.gate, d->xc, E, B, d->g, d->F) != 0 || mm(d, y.up, d->xc, E, B, d->u, d->F) != 0)
+        for (uint32_t s = 0; s < S; s++)
+            conv_k<<<dim3(8, B), 256, 0, d->st>>>(d->xn + s * BE, d->dyn + QML_CAST(size_t, s) * B * P, P, y.fbase, E, G, d->GS, d->KS, 0, d->xc + s * BE);
+        if (mm(d, y.gate, d->xc, E, T, d->g, d->F, true) != 0 || mm(d, y.up, d->xc, E, T, d->u, d->F, true) != 0)
             return err = "drafter: FFN gate / up", -1;
-        swiglu_k<<<grid_of(QML_CAST(size_t, B) * d->F), 256, 0, d->st>>>(d->g, d->u, QML_CAST(size_t, B) * d->F);
-        if (mm(d, y.down, d->g, d->F, B, d->o, E) != 0)
+        swiglu_k<<<grid_of(QML_CAST(size_t, T) * d->F), 256, 0, d->st>>>(d->g, d->u, QML_CAST(size_t, T) * d->F);
+        if (mm(d, y.down, d->g, d->F, T, d->o, E, true) != 0)
             return err = "drafter: FFN down", -1;
-        conv_k<<<dim3(8, B), 256, 0, d->st>>>(d->o, d->dyn, P, y.fbase, E, G, d->GS, d->KS, 1, d->xc);
-        add_k<<<grid_of(BE), 256, 0, d->st>>>(d->h, d->xc, BE);
+        for (uint32_t s = 0; s < S; s++)
+            conv_k<<<dim3(8, B), 256, 0, d->st>>>(d->o + s * BE, d->dyn + QML_CAST(size_t, s) * B * P, P, y.fbase, E, G, d->GS, d->KS, 1, d->xc + s * BE);
+        add_k<<<grid_of(S * BE), 256, 0, d->st>>>(d->h, d->xc, S * BE);
     }
-    // the final norm (t_embd), the target's output layer on rows 1 .. n, their top-k; the selector's gate of those rows
-    if (qml_tensor_rmsnorm(d->h, E, B, E, d->out_norm, d->eps, d->xn, E, QML_TENSOR_T_F32, d->st) != QML_TENSOR_OK)
-        return err = "drafter: final norm", -1;
+    // the final norm (t_embd), the target's output layer on rows 1 .. n of each block, their top-k; the selector's gate of those rows
+    const uint32_t nr = S * n;                                      // the blocks' rows one after another
+    for (uint32_t s = 0; s < S; s++)
+        if (qml_tensor_rmsnorm(d->h + s * BE + E, E, n, E, d->out_norm, d->eps, d->xn + QML_CAST(size_t, s) * n * E, E, QML_TENSOR_T_F32, d->st) != QML_TENSOR_OK)
+            return err = "drafter: final norm", -1;
     w_t ow;
     ow.type = d->t.out_type, ow.d = QML_CONST_CAST(void *, d->t.out), ow.nb1 = d->t.out_nb1, ow.n = V, ow.K = E;
     ow.i8 = d->ops && d->ops->i8_gemm && d->ops->i8_supported && !d->ops->i8_long_only && d->ops->i8_supported(ow.type, V, E) && ow.nb1 % 16 == 0;
-    if (mm(d, ow, d->xn + E, E, n, d->logits, V) != 0 || mm(d, d->sel_hidden, d->xn + E, E, n, d->sel, d->R) != 0)
+    if (mm(d, ow, d->xn, E, nr, d->logits, V, true) != 0 || mm(d, d->sel_hidden, d->xn, E, nr, d->sel, d->R, true) != 0)
         return err = "drafter: logits", -1;
-    topk_part_k<16><<<dim3(n, k_parts), 256, 0, d->st>>>(d->logits, V, V, d->ti, d->tv);
-    topk_merge_k<16><<<n, 256, 0, d->st>>>(d->ti, d->tv, k_parts, d->cand, d->cval, d->TOPK);
+    topk_part_k<16><<<dim3(nr, k_parts), 256, 0, d->st>>>(d->logits, V, V, d->ti, d->tv);
+    topk_merge_k<16><<<nr, 256, 0, d->st>>>(d->ti, d->tv, k_parts, d->cand, d->cval, d->TOPK);
     uint8_t * hp = QML_PTR_CAST(uint8_t *, d->pin);
     int32_t * hc = QML_PTR_CAST(int32_t *, hp);
     float * hv = QML_PTR_CAST(float *, hp + QML_CAST(size_t, B) * d->TOPK * 4);
     float * hs = QML_PTR_CAST(float *, hp + QML_CAST(size_t, B) * d->TOPK * 8);
-    if (cudaMemcpyAsync(hc, d->cand, QML_CAST(size_t, n) * d->TOPK * 4, cudaMemcpyDeviceToHost, d->st) != cudaSuccess ||
-        cudaMemcpyAsync(hv, d->cval, QML_CAST(size_t, n) * d->TOPK * 4, cudaMemcpyDeviceToHost, d->st) != cudaSuccess ||
-        cudaMemcpyAsync(hs, d->sel, QML_CAST(size_t, n) * d->R * 4, cudaMemcpyDeviceToHost, d->st) != cudaSuccess ||
+    if (cudaMemcpyAsync(hc, d->cand, QML_CAST(size_t, nr) * d->TOPK * 4, cudaMemcpyDeviceToHost, d->st) != cudaSuccess ||
+        cudaMemcpyAsync(hv, d->cval, QML_CAST(size_t, nr) * d->TOPK * 4, cudaMemcpyDeviceToHost, d->st) != cudaSuccess ||
+        cudaMemcpyAsync(hs, d->sel, QML_CAST(size_t, nr) * d->R * 4, cudaMemcpyDeviceToHost, d->st) != cudaSuccess ||
         cudaStreamSynchronize(d->st) != cudaSuccess)
         return err = "drafter: candidates to the host", -1;
     // the walk (greedy): position i's score of candidate k after the chosen token p of position i - 1 (the anchor for i = 1):
@@ -761,9 +784,11 @@ int dflash2_draft(dflash2 * d, uint32_t slot, int32_t anchor, int32_t pos, uint3
     const uint32_t K = d->TOPK, Rk = d->R;
     const float inv = d->t.out_scale != 0.0f ? 1.0f / d->t.out_scale : 1.0f;
     std::vector<float> cond(Rk);
-    int32_t prev = anchor;
-    for (uint32_t i = 0; i < n; i++)
+    int32_t prev = 0;
+    for (uint32_t i = 0; i < nr; i++)
     {
+        if (i % n == 0)
+            prev = anchor[i / n];
         const uint16_t * pr = d->sel_prev.data() + QML_CAST(size_t, prev) * Rk;
         const float * gt = hs + QML_CAST(size_t, i) * Rk;
         for (uint32_t r = 0; r < Rk; r++)
@@ -785,7 +810,7 @@ int dflash2_draft(dflash2 * d, uint32_t slot, int32_t anchor, int32_t pos, uint3
         }
         if (bt < 0)
             return err = "drafter: no candidate", -1;
-        out[i] = bt, prev = bt;
+        out[i / n][i % n] = bt, prev = bt;
     }
     return 0;
 }

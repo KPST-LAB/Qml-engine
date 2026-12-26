@@ -148,6 +148,31 @@ qml_tensor_status_t sm100_dense(const qml_tensor_dense_call_t * c, cudaStream_t 
 int sm100_dense_set_supported(const qml_tensor_dense_call_t * c, uint32_t n);
 qml_tensor_status_t sm100_dense_set(const qml_tensor_dense_call_t * c, uint32_t n, cudaStream_t st);
 
+//------------------------------------------------------------
+//Func : sm100_moe_products
+//a decode step's expert products (as qml_device_ops_t's moe_products entry; device/qml_device_sm100_experts.cu)
+//  in: p; st
+// out: status
+//------------------------------------------------------------
+qml_tensor_status_t sm100_moe_products(const qml_tensor_moe_products_t * p, cudaStream_t st);
+
 #ifdef __cplusplus
+}
+#endif
+
+#ifdef __CUDACC__
+//------------------------------------------------------------
+//Func : sm100_elect
+//one lane of the warp (all 32 call it together) to issue tcgen05 products and commits. Under elect.sync the compiler knows that one lane
+//runs the code; under a test of the thread index it puts a lane-election loop around every product, and a product that is issued late
+//restarts the pipeline (B200, bf16, M 128, a wait and a commit every 4 products: 118 clocks a product, with this 65 - 70)
+//  in: none
+// out: true on that lane
+//------------------------------------------------------------
+__device__ __forceinline__ bool sm100_elect()
+{
+    uint32_t r;
+    asm volatile("{\n.reg .pred p;\n.reg .b32 x;\nelect.sync x|p, -1;\nselp.u32 %0, 1, 0, p;\n}" : "=r"(r)::"memory");
+    return r != 0;
 }
 #endif

@@ -103,6 +103,10 @@ typedef struct
     // QML_TENSOR_T_F32 (0), or QML_TENSOR_T_BF16: q, k and v hold bf16 values (strides in values; qml_tensor_gdn_recurrent and
     // the device kinds that say so; the other tensor library calls refuse it)
     int           in_type;
+    // 1 (with any_order and bf16 inputs, the sm100 device kind): the kernel does not depend on the pass (one persistent kernel at any
+    // number of sequences, the tokens before the first boundary always token by token in the fp32 pool's order): a sequence's
+    // bits depend on its own tokens and where it was cut (batch_invariant 1: always a multiple of 64 or its end)
+    uint32_t      fixed_order;
 } qml_tensor_gdn_t;
 
 //------------------------------------------------------------
@@ -656,6 +660,9 @@ typedef struct
     // gated kind, routes of up to 8 rows: warps a block of g_dot_k (the device's qml_device_ops_t.mhc_dot_warps), 0: as many as
     // hold the outputs in the fewest blocks. The same products per warp, the same bits
     uint32_t      dot_warps;
+    // gated route on the sm100 device kind: 1 = every sum in one order at any row count and any place of the row (batch_invariant 1);
+    // rows from 1 up, fp32 or bf16 streams, dense an object of one plan (qml_tensor_dense_one_plan). The tensor library does not read it
+    uint32_t      fixed_order;
 } qml_tensor_mhc_t;
 
 #define QML_TENSOR_MHC_GATED 1u
@@ -944,6 +951,8 @@ typedef struct
     uint32_t      op;        // QML_TENSOR_MV_STORE (0): out = W in; QML_TENSOR_MV_ADD: out += W in (the GEMM adds: no add kernel after it)
     int           out_type;  // QML_TENSOR_T_F32 (0): fp32 results; QML_TENSOR_T_BF16: each fp32 sum rounded to bf16 by the GEMM, out holds
                              //   rows of n bf16 values (out_nb1 at least n * 2, a multiple of 2; QML_TENSOR_MV_STORE only)
+    uint32_t      fixed_order; // 1: a device kind's dense kernel sums each output in one order for any n_tokens and any place of the row
+                             //   (batch_invariant 1); 0: in any order. The tensor library's GEMM does not read it
 } qml_tensor_dense_call_t;
 
 typedef struct qml_tensor_dense qml_tensor_dense_t;
@@ -974,6 +983,15 @@ QML_API qml_tensor_status_t qml_tensor_dense_matmul(qml_tensor_dense_t * d, cons
 // out: none
 //------------------------------------------------------------
 QML_API void qml_tensor_dense_by_rows(qml_tensor_dense_t * d);
+
+//------------------------------------------------------------
+//Func : qml_tensor_dense_one_plan
+//from here every call of a weight shape runs on one plan, the one of max_tokens rows (no plan per rows range): a row's result
+//depends on that row alone
+//  in: d
+// out: none
+//------------------------------------------------------------
+QML_API void qml_tensor_dense_one_plan(qml_tensor_dense_t * d);
 
 //------------------------------------------------------------
 //Func : qml_tensor_dense_destroy
@@ -1009,6 +1027,25 @@ typedef struct
 } qml_tensor_moe_call_t;
 
 typedef struct qml_tensor_moe qml_tensor_moe_t;
+
+//------------------------------------------------------------
+//Type : qml_tensor_moe_products_t — the expert products of qml_tensor_moe_mma_ffn on a device kind's own kernels
+//       (qml_tensor_moe_ffn_t.products): act[r][i] = silu(gate_e x) * up_e x, bf16, x the row xb[tok[r]] of gathered row r, e its
+//       chunk's expert; then y[r][i] = down_e act[r], fp32. BF16 weights
+//------------------------------------------------------------
+typedef struct
+{
+    const void *  gate, * up, * down;                // as qml_tensor_moe_ffn_t
+    size_t        gate_nb1, down_nb1;                // row strides (bytes; up's as gate's)
+    uint32_t      hidden, width, n_expert;
+    uint32_t      np, rows_cap;                      // rows of a chunk (8 or 16); rows act and y hold
+    const void *  chunks;                            // {int expert, first row, rows, 0} each, written by the kernel launched before
+    int *         meta;                              // [0] chunks in use; [2] and [3] 0 at the start: the two products' own counters
+    const void *  xb;                                // [tokens][hidden] bf16
+    const int *   tok;                               // [rows_cap]
+    void *        act;                               // [rows_cap][width] bf16
+    float *       y;                                 // [rows_cap][hidden]
+} qml_tensor_moe_products_t;
 
 //------------------------------------------------------------
 //Type : qml_tensor_moe_ffn_t — a whole expert block of a pass (moe_ffn with SwiGLU): sum[t] = sum over slots j in order of
@@ -1079,6 +1116,9 @@ typedef struct
     // checkpoint's weight_scale_2): the gate and up sums of an expert times its own before the activation; the down part is
     // applied by the caller through the routing weights (qml_tensor_route_t.exp_scale)
     const float *   exp_gscale;
+    // qml_tensor_moe_mma_ffn only: the device kind's kernels for its two products (qml_device_ops_t.moe_products; NULL: the
+    // tensor library's). They take passes of few rows an expert with BF16 experts and give the same bits
+    qml_tensor_status_t (*products)(const qml_tensor_moe_products_t * p, cudaStream_t st);
 } qml_tensor_moe_ffn_t;
 
 typedef struct qml_tensor_moe_small qml_tensor_moe_small_t;

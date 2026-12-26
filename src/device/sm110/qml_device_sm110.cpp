@@ -20,6 +20,7 @@ extern "C" const qml_device_ops_t * sm110_ops(void)
         o.moe_down_pipe = 1;        // down_pipe_k (expert block of Qwen4 Q8_0 156.7 -> 135.7 us)
         o.host_shared = 1;          // the GPU shares its memory with the CPU
         o.i8_group_supported = nullptr, o.i8_group_gemm = nullptr;      // qml_device_sm100_i8.cu takes compute capability 10.0 only
+        o.moe_products = nullptr;    // qml_device_sm100_experts.cu was not measured here
         return o;
     }();
     return &s;

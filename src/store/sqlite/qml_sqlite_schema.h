@@ -21,7 +21,7 @@
 #ifndef QML_SQLITE_SCHEMA_H
 #define QML_SQLITE_SCHEMA_H
 
-#define QML_SCHEMA_VERSION 14  // 2: qml_session.chat_fixed_day / chat_last_day; 3: qml_memory (RIG index);
+#define QML_SCHEMA_VERSION 16  // 2: qml_session.chat_fixed_day / chat_last_day; 3: qml_memory (RIG index);
                                // 4: qml_conv (prefix caching of standard clients);
                                // 5: sealed -> encrypted, seal_at_rest -> encrypt_at_rest (column names);
                                // 6: qml_token_block (token log / archive of sessions with the encryption option);
@@ -32,7 +32,9 @@
                                // 11: qml_tenant generation caps (max_tokens, max_n, max_grammar_bytes, grammar_ms);
                                // 12: qml_session.vocab_fp (tokenizer of the token log);
                                // 13: qml_rig_segment (segment starts of --rig-segments);
-                               // 14: qml_image (images of a session's rows)
+                               // 14: qml_image (images of a session's rows);
+                               // 15: qml_request (questions by SQL);
+                               // 16: qml_request.stream, qml_request_part (answers read while they are written)
 
 //------------------------------------------------------------
 //Func : QML_DDL_CREATE_TENANT
@@ -385,6 +387,48 @@
     ") WITHOUT ROWID;"
 
 //------------------------------------------------------------
+//Func : QML_DDL_CREATE_REQUEST
+//a question by SQL: any process inserts the row and a PENDING qml_control_cmd row (QML_CMD_CHAT) of the same id in one
+//transaction; the engine writes the answer into it
+//------------------------------------------------------------
+#define QML_DDL_CREATE_REQUEST                                          \
+    "CREATE TABLE IF NOT EXISTS qml_request ("                          \
+    "  cmd_id      INTEGER PRIMARY KEY,"                                \
+    "  tenant_id   TEXT    NOT NULL,"                                   \
+    "  user_id     TEXT    NOT NULL,"                                   \
+    "  session_id  TEXT    NOT NULL DEFAULT '',"                        \
+    "  text        TEXT    NOT NULL,"                                   \
+    "  max_tokens  INTEGER NOT NULL DEFAULT 0,"                         \
+    "  temperature REAL    NOT NULL DEFAULT 0,"                         \
+    "  think       INTEGER NOT NULL DEFAULT 0,"                         \
+    "  rig_off     INTEGER NOT NULL DEFAULT 0,"                         \
+    "  reply       TEXT,"                                               \
+    "  error       TEXT    NOT NULL DEFAULT '',"                        \
+    "  n_prompt    INTEGER NOT NULL DEFAULT 0,"                         \
+    "  n_generated INTEGER NOT NULL DEFAULT 0,"                         \
+    "  n_restored  INTEGER NOT NULL DEFAULT 0,"                         \
+    "  n_archived  INTEGER NOT NULL DEFAULT 0,"                         \
+    "  n_injected  INTEGER NOT NULL DEFAULT 0,"                         \
+    "  stream      INTEGER NOT NULL DEFAULT 0"                          \
+    ");"
+
+//------------------------------------------------------------
+//Func : QML_DDL_CREATE_REQUEST_PART
+//the pieces of an answer whose question has stream = 1, seq 1, 2, ..: together they are qml_request.reply. They go with their
+//question's row
+//------------------------------------------------------------
+#define QML_DDL_CREATE_REQUEST_PART                                     \
+    "CREATE TABLE IF NOT EXISTS qml_request_part ("                     \
+    "  cmd_id      INTEGER NOT NULL,"                                   \
+    "  seq         INTEGER NOT NULL,"                                   \
+    "  text        TEXT    NOT NULL,"                                   \
+    "  PRIMARY KEY (cmd_id, seq)"                                       \
+    ") WITHOUT ROWID;"                                                  \
+    "CREATE TRIGGER IF NOT EXISTS qml_request_part_del "                \
+    "AFTER DELETE ON qml_request BEGIN "                                \
+    "DELETE FROM qml_request_part WHERE cmd_id = OLD.cmd_id; END;"
+
+//------------------------------------------------------------
 //Func : QML_DDL_ALL
 //creation order for a new database
 //------------------------------------------------------------
@@ -412,6 +456,8 @@
     QML_DDL_CREATE_CONV                \
     QML_DDL_CREATE_TOKEN_BLOCK         \
     QML_DDL_CREATE_SESSION_TITLE       \
-    QML_DDL_CREATE_TENANT_DOC
+    QML_DDL_CREATE_TENANT_DOC          \
+    QML_DDL_CREATE_REQUEST             \
+    QML_DDL_CREATE_REQUEST_PART
 
 #endif // QML_SQLITE_SCHEMA_H

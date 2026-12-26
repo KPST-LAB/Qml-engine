@@ -84,11 +84,12 @@ int dflash2_inject(dflash2 * d, uint32_t slot, int32_t pos0, uint32_t T, const f
 
 //------------------------------------------------------------
 //Func : dflash2_draft
-//the tokens after anchor (at position pos of the slot, its context injected up to pos - 1): n of the block's B - 1
-//  in: d; slot; anchor; pos; n (<= B - 1); out (out) — [n] token ids; err (out)
+//the tokens after an anchor (at position pos of its slot, the slot's context injected up to pos - 1) for S slots in one pass: n
+//of a block's B - 1 each
+//  in: d; S (1 .. 4); slot, anchor, pos — [S]; n (<= B - 1, S n <= B); out (out) — [S] places of n token ids; err (out)
 // out: 0, or -1
 //------------------------------------------------------------
-int dflash2_draft(dflash2 * d, uint32_t slot, int32_t anchor, int32_t pos, uint32_t n, int32_t * out, std::string & err);
+int dflash2_draft(dflash2 * d, uint32_t S, const uint32_t * slot, const int32_t * anchor, const int32_t * pos, uint32_t n, int32_t * const * out, std::string & err);
 
 //------------------------------------------------------------
 //Func : dflash2_argmax

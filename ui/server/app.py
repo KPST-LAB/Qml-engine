@@ -664,6 +664,8 @@ class Handler(BaseHTTPRequestHandler):
         if is_chat and not rid:
             rid = h["X-Request-Id"] = "ui-" + secrets.token_hex(8)
         self.fin_error = False
+        self.usage_qml = self.usage_sum = None
+        t_start = time.time()
 
         def watch():
             """in: none. out: none; marks that the browser's connection ended first. The request goes on: the relay
@@ -746,6 +748,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.scan_usage(tail + b"\n", user, e["id"], kind)
             if is_chat and self.fin_error:
                 add_error(user, e["id"], kind, "finish_error")
+            if is_chat and r.status == 200:
+                try:
+                    self.keep_answer(user, e, t_start)
+                except Exception as ex:                      # the answer itself is not touched
+                    print("relay: times of an answer not kept: %r" % ex, flush=True)
             if left.is_set():
                 self.close_connection = True
         except OSError:
@@ -755,6 +762,30 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             done.set()
             c.close()
+
+    def keep_answer(self, user, e, t_start):
+        """in: user, engine, time the request came. out: none; when and how fast the finished answer was made is kept in the
+        user's record of the chat, under the engine's id of the answer's message (the engine's messages carry no times):
+        answers = {message id: {at (s), sec (whole request), ttft_ms, decode_ms, output (tokens)}}"""
+        q, u = self.usage_qml or {}, self.usage_sum or {}
+        sid = str(q.get("session_id") or "")
+        if not sid or q.get("ttft_ms") is None:
+            return                                           # stopped before its end
+        now = time.time()
+        st, j = engine_json(e, user, "GET", "/v1/qml/sessions/%s/messages?limit=1&max_chars=1" % urllib.parse.quote(sid, safe=""),
+                            agent=self.headers.get("X-QML-Agent", ""), timeout=10)
+        last = (j.get("messages") or [{}])[-1] if st == 200 and isinstance(j, dict) else {}
+        if last.get("role") != "assistant" or not last.get("id"):
+            return
+        with LOCK:
+            d = load_user(user)
+            kept = d["chats"].setdefault("%s:%s" % (e["id"], sid), {}).setdefault("answers", {})
+            kept.pop(last["id"], None)
+            kept[last["id"]] = {"at": int(now), "sec": round(now - t_start, 1), "ttft_ms": round(float(q["ttft_ms"])),
+                                "decode_ms": round(float(q.get("decode_ms") or 0)), "output": int(u.get("completion_tokens") or 0)}
+            for k in list(kept)[:-1000]:
+                del kept[k]
+            save_user(user, d)
 
     def scan_usage(self, buf, user, eid, kind):
         """in: bytes of a chat response seen so far (stream lines or one JSON body).
@@ -778,6 +809,8 @@ class Handler(BaseHTTPRequestHandler):
             if o.get("qml") and not o.get("usage"):
                 self.usage_qml = o["qml"]
             if o.get("usage"):
+                self.usage_sum = o["usage"]
+                self.usage_qml = o.get("qml") or self.usage_qml
                 add_usage(user, eid, kind, o["usage"], o.get("qml") or getattr(self, "usage_qml", None))
         return rest
 
@@ -887,9 +920,15 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 d = load_user(user)
                 # the key is "<engine>:<session>"; the path segment arrives percent-encoded
-                d["chats"][urllib.parse.unquote(seg[1])] = self.body_json()
+                key, rec = urllib.parse.unquote(seg[1]), self.body_json()
+                if "answers" in d["chats"].get(key, {}):
+                    rec.setdefault("answers", d["chats"][key]["answers"])    # a short answer may end before this call
+                d["chats"][key] = rec
                 save_user(user, d)
             return self.send_json({})
+        if seg[:1] == ["chats"] and len(seg) == 2 and method == "GET":
+            # this server's record of one chat of the caller: chat_id, skills, answers (keep_answer)
+            return self.send_json(load_user(user)["chats"].get(urllib.parse.unquote(seg[1])) or {})
         if seg == ["outputs"]:
             with LOCK:
                 d = load_user(user)

@@ -3654,7 +3654,23 @@ components:
               properties:
                 draft_tokens: {type: integer}
                 accepted_tokens: {type: integer}
+        timings: {$ref: "#/components/schemas/Timings"}
         qml: {$ref: "#/components/schemas/QmlExt"}
+    Timings:
+      type: object
+      description: >-
+        Speeds of the answer, beside usage (a stream: on the chunk that carries the usage), with llama.cpp's names (added
+        2026-12-26). Summed over the model's passes of a server tool loop.
+      properties:
+        cache_n: {type: integer, description: prompt tokens not computed again}
+        prompt_n: {type: integer, description: prompt tokens computed}
+        prompt_ms: {type: number, description: "from the start of the prompt pass to the first token (waiting for a slot and restore are not in it)"}
+        prompt_per_second: {type: number}
+        predicted_n: {type: integer, description: generated tokens}
+        predicted_ms: {type: number, description: time after the first token}
+        predicted_per_second: {type: number, description: tokens after the first / predicted_ms}
+        draft_n: {type: integer, description: "with --mtp-tokens or --draft-model: proposed tokens checked"}
+        draft_n_accepted: {type: integer, description: of them kept}
     Me:
       type: object
       description: >-
