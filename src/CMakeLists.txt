@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 cmake_minimum_required(VERSION 3.22)
-project(qml_engine VERSION 0.1.2 LANGUAGES C CXX)   # 0.1.2: Mistral 5, Ergo on two B200, RTX 3080; 0.1.1: one device folder per GPU target
+project(qml_engine VERSION 0.1.3 LANGUAGES C CXX)   # 0.1.3: database interface, Muse Glimmer 1.5, Cascade-3; 0.1.2: Mistral 5, Ergo on two B200, RTX 3080; 0.1.1: one device folder per GPU target
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

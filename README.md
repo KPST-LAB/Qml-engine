@@ -13,6 +13,7 @@ multi-tenant workloads** — LLM, VLM, VLA and generation models behind an OpenA
 
 | Date | Update |
 |---|---|
+| 2026-12-27 | **Release 0.1.3:** the updates below in one version ([release notes](CHANGELOG.md)) |
 | 2026-12-26 | **Qwen4-35B-A3B on the B200:** a new expert kernel; 64 users 5,758 -> 5,891 tok/s, one user 279 -> 291 tok/s, the same answers |
 | 2026-12-26 | **Muse Glimmer 1.5 30B:** the DFlash-2 drafter for up to 4 requests at once (H200, one user 60 -> 235 tok/s; RTX 4090 164 -> 187 tok/s); tool calls |
 | 2026-12-26 | **Qwen4-35B-A3B UD-IQ4_XS on the RTX 4090:** the whole model in 24 GB; one user 185 tok/s, 272 tok/s with multi-token prediction |
@@ -191,9 +192,9 @@ with the measurements against the official implementations and samples: [`docs/m
 
 ## 5. Security
 
-![A request passes identity, policy and ownership checks before it reaches the model; the session store, tool calls and audit log below](media/qml-security-governance.png)
+![What the engine does when a session is opened by another user, a disk is stolen, stored KV is changed, the store is rolled back, a session is deleted, or the model calls a tool](media/qml-security-governance.png)
 
-*What a request passes before it reaches a stored conversation, and how the conversation is kept.*
+*Stored KV is user data, not a cache: each risk of keeping conversations, and what the engine does about it.*
 
 A user reads and continues only their own sessions (others get 403). Encrypted sessions have a data key each
 (AES-256-GCM) wrapped by a key in a file or a PKCS#11 HSM; every chunk has a keyed MAC, a rolled-back store is

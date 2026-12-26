@@ -24,6 +24,7 @@ its own GPU kernels.
 
 | Date | Update |
 |---|---|
+| 2026-12-27 | **Release 0.1.3:** the updates below in one version ([release notes](https://github.com/KPST-LAB/Qml-engine/blob/main/CHANGELOG.md)) |
 | 2026-12-26 | **Qwen4-35B-A3B on the B200:** a new expert kernel; 64 users 5,758 -> 5,891 tok/s, one user 279 -> 291 tok/s, the same answers |
 | 2026-12-26 | **Muse Glimmer 1.5 30B:** the DFlash-2 drafter for up to 4 requests at once (H200, one user 60 -> 235 tok/s; RTX 4090 164 -> 187 tok/s); tool calls |
 | 2026-12-26 | **Qwen4-35B-A3B UD-IQ4_XS on the RTX 4090:** the whole model in 24 GB; one user 185 tok/s, 272 tok/s with multi-token prediction |

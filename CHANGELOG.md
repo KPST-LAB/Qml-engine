@@ -1,6 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 — Database interface, Muse Glimmer 1.5 with DFlash-2, Nemotron Cascade-3, faster Qwen4 on the B200
+
+QML Engine is a stateful LLM / VLM serving engine in C++ and CUDA: conversations keep their KV cache across restarts,
+long-term conversation memory reaches beyond the context window, MoE experts live in host RAM or on SSD, and tenants
+and users are isolated. This release adds two model families, a drafter for faster answers and an interface for SQL
+programs, and answers go on when they reach the end of the context.
+
+### Highlights
+
+- **New models:** Meta Muse Glimmer 1.5 30B with its DFlash-2 drafter and tool calls (H200 235 tokens/s, RTX 4090
+  187 tokens/s for one user, INT4 GGUF); Nemotron-Labs Cascade-3 30B-A3B, from an 8 GB laptop GPU to the B200.
+- **Database interface** (`--interface db`): questions to the engine from SQL, beside the HTTP API.
+- **Qwen4-35B-A3B:** B200, 64 users 5,758 -> 5,891 tokens/s with a new expert kernel; RTX 4090, the UD-IQ4_XS file wholly
+  in 24 GB, 272 tokens/s for one user with multi-token prediction.
+- **Mistral 5 Flash Preview 422B:** multi-token prediction, the model's sparse attention, image input; two B200, one user
+  5.39 ms a token.
+- **Answers that reach the end of the context go on** instead of being cut.
+- **DeepSeek-V4.1-Flash on one GPU:** long prompts on the tensor cores; one B200, first token of 5,006 tokens
+  14.45 -> 5.48 s.
+
+### All changes
 
 - **Database interface** (`--interface db`, or `rest,db` beside HTTP): a program asks from SQL through the engine's own SQLite
   database, with the functions of `qml_udf.so`, or through PostgreSQL (`--store-pg`) with `CALL qml_chat`; the answer comes
@@ -120,6 +140,32 @@
   KV first and are computed again from their token log at their next turn. Default `0` = no limit.
 - **Fixes:** a restored session whose stored KV ends before its log, or whose log fills the window, no longer gets HTTP 400:
   the remaining rows are computed first (or the log alone is cut) and TAWT archives the front as usual.
+
+### Tested devices
+
+| Device | `QML_SM` | Models | Build checked |
+|---|---|---|---|
+| B200 | 100 | Qwen4-35B-A3B BF16, Muse Glimmer 1.5 30B | 2026-12-26 |
+| H200 | 90 | Qwen4-35B-A3B, Muse Glimmer 1.5 30B | 2026-12-26 |
+| RTX 4090 | 89 | Qwen4-35B-A3B, Muse Glimmer 1.5 30B, Gemma 4 E2B, gpt-oss-20b | 2026-12-26 |
+| RTX A6000 | 86 | Qwen4-35B-A3B Q8_0 | 2026-12-24 |
+| RTX 3080 10 GB | 86 | Qwen4-35B-A3B, Nemotron-Labs Cascade-3 30B-A3B | 2026-12-24 |
+| RTX 4070 Laptop | 89 | Qwen4-35B-A3B, Nemotron-Labs Cascade-3 30B-A3B | 2026-12-24 |
+| Jetson AGX Thor | 110 | Qwen4-35B-A3B Q8_0, Nemotron-Labs Cascade-3 30B-A3B | 2026-12-24 |
+| Jetson AGX Orin 32 GB | 87 | Qwen4-35B-A3B UD-Q4_K_XL | 2026-12-24 |
+
+### Upgrade notes
+
+- **Stores:** a store opened by 0.1.3 is not opened by an earlier version. Keep a copy of the store folder if you may go back.
+- **Mistral 5 Flash Preview:** the first start writes a new weight image, and its stored sessions are computed again from
+  their token log.
+- **Answers** to long prompts can be worded differently than with 0.1.2 (see the changes above).
+- Rebuild per device as before (`-DQML_SM=86`, `87`, `89`, `90`, `100` or `110`).
+
+### Install
+
+See [docs/manual/install.md](docs/manual/install.md). Build with the `QML_SM` of your GPU
+(`86`, `87`, `89`, `90`, `100` or `110`).
 
 ## 0.1.2 — Mistral 5 and Amazon Ergo 1.1T on two B200, MoE experts from SSD on a 10 GB RTX 3080
 
