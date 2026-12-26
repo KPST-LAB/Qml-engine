@@ -1596,6 +1596,11 @@ qml_tensor_status_t g_route(const qml_tensor_mhc_t * p, cudaStream_t st)
         auto up = [&](auto k) {
             return qml_tensor_launch(k, gv, dim3(128), 0, st, xr2, n, E, p->norm_w, wu, R, S, wsc, wst, p->h, p->h_rs, a, QML_PTR_CAST(__nv_bfloat16 *, p->h_bf), xb);
         };
+        // the pair form's split of an SM's memory: half shared memory. By its need alone (16 KB) the driver sets 32 KB, and the change from
+        // the 228 KB of the tensor-core product before it held the kernel's loads back (B200, Qwen4 at 64 rows: a site after a
+        // projection 15.3 -> 13.9 us; 35 .. 75 % alike, 85 % no gain)
+        if (pairs && !qml_tensor_per_device<bool>([] { return cudaFuncSetAttribute(g_dot_k<4, 2, false, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 50) == cudaSuccess; }))
+            return QML_TENSOR_E_CUDA;
         const cudaError_t xr = DN == 1 ? (dw == 6 ? (q8 ? dot(g_dot_k<1, 2, true, true>) : dot(g_dot_k<1, 2, false, true>))
                                         : dw == 3 ? (q8 ? dot(g_dot_k<1, 3, true>) : dot(g_dot_k<1, 3, false>)) : q8 ? dot(g_dot_k<1, 1, true>) : dot(g_dot_k<1, 1, false>))
                              : DN == 2 ? (q8 ? dot(g_dot_k<2, 2, true>) : dot(g_dot_k<2, 2, false>))

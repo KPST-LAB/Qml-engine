@@ -19,7 +19,7 @@
 - **Nemotron-Labs Cascade-3 on the B200 and the Jetson AGX Thor:** long prompts use an int8 kernel on the GPU's tensor cores.
   First token: B200, about 3,900 tokens 895 -> 682 ms; Thor, 4,669 tokens 5.6 -> 4.6 s.
 - **Qwen4-35B-A3B on the B200** (`--batch-invariant off`): 64 users 5,631 -> 5,731 tokens/s, one user 276 -> 279 tokens/s.
-- **Qwen4-35B-A3B on the B200, a new expert kernel:** with the default settings 64 users 5,758 -> 5,850 tokens/s, 32 users
+- **Qwen4-35B-A3B on the B200, a new expert kernel:** with the default settings 64 users 5,758 -> 5,891 tokens/s, 32 users
   3,942 -> 4,056, one user 279 -> 291; the answers are the same bits.
 - **Gemma 3 4B** opens with the default settings; before, the engine refused it ("sliding-window ring") on some pass sizes.
 - **Muse Glimmer 1.5 INT4 GGUF with the DFlash-2 drafter:** new kernels multiply the 4-bit weights by up to 16 token rows at
