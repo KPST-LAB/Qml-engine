@@ -17,11 +17,6 @@ server: **TAWT** (turn-aligned window trim) moves the oldest whole turns to a pe
 full, and **RIG** (recall of archived turns) puts back, in front of the question, only the archived turns that question
 needs, as they were spoken. Both are on by default and need no client change.
 
-![Correct answers about facts that left the context window: llama.cpp, vLLM and SGLang alone 0 of 78; with archive and recall 78 of 80, 78 of 78 and 72 of 78](media/qml-recall-chart.png)
-
-*Questions about facts that had already left the window. The archive and recall ran as a layer in front of each engine, with
-the same logic as in QML Engine.*
-
 ![When the window is full, the oldest turns move to the session archive; a question brings the turns it needs back](docs/images/memory-flow.png)
 
 *TAWT and RIG: turns move between the context window and the archive as they were spoken, without summaries.*
