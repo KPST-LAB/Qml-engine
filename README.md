@@ -13,6 +13,7 @@ multi-tenant workloads** — LLM, VLM, VLA and generation models behind an OpenA
 
 | Date | Update |
 |---|---|
+| 2026-12-27 | **Release 0.1.5:** long conversations with conversation memory (RIG): only the new part of the KV cache is saved after a turn. 20,000 turns, H200, Qwen3-30B-A3B: median time of a question 3.33 -> 0.074 s, the same answers, far less written to the SSD ([release notes](CHANGELOG.md)) |
 | 2026-12-27 | **Release 0.1.4:** `pip install qml-engine` and the set-up command `qml_setup`; nothing is compiled ([release notes](CHANGELOG.md)) |
 | 2026-12-27 | **Release 0.1.3:** the updates below in one version ([release notes](CHANGELOG.md)) |
 | 2026-12-26 | **Qwen4-35B-A3B on the B200:** a new expert kernel; 64 users 5,758 -> 5,891 tok/s, one user 279 -> 291 tok/s, the same answers |

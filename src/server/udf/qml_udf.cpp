@@ -16,6 +16,7 @@
 
 #include <sqlite3ext.h>
 SQLITE_EXTENSION_INIT1
+#include "qml_udf_sql.h"
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -94,17 +95,17 @@ std::shared_ptr<conn_t> find(sqlite3_context * c, sqlite3_value * v)
 std::string post(conn_t & s, int type, const std::string * text, int max_tokens, int stream, sqlite3_int64 * id)
 {
     const std::string key = type == k_cmd_delete ? g_conf.tenant + "::" + g_conf.user + "::" + s.session : "";
-    bool ok = sqlite3_exec(s.db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK;
+    bool ok = sqlite3_exec(s.db, QML_UDF_SQL_BEGIN, nullptr, nullptr, nullptr) == SQLITE_OK;
     if (ok)
     {
-        ok = stmt(s.db, "INSERT INTO qml_control_cmd (target_pid, cmd_type, target_key, issuer, created_at) VALUES (0, ?, ?, ?, CAST(strftime('%s','now') AS INTEGER))")
+        ok = stmt(s.db, QML_UDF_SQL_CMD_PUT)
                  .put(type).put(key).put(g_conf.tenant + "::" + g_conf.user).step() == SQLITE_DONE;
         *id = sqlite3_last_insert_rowid(s.db);
         if (ok && text)
-            ok = stmt(s.db, "INSERT INTO qml_request (cmd_id, tenant_id, user_id, session_id, text, max_tokens, think, stream) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+            ok = stmt(s.db, QML_UDF_SQL_REQUEST_PUT)
                      .put(*id).put(g_conf.tenant).put(g_conf.user).put(s.session).put(*text).put(max_tokens).put(g_conf.think).put(stream).step() == SQLITE_DONE;
         const std::string why = ok ? "" : sqlite3_errmsg(s.db);
-        ok = sqlite3_exec(s.db, ok ? "COMMIT" : "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK && ok;
+        ok = sqlite3_exec(s.db, ok ? QML_UDF_SQL_COMMIT : QML_UDF_SQL_ROLLBACK, nullptr, nullptr, nullptr) == SQLITE_OK && ok;
         return ok ? "" : "the request was not stored: " + why;
     }
     return std::string("the engine's database is busy: ") + sqlite3_errmsg(s.db);
@@ -130,7 +131,7 @@ bool interrupted(sqlite3 * d)
 //  in: s — session; id — cmd_id
 // out: none
 //------------------------------------------------------------
-void drop_row(conn_t & s, sqlite3_int64 id) { stmt(s.db, "DELETE FROM qml_request WHERE cmd_id = ?").put(id).step(); }
+void drop_row(conn_t & s, sqlite3_int64 id) { stmt(s.db, QML_UDF_SQL_REQUEST_DEL).put(id).step(); }
 
 const char * const k_late = "no answer in time (is the engine running with --interface db?)";
 const char * const k_reading = "an answer of this session is still being read (qml_chat_stream)";
@@ -146,7 +147,7 @@ bool run(sqlite3_context * c, conn_t & s, int type, const std::string * text, in
     const std::string why = s.reading ? k_reading : post(s, type, text, max_tokens, 0, id);
     if (!why.empty()) return fail(c, why), false;
     const int64_t began = now_ms(), until = began + g_conf.timeout_ms;
-    stmt q(s.db, "SELECT status FROM qml_control_cmd WHERE cmd_id = ?");
+    stmt q(s.db, QML_UDF_SQL_CMD_STATUS);
     q.put(*id);
     for (;;)
     {
@@ -177,8 +178,8 @@ void f_open(sqlite3_context * c, int n, sqlite3_value ** v)
     if (sqlite3_open_v2(g_conf.database.c_str(), &s->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK)
         return fail(c, g_conf.database + ": " + (s->db ? sqlite3_errmsg(s->db) : "cannot open"));
     sqlite3_busy_timeout(s->db, 10000);
-    sqlite3_exec(s->db, "PRAGMA synchronous = NORMAL", nullptr, nullptr, nullptr);
-    if (stmt(s->db, "SELECT 1 FROM sqlite_master WHERE name = 'qml_request_part'").step() != SQLITE_ROW) return fail(c, g_conf.database + ": no qml_request_part table (engine too old)");
+    sqlite3_exec(s->db, QML_UDF_SQL_PRAGMA_SYNC, nullptr, nullptr, nullptr);
+    if (stmt(s->db, QML_UDF_SQL_HAS_PART).step() != SQLITE_ROW) return fail(c, g_conf.database + ": no qml_request_part table (engine too old)");
     static std::random_device r;
     std::lock_guard<std::mutex> g(g_mu);
     sqlite3_int64 h;
@@ -226,7 +227,7 @@ void f_chat(sqlite3_context * c, int n, sqlite3_value ** v)
     if (!run(c, *s, k_cmd_chat, &text, n > 2 ? sqlite3_value_int(v[2]) : g_conf.max_tokens, &id)) return;
     std::string reply, error;
     {
-        stmt q(s->db, "SELECT session_id, reply, error FROM qml_request WHERE cmd_id = ?");
+        stmt q(s->db, QML_UDF_SQL_REQUEST_REPLY);
         if (q.put(id).step() != SQLITE_ROW) return fail(c, "the answer row is gone");
         const auto col = [&](int i) { const char * p = (const char *)sqlite3_column_text(q.s, i); return p ? std::string(p, (size_t)sqlite3_column_bytes(q.s, i)) : std::string(); };
         reply = col(1), error = col(2);
@@ -250,7 +251,7 @@ void f_delete(sqlite3_context * c, int, sqlite3_value ** v)
     std::lock_guard<std::mutex> g(s->mu);
     sqlite3_int64 id;
     if (s->session.empty() || !run(c, *s, k_cmd_delete, nullptr, 0, &id)) return;
-    stmt q(s->db, "SELECT status, result FROM qml_control_cmd WHERE cmd_id = ?");
+    stmt q(s->db, QML_UDF_SQL_CMD_RESULT);
     q.put(id).step();
     for (int k = 0; k < 100 && sqlite3_column_int(q.s, 0) != k_done && (-sqlite3_column_int(q.s, 1) & 0xffff) == k_busy; k++)
     {
@@ -282,7 +283,7 @@ struct cur_t
 //------------------------------------------------------------
 int t_connect(sqlite3 * db, void *, int, const char * const *, sqlite3_vtab ** out, char **)
 {
-    const int r = sqlite3_declare_vtab(db, "CREATE TABLE x(text TEXT, handle HIDDEN, question HIDDEN, max_tokens HIDDEN)");
+    const int r = sqlite3_declare_vtab(db, QML_UDF_SQL_STREAM_TABLE);
     if (r != SQLITE_OK) return r;
 #ifdef SQLITE_VTAB_DIRECTONLY
     sqlite3_vtab_config(db, SQLITE_VTAB_DIRECTONLY);
@@ -368,11 +369,11 @@ int t_next(sqlite3_vtab_cursor * c)
         {
             std::lock_guard<std::mutex> g(k->s->mu);
             {
-                stmt q(k->s->db, "SELECT status FROM qml_control_cmd WHERE cmd_id = ?");   // before the pieces: the last ones come with it
+                stmt q(k->s->db, QML_UDF_SQL_CMD_STATUS);   // before the pieces: the last ones come with it
                 const int st = q.put(k->id).step() == SQLITE_ROW ? sqlite3_column_int(q.s, 0) : 0;
                 ended = st == k_done || st == k_failed;
             }
-            stmt p(k->s->db, "SELECT seq, text FROM qml_request_part WHERE cmd_id = ? AND seq > ? ORDER BY seq");
+            stmt p(k->s->db, QML_UDF_SQL_PART_NEXT);
             p.put(k->id).put(k->seq);
             while (p.step() == SQLITE_ROW)
             {
@@ -382,7 +383,7 @@ int t_next(sqlite3_vtab_cursor * c)
             if (!k->got.empty()) break;
             if (ended)
             {
-                stmt q(k->s->db, "SELECT session_id, error FROM qml_request WHERE cmd_id = ?");
+                stmt q(k->s->db, QML_UDF_SQL_REQUEST_END);
                 if (q.put(k->id).step() != SQLITE_ROW) error = "the answer row is gone";
                 else if (sqlite3_column_bytes(q.s, 1)) error = (const char *)sqlite3_column_text(q.s, 1);
                 else k->s->session = (const char *)sqlite3_column_text(q.s, 0);

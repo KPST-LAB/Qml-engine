@@ -3354,6 +3354,16 @@ qml_status_t turn_rows(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_to
 const double k_recall_ns = 2e9;    // measured prefill cost up to which rows are computed again for the place of recalled turns, and a repair is one pass
 
 //------------------------------------------------------------
+//Func : row_asks
+//  in: r — row
+// out: true at the first row of a user turn of the conversation (not a recalled copy, not the system part)
+//------------------------------------------------------------
+bool row_asks(const qml_token_rec_t & r)
+{
+    return (r.flags & QML_TOK_TURN_START) && r.role == QML_TURN_USER && !(r.flags & (QML_TOK_RECALLED | QML_TOK_SYSTEM_PFX));
+}
+
+//------------------------------------------------------------
 //Func : recall_first
 //the exchanges recalled for this turn (RIG) go in front of the last exchange, where they were said, instead of between it and the question:
 //there the model took a recalled one for the last answer ("the last number you wrote?" after 1 to 850: "400", a number of the recalled
@@ -3373,11 +3383,8 @@ qml_status_t recall_first(qml_engine * e, slot_t & s, req_t * q, std::vector<qml
     if (a == b || q->ephemeral)
         return QML_OK;
     const size_t n = s.rows.size();
-    auto asks = [](const qml_token_rec_t & r) {
-        return (r.flags & QML_TOK_TURN_START) && r.role == QML_TURN_USER && !(r.flags & (QML_TOK_RECALLED | QML_TOK_SYSTEM_PFX));
-    };
     size_t x = n + a;
-    while (x > 0 && !asks(x > n ? rows[x - 1 - n] : s.rows[x - 1]))
+    while (x > 0 && !row_asks(x > n ? rows[x - 1 - n] : s.rows[x - 1]))
         x--;
     if (!x)
         return QML_OK;                                          // no exchange before the question
@@ -3915,6 +3922,81 @@ void branch_read(qml_engine * e, slot_t & s, int si, req_t * q);
 void share_prefix_write(qml_engine * e, slot_t & s, req_t * q);
 
 //------------------------------------------------------------
+//Func : capture_range
+//one segment of a resident session up to a row (CHECKPOINT / DELTA by the capture policy), queued to the persister
+//  in: e — engine; s — slot (KV complete); slot — its index; v — its rows; end — first row not stored
+//  in: min_delta — fewer new tokens: no segment; checkpoint — one CHECKPOINT of everything up to end
+// out: true when a segment was queued
+//------------------------------------------------------------
+bool capture_range(qml_engine * e, slot_t & s, uint32_t slot, const qml_qtf_view_t & v, uint32_t end, uint32_t min_delta,
+                   bool checkpoint)
+{
+    uint32_t q_end = 0, q_cp = 0;
+    const uint32_t n_q = checkpoint ? 0 : qml_persist_queued(e->per, s.owner, &q_end, &q_cp);
+    const uint32_t n = QML_CAST(uint32_t, s.rows.size());
+    qml_iskv_chain_t ch;                                       // read after the queue: a write that lands in between counts twice at most
+    memset(&ch, 0, sizeof ch);
+    if (e->store->ops->seg_chain(e->store, s.owner, &ch) != QML_OK)
+        return false;
+    bool queued = false;
+    qml_iskv_policy_t pol = { min_delta, e->p.max_chain, 1, 0 };
+    qml_iskv_segment_t seg;
+    memset(&seg, 0, sizeof seg);
+    seg.key.owner_hash = s.owner;
+    qml_status_t plan;
+    if (checkpoint)
+    {
+        seg.kind = QML_SEG_CHECKPOINT;
+        seg.pos0 = 0;
+        seg.n_tokens = end;
+        plan = ch.n_segs == 1 && ch.segs[0].kind == QML_SEG_CHECKPOINT && ch.segs[0].n_tokens >= seg.n_tokens
+                   ? QML_EMPTY                     // already one checkpoint of everything
+                   : QML_OK;
+    }
+    else if (n_q)
+    {
+        // the chain as it is once the queued captures are written (one counted twice only brings the compacting
+        // CHECKPOINT one turn earlier)
+        qml_iskv_chain_t eff = ch;
+        eff.n_tokens = std::max(ch.n_tokens, q_end);
+        eff.n_segs = q_cp ? q_cp : ch.n_segs + n_q;
+        std::vector<qml_iskv_segment_t> tail(eff.n_segs);
+        memset(tail.data(), 0, tail.size() * sizeof tail[0]);
+        if (!tail.empty())                        // n_q or q_cp is at least 1 here
+        {
+            tail.back().key.owner_hash = s.owner;
+            tail.back().key.seg_id = QML_SEG_ID_QUEUED;
+        }
+        eff.segs = tail.data();
+        plan = qml_iskv_plan_capture(&eff, n, end, &pol, &seg);
+    }
+    else
+        plan = qml_iskv_plan_capture(&ch, n, end, &pol, &seg);
+    if (plan == QML_OK)
+    {
+        qml_session_meta_t meta;
+        e->store->ops->session_get(e->store, &s.id, &meta);
+        seg.session_version = meta.version + 1;
+        qml_qtf_digest(&v, QML_CAST(uint32_t, seg.pos0), seg.n_tokens, seg.qtf_digest);
+        void * buf = nullptr;
+        uint64_t bytes = 0;
+        if (qml_materialize_capture(e->mat, &s.id, slot, seg.pos0, seg.n_tokens, &v, &buf, &bytes) == QML_OK)
+        {
+            if (qml_persist_capture(e->per, &seg, s.epoch, buf, bytes) == QML_OK)
+            {
+                qml_tm_event(e->tm, QML_TM_EV_CAPTURE, &s.id, QML_CAST(int64_t, bytes), seg.kind);
+                s.cap_end = (QML_CAST(uint32_t, seg.pos0) + seg.n_tokens);
+                queued = true;
+            }
+            else
+                free(buf);       // queue over its RAM bound: the token log still holds the turn
+        }
+    }
+    free(ch.segs);
+    return queued;
+}
+
+//------------------------------------------------------------
 //Func : capture_slot
 //captures the range of a resident session not covered by its stored chain and its queued captures (CHECKPOINT / DELTA).
 //A turn's capture is planned after the ones still being written (the persister fills in the parent): waiting for them
@@ -3959,59 +4041,31 @@ bool capture_slot(qml_engine * e, slot_t & s, uint32_t slot, uint32_t min_delta,
                 cut = a;
         }
         const int64_t te = cut < n ? QML_CAST(int64_t, cut) : qml_qtf_turn_end(&v, n - 1);
-        qml_iskv_policy_t pol = { min_delta, e->p.max_chain, 1, 0 };
-        qml_iskv_segment_t seg;
-        memset(&seg, 0, sizeof seg);
-        seg.key.owner_hash = s.owner;
-        qml_status_t plan;
-        if (checkpoint)
+        const uint32_t end = te > 0 ? QML_CAST(uint32_t, te) : n;
+        // where the last exchange starts, with RIG in turn mode: the next turn's recalled exchanges go in front of it
+        // (recall_first) and every segment that reaches past that row goes STALE. In one segment with the conversation
+        // before it, each such turn wrote the whole session again (H200 Qwen3-30B-A3B, 28K tokens: 2.8 GB, the next answer
+        // 5 s behind it). So a segment ends there, and the last exchange is one of its own when it is long enough
+        uint32_t x = 0;
+        if (!checkpoint && e->emb && !e->p.rig_keep_blocks)
         {
-            seg.kind = QML_SEG_CHECKPOINT;
-            seg.pos0 = 0;
-            seg.n_tokens = te > 0 ? QML_CAST(uint32_t, te) : n;
-            plan = ch.n_segs == 1 && ch.segs[0].kind == QML_SEG_CHECKPOINT && ch.segs[0].n_tokens >= seg.n_tokens
-                       ? QML_EMPTY                     // already one checkpoint of everything
-                       : QML_OK;
+            x = end;
+            while (x > 0 && !row_asks(s.rows[x - 1]))
+                x--;
+            x = x ? x - 1 : 0;
+            // states that do not stand there (recurrent layers): one segment as before
+            if (x && qml_exec_state_bytes(e->x) && !qml_exec_state_can(e->x, slot, QML_CAST(int32_t, x), s.owner))
+                x = 0;
         }
-        else if (n_q)
+        if (x && x > std::max(ch.n_tokens, q_end))
         {
-            // the chain as it is once the queued captures are written (queued first, then read: a write that lands in
-            // between counts twice at most, which only brings the compacting CHECKPOINT one turn earlier)
-            qml_iskv_chain_t eff = ch;
-            eff.n_tokens = std::max(ch.n_tokens, q_end);
-            eff.n_segs = q_cp ? q_cp : ch.n_segs + n_q;
-            std::vector<qml_iskv_segment_t> tail(eff.n_segs);
-            memset(tail.data(), 0, tail.size() * sizeof tail[0]);
-            if (!tail.empty())                        // n_q or q_cp is at least 1 here
-            {
-                tail.back().key.owner_hash = s.owner;
-                tail.back().key.seg_id = QML_SEG_ID_QUEUED;
-            }
-            eff.segs = tail.data();
-            plan = qml_iskv_plan_capture(&eff, n, te > 0 ? QML_CAST(uint32_t, te) : n, &pol, &seg);
+            const bool last = end - x >= min_delta;            // the last exchange follows: no gap before it
+            queued = capture_range(e, s, slot, v, x, last ? 1 : min_delta, false);
+            if (last && queued)
+                capture_range(e, s, slot, v, end, min_delta, false);
         }
         else
-            plan = qml_iskv_plan_capture(&ch, n, te > 0 ? QML_CAST(uint32_t, te) : n, &pol, &seg);
-        if (plan == QML_OK)
-        {
-            qml_session_meta_t meta;
-            e->store->ops->session_get(e->store, &s.id, &meta);
-            seg.session_version = meta.version + 1;
-            qml_qtf_digest(&v, QML_CAST(uint32_t, seg.pos0), seg.n_tokens, seg.qtf_digest);
-            void * buf = nullptr;
-            uint64_t bytes = 0;
-            if (qml_materialize_capture(e->mat, &s.id, slot, seg.pos0, seg.n_tokens, &v, &buf, &bytes) == QML_OK)
-            {
-                if (qml_persist_capture(e->per, &seg, s.epoch, buf, bytes) == QML_OK)
-                {
-                    qml_tm_event(e->tm, QML_TM_EV_CAPTURE, &s.id, QML_CAST(int64_t, bytes), seg.kind);
-                    queued = true;
-                    s.cap_end = (QML_CAST(uint32_t, seg.pos0) + seg.n_tokens);
-                }
-                else
-                    free(buf);       // queue over its RAM bound: the token log still holds the turn
-            }
-        }
+            queued = capture_range(e, s, slot, v, end, min_delta, checkpoint);
     }
     free(ch.segs);
     return queued;

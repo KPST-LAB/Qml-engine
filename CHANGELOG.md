@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.5 — Faster long conversations, fewer SSD writes
+
+An update for everyone who uses 0.1.3 or 0.1.4 with conversation memory (RIG). `pip install -U qml-engine`; stored
+conversations are used as they are, and no option changes.
+
+- **Fixed: the KV cache of a long conversation was saved whole again after every turn in which RIG brought back older
+  turns**, and the next answer waited for it. Now the unchanged part stays as it is and only the new part is saved.
+- H200, Qwen3-30B-A3B, a conversation of 20,000 turns, 500 questions, all answered correctly before and after with the
+  same answers:
+
+| | 0.1.4 | 0.1.5 |
+|---|---|---|
+| Time of a question, median | 3.33 s | 0.074 s |
+| Time of a question, 95th percentile | 5.77 s | 0.085 s |
+| Written to the SSD | about 1.2 GB a question | about 0.04 GB a question |
+
+- Shorter conversations gain less: 2,000 turns, gpt-oss-20b 0.257 -> 0.168 s, Qwen4-35B-A3B 0.188 -> 0.170 s.
+
 ## 0.1.4 — Install with pip
 
 - **`pip install qml-engine`** brings the engine for RTX 30 and RTX 40 series, RTX A6000, H100, H200 and B200, the web UI and the

@@ -35,7 +35,7 @@ NEEDS = ["nvidia-cuda-runtime>=13.0,<14", "nvidia-cublas>=13.1,<14", "nvidia-cud
 
 COMMANDS = {"qml_serve": "launch:qml_serve", "qml_cli": "launch:qml_cli", "qml_convert": "launch:qml_convert", "qml_setup": "setup:main"}
 PARTS = ((86, 89), (90, 100), (87, 110))          # generations that share a package
-PATCH = ".post1"                                  # added to qml-engine's version when only its own files changed; "" at a new version
+PATCH = ""                                        # added to qml-engine's version when only its own files changed; "" at a new version
 LIMIT = 100e6                                     # PyPI's limit for one file, bytes
 SUMMARY = "LLM inference engine for NVIDIA GPUs with conversation memory"
 URL = "https://github.com/KPST-LAB/Qml-engine"
