@@ -1145,6 +1145,7 @@ qml_status_t refresh(qml_store_t * s, uint64_t scope, uint32_t D, scope_t & sc, 
         float * mv = nullptr, * nv = nullptr;
         size_t n = 0, n0 = 0;
         const size_t had = sc.rows.size();
+        const int64_t after = sc.last_id;
         if (words && had == 0)
             sc.words = words_t(), sc.words.ok = true;
         qml_status_t r = s->ops->rig_scan(s, scope, D, sc.last_id, &mr, &mv, &n);
@@ -1158,12 +1159,19 @@ qml_status_t refresh(qml_store_t * s, uint64_t scope, uint32_t D, scope_t & sc, 
         free(nv);
         if (r != QML_OK)
             return r;
-        // the new rows' words, from their text as qml_rig_lex makes the stored lexical form; a row whose text cannot
-        // be read leaves the scope to the store's word search
-        for (size_t i = had; words && sc.words.ok && i < sc.rows.size(); i++)
+        // the new rows' words, from their text (all by one query: a store over the network) as qml_rig_lex makes the
+        // stored lexical form; a row whose text cannot be read leaves the scope to the store's word search
+        int64_t * tid = nullptr;
+        char * texts = nullptr;
+        size_t nt = 0;
+        if (words && sc.words.ok && had < sc.rows.size() && s->ops->rig_texts(s, scope, after, &tid, &texts, &nt) != QML_OK)
+            sc.words.ok = false;
+        const char * t = texts;
+        for (size_t i = had, k = 0; words && sc.words.ok && i < sc.rows.size(); i++)
         {
-            char * t = nullptr;
-            if (s->ops->rig_text(s, sc.rows[i].mem_id, &t) != QML_OK || !t)
+            for (; k < nt && tid[k] < sc.rows[i].mem_id; k++)   // rows of another dimension, put after the scan
+                t += strlen(t) + 1;
+            if (k == nt || tid[k] != sc.rows[i].mem_id)
             {
                 sc.words.ok = false;
                 break;
@@ -1175,8 +1183,9 @@ qml_status_t refresh(qml_store_t * s, uint64_t scope, uint32_t D, scope_t & sc, 
                 sc.words.text.resize(i + 1);
             sc.words.text[i] = t;
             sc.words.bytes += sc.words.text[i].size() + 32;
-            free(t);
         }
+        free(tid);
+        free(texts);
         sc.bytes += sc.words.bytes;
         // rows with a vector and rows put without one, each against the store (a session deleted, a vector set elsewhere)
         int64_t count = 0, count0 = 0;
@@ -1225,7 +1234,9 @@ void fill_vecs(qml_store_t * s, qml_embedder_t * e, scope_t & sc, std::vector<si
         for (size_t k = 0; k < n; k++)
         {
             char * t = nullptr;
-            if (s->ops->rig_text(s, sc.rows[need[a + k]].mem_id, &t) == QML_OK && t)
+            if (sc.words.ok && need[a + k] < sc.words.text.size())   // read with the word index
+                text[k] = sc.words.text[need[a + k]];
+            else if (s->ops->rig_text(s, sc.rows[need[a + k]].mem_id, &t) == QML_OK && t)
                 text[k] = t;
             free(t);
             ptr[k] = text[k].c_str();

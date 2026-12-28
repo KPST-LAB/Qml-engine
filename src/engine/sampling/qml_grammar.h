@@ -21,6 +21,10 @@
 #include <string>
 #include <vector>
 
+// first byte of a control token's text given to accepts / advance / filter (no UTF-8 text holds it): the token is read
+// only where the grammar names it, written <|name|> outside quotes
+#define QML_GRAMMAR_TOKEN '\xFF'
+
 typedef struct qml_grammar qml_grammar_t;              // parsed rules (shared, read-only)
 typedef struct qml_grammar_state qml_grammar_state_t;  // stacks of one request
 

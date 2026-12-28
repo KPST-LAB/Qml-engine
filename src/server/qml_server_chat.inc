@@ -284,7 +284,7 @@ std::string sampling_of(const qml_server * s, const qml_json_t & j, chat_t * c, 
     {
         q.grammar = c->grammar.c_str();
         // reasoning models answer after their reasoning: the grammar starts after it
-        c->trigger = c->fam == FAM_THINK ? c->r_close : c->fam == FAM_HARMONY ? "<|channel|>final<|message|>" : "";
+        c->trigger = c->grammar_all ? "" : c->fam == FAM_THINK ? c->r_close : c->fam == FAM_HARMONY ? "<|channel|>final<|message|>" : "";
         q.grammar_trigger = c->trigger.empty() ? nullptr : c->trigger.c_str();
     }
     return "";
@@ -1450,7 +1450,8 @@ void handle_chat(io_t * io, evhttp_request * req, const qml_principal_t & who)
         c->tools_parse = tool_choice != "none";
         // a forced call: its JSON follows the schema (harmony: a control-token header; a model's own call
         // syntax such as Gemma 4's is not JSON: left to the model there)
-        if ((tool_choice == "required" || tool_choice == "function") && s->forced != "none")
+        const bool by_rcpt = qml_chat_by_recipient(s->r_open.c_str()) && s->syntax && s->syntax->mode == qml_call_syntax_t::TAG_ARGS;
+        if ((tool_choice == "required" || tool_choice == "function") && (s->forced != "none" || by_rcpt))
         {
             // a call is forced: the call's JSON follows the schema of the tool(s) (harmony: the call is
             // a control-token header, left to the model)
@@ -1459,16 +1460,21 @@ void handle_chat(io_t * io, evhttp_request * req, const qml_principal_t & who)
                 if (const qml_json_t * f = tcj->get("function"))
                     if (const qml_json_t * nm = f->get("name"))
                         want = nm->kind == qml_json_t::STR ? nm->str : "";
-            if (s->forced == "dsml")
+            if (by_rcpt)
+            {
+                const std::string gerr = recipient_grammar(*s->syntax, *tj, want, &c->grammar);
+                if (!gerr.empty())
+                {
+                    delete c;
+                    return send_error(req, 400, "tool_choice: " + gerr, "invalid_request_error");
+                }
+                c->grammar_all = true;
+            }
+            else if (s->forced == "dsml")
             {
                 // DeepSeek-V4.1: a <｜DSML｜ calls> block after the content's "\n\n" (its encoder's form), each invoke one of the
                 // tools by name with parameters named from its schema ("string" true or false, values without "<")
-                auto lit = [](const std::string & v) {
-                    std::string o = "\"";
-                    for (const char ch : v)
-                        o += ch == '"' ? std::string("\\\"") : ch == '\\' ? std::string("\\\\") : ch == '\n' ? std::string("\\n") : std::string(1, ch);
-                    return o + "\"";
-                };
+                const auto & lit = gbnf_text;
                 std::string rules, alts;
                 int n_inv = 0;
                 for (const auto & tool : tj->arr)

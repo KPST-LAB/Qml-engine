@@ -456,6 +456,9 @@ typedef struct
     // wait: until a question may have come: QML_OK, QML_TIMEOUT. QML_ERR_UNSUPPORTED: the store has no such signal (SQLite: the
     // caller watches the files). One thread only
     qml_status_t (*request_wait)(struct qml_store * s, int32_t timeout_ms);
+    // the texts of a scope's RIG rows past after_id by one query, in the order of their ids: *ids n row ids, *texts n
+    // NUL-terminated strings one after another; both malloc'd (free()), NULL with n = 0
+    qml_status_t (*rig_texts)(struct qml_store * s, uint64_t scope_hash, int64_t after_id, int64_t ** ids, char ** texts, size_t * out_n);
 } qml_store_ops_t;
 
 struct qml_meta_backend;

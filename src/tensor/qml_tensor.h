@@ -1731,9 +1731,10 @@ typedef struct
     // cache step the copy list goes to cache_fetch_list (pinned host memory: [0] the count, then expert / slot pairs, room
     // for 1 + 4 n_expert words), cache_fetch(cache_fetch_ctx) runs on the host in stream order, puts each listed expert's
     // gate, up and down rows in a slot of cache_fetch_nb bytes of cache_fetch_stage (pinned host memory; its device address
-    // here) and leaves entries of 4 words: that slot, the cache slot, the stage slot that takes the cache slot's former expert
-    // (-1: none; every expert's rows then of the same sizes), 0. The copy reads and writes them there. Every expert the call uses must get a cache slot
-    // (n_cache above n_expert)
+    // here; the up rows start cache_gate_nb2 bytes into the slot, the down rows cache_gate_nb2 + cache_up_nb2, act 4: 0 and
+    // cache_up_nb2; the three slot bytes sum to cache_fetch_nb) and leaves entries of 4 words: that slot, the cache slot, the
+    // stage slot that takes the cache slot's former expert (-1: none), 0. The copy reads and writes them there. Every expert the call uses must get a cache slot
+    // (n_cache above the most experts it can use: n_expert, or S top_k where that is fewer)
     void            (*cache_fetch)(void *);
     void *          cache_fetch_ctx;
     int32_t *       cache_fetch_list;

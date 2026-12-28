@@ -657,7 +657,7 @@ const qml_meta_ops_t k_sqlite_ops = {
     sq_rig_lex_in, mo_session_set_vocab, mo_rig_time_rows, mo_rig_segments, mo_rig_segment_put,
     mo_images, mo_image_put, mo_rig_vec_put, mo_key_owners,
     mo_request_claim, mo_request_put, mo_request_pending, mo_request_wanted, mo_request_recover, sq_sync_full,
-    mo_request_part, nullptr,
+    mo_request_part, nullptr, mo_rig_texts,
 };
 } // namespace
 

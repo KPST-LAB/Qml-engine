@@ -398,6 +398,7 @@ typedef struct
     uint32_t                gdp_steps;
     float                   act_clamp;
     float                   gdp_floor;
+    uint32_t                bias_score;     // latent MoE: the routing bias added to sigmoid(logit) (Nano; 0: to the logit)
     // Mistral 5's sparse attention: KV rows a query attends to (qml_tensor_idx_topk), the ones its layer's indexer scores highest
     // once it has more (0: every row); every attention layer then stores its key with each token
     uint32_t                idx_topk;

@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.1.6 — Mistral 5 Nano on one GPU, faster large models on small GPUs
+
+`pip install -U qml-engine`; stored conversations are used as they are.
+
+**New**
+
+- **Mistral 5 Nano Preview** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B, about 7B active) on one GPU. Dense matrices as
+  Q8_0, one user:
+
+| Device | Options | Time per token, English / Korean | First token, 6,520-token prompt |
+|---|---|---|---|
+| H200 | all weights on the GPU | 5.4 ms (185 tok/s) | 0.9 s |
+| 2 x RTX A6000 | `--gpus 2` | 10.7 ms (93 tok/s) | 1.9 s |
+| RTX A6000 | `--expert-host lend` | 11.1 ms (90 tok/s) | 6.0 s |
+| RTX 4090 (62 GB host) | `--expert-host lend` | 17.7 / 14.0 ms (56 / 71 tok/s) | 9.3 s |
+| Jetson AGX Thor | all weights in the shared memory | 33.1 ms (30 tok/s) | 47.7 s |
+
+**Faster**
+
+- **RTX 3080 (10 GB, 16 GB host), Qwen4-35B-A3B UD-Q2_K_XL at `--ctx 16384`:** all experts fit in GPU and host memory;
+  9.7 / 8.7 ms a token in English / Korean, first token of a 3,621-token prompt 13.2 -> 3.5 s.
+- **Experts read from the model file** (`--expert-host hybrid`): files with several quantization types, RTX 3080, Qwen4-35B-A3B Q4
+  123.8 -> 58.4 ms a token; a long prompt reads the next layer's experts ahead, 27.9 -> 16.2 s.
+- **Memory (RIG) with DeepSeek-V4.1 and other models with recurrent state:** bringing back older turns no longer computes the
+  whole context again. The first question after a server restart: DeepSeek-V4.1 on one B200 19.1 -> 1.5 s.
+- **PostgreSQL store:** 46 -> 12 round trips a question; after a restart the texts of a conversation come by one query (2,000
+  turns, a server 20 ms away: 87.3 -> 6.0 s).
+
+**Changed**
+
+- **`--rig-live-fact` is on by default:** when a question names an identifier (a word with a digit, such as `P-107`) and the
+  turn that matches it best is still in the context, that turn goes in again in front of the question. `off` gives the former
+  behaviour.
+
+**Fixed**
+
+- Muse Glimmer: `tool_choice` `"required"` and a named function are followed.
+- Text before a tool call the server runs (MCP) and the text after it are separate paragraphs.
+- `grammar` (GBNF): `<|name|>` outside quotes is the control token of that name, as in llama.cpp.
+
 ## 0.1.5 — Faster long conversations, fewer SSD writes
 
 An update for everyone who uses 0.1.3 or 0.1.4 with conversation memory (RIG). `pip install -U qml-engine`; stored

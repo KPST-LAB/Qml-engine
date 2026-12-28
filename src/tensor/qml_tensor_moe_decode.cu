@@ -1046,7 +1046,7 @@ template <bool CPU, bool X> __global__ void __launch_bounds__(1024) cache_k(qml_
 //slower (RTX 4070 Laptop, Qwen4-35B-A3B Q4_K_XL, --expert-host lend: 90 -> 80 registers and a 16-byte stack, decode 31.0 ->
 //32.9 ms/token)
 //FS: the list as cache_fetch leaves it (qml_tensor_moe_dec_t; 4 words an entry): the rows from a slot of cache_fetch_stage, and
-//first the pool slot's former expert, piece by piece, to another slot there (its rows of the same sizes)
+//first the pool slot's former expert, piece by piece, to another slot there (a slot: the pools' gate, up and down slot bytes in a row)
 //  in: p; w — the copy list
 // out: none (the pools)
 //------------------------------------------------------------
@@ -1055,7 +1055,9 @@ template <bool NG, bool FS> __global__ void __launch_bounds__(256) copy_k(qml_te
 {
     qml_tensor_griddep_wait();
     const uint32_t n = __ldcg(w.cl_n);
-    const uint64_t g = NG ? 0 : QML_CAST(uint64_t, p.F) * p.gate_nb1, u = QML_CAST(uint64_t, p.F) * p.up_nb1, d = QML_CAST(uint64_t, p.E) * p.down_nb1, per = g + u + d;
+    // (FS: whole slots of the pools, the largest layer's rows: the former expert may be of a layer with larger rows than this one's)
+    const uint64_t g = NG ? 0 : FS ? pool_gate(p) : QML_CAST(uint64_t, p.F) * p.gate_nb1, u = FS ? pool_up(p) : QML_CAST(uint64_t, p.F) * p.up_nb1;
+    const uint64_t d = FS ? pool_down(p) : QML_CAST(uint64_t, p.E) * p.down_nb1, per = g + u + d;
     const uint64_t total = n * per / 16, step = QML_CAST(uint64_t, gridDim.x) * blockDim.x;
     for (uint64_t i0 = QML_CAST(uint64_t, blockIdx.x) * blockDim.x + threadIdx.x; i0 < total; i0 += k_copy_u * step)
     {
@@ -2992,7 +2994,7 @@ qml_tensor_status_t decode_run(const qml_tensor_moe_dec_t * p, cudaStream_t st, 
     if (p->cache_ram && (!p->cache_slot || !p->cache_spare || p->cpu_job || p->peer_board))
         return QML_TENSOR_E_ARG;
     if (p->cache_fetch && (!p->cache_slot || p->cache_ram || p->cpu_job || p->peer_board || !p->cache_fetch_list || !p->cache_fetch_stage || p->cache_fetch_nb % 16 ||
-                           p->n_cache <= p->n_expert))
+                           p->n_cache <= std::min(p->n_expert, p->S * p->top_k)))   // a slot for every expert of the call
         return QML_TENSOR_E_ARG;
     if (p->cache_slot)
     {

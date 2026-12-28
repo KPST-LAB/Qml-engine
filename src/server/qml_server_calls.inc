@@ -517,6 +517,164 @@ bool gemma4_unclosed(const std::string & defs, const std::string & name, const s
     return false;
 }
 
+//------------------------------------------------------------
+//Func : gbnf_text
+//  in: v — text
+// out: it as a GBNF literal
+//------------------------------------------------------------
+std::string gbnf_text(const std::string & v)
+{
+    std::string o = "\"";
+    for (const char ch : v)
+        o += ch == '"' ? std::string("\\\"") : ch == '\\' ? std::string("\\\\") : ch == '\n' ? std::string("\\n") : std::string(1, ch);
+    return o + "\"";
+}
+
+//------------------------------------------------------------
+//Func : schema_is_json
+//  in: v — a parameter's schema; params — the tool's parameters schema (its $defs); depth — references followed
+// out: true when every value of it is written as JSON (numbers, booleans, null, objects, arrays); false when text may come
+//------------------------------------------------------------
+bool schema_is_json(const qml_json_t & v, const qml_json_t & params, int depth = 0)
+{
+    if (v.kind != qml_json_t::OBJ || depth > 8)
+        return false;
+    if (const qml_json_t * r = v.get("$ref"))
+    {
+        const size_t at = r->kind == qml_json_t::STR ? r->str.rfind('/') : std::string::npos;
+        const qml_json_t * defs = params.get(r->str.compare(0, 8, "#/$defs/") == 0 ? "$defs" : "definitions");
+        const qml_json_t * d = defs && at != std::string::npos ? defs->get(r->str.substr(at + 1).c_str()) : nullptr;
+        return d && schema_is_json(*d, params, depth + 1);
+    }
+    for (const char * k : { "anyOf", "oneOf" })
+        if (const qml_json_t * a = v.get(k))
+        {
+            bool all = a->kind == qml_json_t::ARR && !a->arr.empty();
+            for (size_t i = 0; all && i < a->arr.size(); i++)
+                all = schema_is_json(a->arr[i], params, depth + 1);
+            return all;
+        }
+    const qml_json_t * t = v.get("type");
+    if (t && t->kind == qml_json_t::ARR)
+    {
+        bool all = !t->arr.empty();
+        for (const qml_json_t & x : t->arr)
+            all = all && x.kind == qml_json_t::STR && x.str != "string";
+        return all;
+    }
+    return t && t->kind == qml_json_t::STR && t->str != "string";
+}
+
+//------------------------------------------------------------
+//Func : recipient_grammar
+//the grammar of a forced call for a format whose messages name their recipient (Muse Glimmer): an answer from its first
+//token on, reasoning (to=self) if any (with thinking off too, as think_off leaves it to a request with tools), then one message per call, each to one of the tools, with the call as the template
+//writes it (syn): the parameters in the schema's order, the required ones always; text as it is, other values as JSON of
+//their schema
+//  in: syn — call syntax (TAG_ARGS); tools — the request's tools; want — only this function ("" = any)
+//  in: out (out) — grammar
+// out: "" or the reason it cannot be made
+//------------------------------------------------------------
+std::string recipient_grammar(const qml_call_syntax_t & syn, const qml_json_t & tools, const std::string & want, std::string * out)
+{
+    // the schemas of the JSON values go through qml_json_schema_to_gbnf at once, as the alternatives of one rule
+    std::string any, defs[2], rules, alts;
+    std::set<std::string> def_seen[2];
+    struct arg_t
+    {
+        std::string key, value;
+        int         json = -1;                               // alternative of the JSON values' rule
+        bool        must = false;
+    };
+    std::vector<std::pair<std::string, std::vector<arg_t>>> fns;
+    int n_json = 0;
+    for (const qml_json_t & tool : tools.arr)
+    {
+        const qml_json_t * f = tool.get("function");
+        const qml_json_t * nm = f ? f->get("name") : nullptr;
+        if (!nm || nm->kind != qml_json_t::STR || (!want.empty() && nm->str != want))
+            continue;
+        fns.emplace_back(nm->str, std::vector<arg_t>());
+        const qml_json_t * pa = f->get("parameters");
+        const qml_json_t * pr = pa ? pa->get("properties") : nullptr;
+        const qml_json_t * rq = pa ? pa->get("required") : nullptr;
+        for (int d = 0; d < 2 && pa; d++)
+            if (const qml_json_t * o = pa->get(d ? "definitions" : "$defs"))
+                for (const auto & m : o->obj)
+                    if (def_seen[d].insert(m.first).second)
+                    {
+                        defs[d] += defs[d].empty() ? "" : ",";
+                        qml_json_escape(defs[d], m.first.data(), m.first.size());
+                        defs[d] += ":" + qml_json_dump(m.second);
+                    }
+        for (size_t k = 0; pr && pr->kind == qml_json_t::OBJ && k < pr->obj.size(); k++)
+        {
+            const qml_json_t & v = pr->obj[k].second;
+            arg_t a;
+            a.key = pr->obj[k].first;
+            for (size_t i = 0; rq && rq->kind == qml_json_t::ARR && i < rq->arr.size(); i++)
+                a.must = a.must || (rq->arr[i].kind == qml_json_t::STR && rq->arr[i].str == a.key);
+            const qml_json_t * en = v.kind == qml_json_t::OBJ ? v.get("enum") : nullptr;
+            const qml_json_t * co = v.kind == qml_json_t::OBJ ? v.get("const") : nullptr;
+            auto word = [](const qml_json_t & x) { return gbnf_text(x.kind == qml_json_t::STR ? x.str : qml_json_dump(x)); };
+            if (en && en->kind == qml_json_t::ARR && !en->arr.empty())
+                for (const qml_json_t & x : en->arr)
+                    a.value += (a.value.empty() ? "(" : " | ") + word(x);
+            else if (co)
+                a.value = "(" + word(*co);
+            if (!a.value.empty())
+                a.value += ")";
+            else if (schema_is_json(v, *pa))
+            {
+                a.json = n_json++;
+                any += (any.empty() ? "" : ",") + qml_json_dump(v);
+            }
+            else
+                a.value = "text-value";
+            fns.back().second.push_back(a);
+        }
+    }
+    if (fns.empty())
+        return "no such tool";
+    std::vector<std::string> json;
+    if (n_json)
+    {
+        std::string gb, err;
+        if (qml_json_schema_to_gbnf(("{\"$defs\":{" + defs[0] + "},\"definitions\":{" + defs[1] + "},\"anyOf\":[" + any + "]}").c_str(), gb, &err) != QML_OK)
+            return err;
+        // "root-value ::= A | B | ...": every alternative is the name of the rule of one value
+        const std::string head = "root-value ::= ";
+        const size_t b = gb.find("\n" + head), e = b == std::string::npos ? b : gb.find('\n', b + 1);
+        for (size_t at = b == std::string::npos ? b : b + 1 + head.size(); at != std::string::npos && at < e;)
+        {
+            const size_t n = std::min(gb.find(" | ", at), e);
+            json.push_back(gb.substr(at, n - at));
+            at = n + 3;
+        }
+        if (json.size() != QML_CAST(size_t, n_json))
+            return "a parameter's schema cannot be read";
+        rules = gb.substr(gb.find('\n') + 1);                 // without its root rule
+    }
+    for (size_t i = 0; i < fns.size(); i++)
+    {
+        const std::string id = "call-" + std::to_string(i);
+        alts += (i ? " | " : "") + id;
+        rules += id + " ::= " + gbnf_text(" to=" + fns[i].first) + " <|message|> " + gbnf_text(syn.start + fns[i].first + syn.name_end + "\n");
+        for (const arg_t & a : fns[i].second)
+            rules += std::string(" (") + gbnf_text(syn.arg_start + a.key + syn.arg_mid) + " " + (a.json >= 0 ? json[QML_CAST(size_t, a.json)] : a.value) +
+                     " " + gbnf_text(syn.arg_end + "\n") + (a.must ? ")" : ")?");
+        rules += " " + gbnf_text(syn.close) + "\n";
+    }
+    // text: anything but "</at", the start of the parameter's end tag as far as other tags ("</a>", "</article>") need it
+    const std::string & end = syn.arg_end;
+    if (end.size() < 5 || end.compare(0, 2, "</") != 0)
+        return "the format's calls cannot be forced";
+    const std::string text = "[^<] | \"<\"+ ([^/<] | \"/\" ([^<" + end.substr(2, 1) + "] | \"" + end.substr(2, 1) + "\" [^<" + end.substr(3, 1) + "]))";
+    *out = std::string("root ::= ") + "(\" to=self\" <|message|> .* <|eom|> <|start|> \"assistant\")? "
+           "call (<|eom|> <|start|> \"assistant\" call)*\ncall ::= " + alts + "\ntext-value ::= (" + text + ")*\n" + rules;
+    return std::string();
+}
+
 void parse_fixed(int kind, const std::string & raw, bool tools, std::string & content, std::string & reasoning,
                  std::vector<std::pair<std::string, std::string>> & calls, const std::string & defs, const std::string & r_open,
                  const std::string & r_close, bad_calls_t * bad, const std::string & call_open, const std::string & call_close);
@@ -761,6 +919,8 @@ size_t answer_key_cb(void * user, const char * answer, size_t n, char * out, siz
                 kept.push_back(call);
         calls.swap(kept);
     }
+    if (!c->said_before.empty())
+        content = c->said_before + "\n\n" + content.substr(std::min(content.find_first_not_of(" \t\r\n"), content.size()));
     const std::string k = canon(content, calls);
     const size_t w = std::min(k.size(), cap);
     memcpy(out, k.data(), w);

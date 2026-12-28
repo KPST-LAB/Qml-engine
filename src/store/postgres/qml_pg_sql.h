@@ -133,6 +133,8 @@
 
 #define QML_SQL_MEMORY_TEXT "SELECT text FROM qml_memory WHERE mem_id = $1;"
 
+#define QML_SQL_MEMORY_TEXTS "SELECT mem_id, text FROM qml_memory WHERE scope_hash = $1 AND mem_id > $2 ORDER BY mem_id;"
+
 #define QML_SQL_REWIND_LOG_DELETE "DELETE FROM qml_token_log WHERE owner_hash = $1 AND pos >= $2;"
 // the images a rewind takes off the log (before the log rows go): those of later turns, and of the first turn taken off the
 // ones at or past the rewind (row0 counts from the turn's first row); $1 owner_hash, $2 first position taken off
@@ -478,7 +480,9 @@
     "ORDER BY ts_rank_cd(f.tsv, q) DESC, f.mem_id LIMIT $3;"
 
 // transactions: a write takes the transaction advisory lock (one writer at a time, as SQLite's BEGIN IMMEDIATE)
-#define QML_PG_SQL_BEGIN_WRITE "BEGIN; SELECT pg_advisory_xact_lock(" QML_PG_ADVISORY_KEY ");"
+#define QML_PG_SQL_BEGIN "BEGIN;"
+#define QML_PG_SQL_WRITE_LOCK "SELECT pg_advisory_xact_lock(" QML_PG_ADVISORY_KEY ");"
+#define QML_PG_SQL_BEGIN_WRITE QML_PG_SQL_BEGIN " " QML_PG_SQL_WRITE_LOCK
 #define QML_PG_SQL_COMMIT "COMMIT;"
 #define QML_PG_SQL_ROLLBACK "ROLLBACK;"
 #define QML_PG_SQL_COMMIT_TAG "COMMIT"   // PQcmdStatus of a COMMIT that committed (a failed transaction reports ROLLBACK)

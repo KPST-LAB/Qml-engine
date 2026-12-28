@@ -46,12 +46,13 @@ refuses a GPU of another generation.
 | 2 x B200 | Amazon Ergo 1.1T, DeepSeek-V4.1-Flash, Qwen4-35B-A3B, Llama 3.1 70B | Ergo: `--gpus 2 --expert-host lend --expert-peer on --batch 4096 --prefill-batch 4096`; DeepSeek-V4.1: `--gpus 2` with the expert store, `--mtp-tokens 5` for speculative decoding |
 | 2 x B200, 2 x H200 | Mistral 5 Flash Preview 422B (`mistralai/NemoChonk-Flash-422B-A24B-Preview`) | `--gpus 2 --slots 8 --ctx 4096 --batch 2048 --prefill-batch 2048 --image-dtype q8_0`; on 2 x H200 `--prefill-batch 1024` (the default prefill buffers do not fit beside the 217 GiB of weights); several users: `--batch-invariant off`. one user or a few: `--mtp-tokens 1` (multi-token prediction; writes a weight image of about 240 GB at the first start). Images: `--vision` with the model folder. Contexts past 2,048 tokens use the model's sparse-attention indexer |
 | H200 | Gemma 4 31B, Qwen4-35B-A3B (with next-token prediction), Qwen3-30B-A3B, DeepSeek-V4.1-Flash, Muse Glimmer 1.5 30B (BF16, or Meta INT4 GGUF with its DFlash-2 drafter), video / image / music generation | DeepSeek-V4.1: `--expert-store` with `--expert-store-cpu 22` |
+| H200, 2 x RTX A6000, RTX A6000, RTX 4090, Jetson AGX Thor | Mistral 5 Nano Preview 95B (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, converted once ([convert.md](convert.md) section 5.1)) | H200 and Thor: all weights in memory, no option; 2 x RTX A6000: `--gpus 2`; one RTX A6000 or RTX 4090: `--expert-host lend` (48 GB of pinned host memory; with a 62 GB host about 5 GB stay free, `--expert-host hybrid` leaves about 15 GB). Without `--mtp-tokens` |
 | RTX A6000 | Qwen4-35B-A3B Q8_0, all weights on the GPU | |
 | RTX 4090 | Qwen4-35B-A3B Q8_0 or NVFP4 (nvidia/Qwen4-35B-A3B-NVFP4) with its experts in host memory, Muse Glimmer 1.5 30B (Meta INT4 GGUF, with or without its DFlash-2 drafter), Nemotron-Labs Cascade-3 30B-A3B GGUF, Qwen3.5-35B-A3B, smaller models | one user: `--slots 1 --expert-host on --ple-host file`; several users or a full host: `--expert-host hybrid` (one host-memory budget for the experts and the n-gram tables) |
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL, Nemotron-Labs Cascade-3 30B-A3B GGUF | `--expert-host lend --ple-host file --batch 256 --prefill-batch 1024` (Cascade-3 has no n-gram tables: without `--ple-host`) |
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0, Nemotron-Labs Cascade-3 30B-A3B GGUF, all weights in the shared memory | no `--expert-host` needed |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | see section 4 |
-| RTX 3080 10 GB (16 GB host) | Qwen4-35B-A3B Q8_0 or UD-Q4_K_XL, Qwen3-30B-A3B Q4_K_M, Nemotron-Labs Cascade-3 30B-A3B GGUF | `--slots 1 --ctx 4096 --batch 256 --prefill-batch 1024 --expert-host hybrid` (Cascade-3: `--prefill-batch 512`): the experts that fit neither the GPU cache nor the host budget stay in the model file and are copied in as needed; one user only (several users fill the SSD reads: 12 users on 4 slots timed out on a SATA SSD) |
+| RTX 3080 10 GB (16 GB host) | Qwen4-35B-A3B Q8_0, UD-Q4_K_XL or UD-Q2_K_XL, Qwen3-30B-A3B Q4_K_M, Nemotron-Labs Cascade-3 30B-A3B GGUF | `--slots 1 --ctx 4096 --batch 256 --prefill-batch 1024 --expert-host hybrid` (Cascade-3: `--prefill-batch 512`; UD-Q2_K_XL: `--ctx 16384 --prefill-batch 512`, all experts in GPU and host memory): the experts that fit neither the GPU cache nor the host budget stay in the model file and are copied in as needed; one user only (several users fill the SSD reads: 12 users on 4 slots timed out on a SATA SSD) |
 
 The conversation memory works with the option sets above: TAWT is on by itself, RIG with the embedding model, given with
 `--embed-model bge-m3-f16.gguf` or put next to the model ([install.md](install.md) section 5). The Jetson AGX Orin
@@ -121,19 +122,26 @@ One user = time per generated token; concurrent = tokens per second of all reque
 | H200 | DeepSeek-V4.1-Flash (GPU, host memory, SSD) | 12.74 ms; 11.1 ms with CPU expert threads | | | 2026-12-14 |
 | H200 | Gemma 4 31B BF16 | 16.91 ms (59.1 tok/s) | | | 2026-12-15 |
 | H200 | Muse Glimmer 1.5 30B, Meta INT4 GGUF, DFlash-2 drafter (`--draft-model`, `--mtp-tokens 15`) | 4.26 ms (235 tok/s), mean of 4 prompts, the same tokens as without the drafter (9.72 ms) | 2: 424 tok/s; 4: 418 tok/s; 8: 508 tok/s | | 2026-12-26 |
+| H200 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 | 5.4 ms (185 tok/s) | | | 2026-12-28 |
+| 2 x RTX A6000 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 (`--gpus 2`) | 10.7 ms (93 tok/s) | | | 2026-12-28 |
 | RTX A6000 | Qwen4-35B-A3B Q8_0 | 8.41 ms (119 tok/s) | 8: 313-316 tok/s | | 2026-12-16 |
+| RTX A6000 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 (53 GB on 48 GB, `--expert-host lend`) | 11.1 ms (90 tok/s) | | | 2026-12-28 |
 | RTX 4090 | Qwen4-35B-A3B Q8_0 (38 GB on 24 GB) | 9.00 ms (111 tok/s) | 8: 140.6 tok/s | | 2026-12-16 |
 | RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF (the same text as llama.cpp, 18.24 ms) | 17.84 ms (56 tok/s) | | | 2026-12-21 |
 | RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF, DFlash-2 drafter (`--draft-model`, `--mtp-tokens 15`) | 5.34 ms (187 tok/s), mean of 4 prompts; chat questions 6.1-10.2 ms (98-164 tok/s); the same tokens as without the drafter | 2: 305 tok/s; 4: 323 tok/s; 8: 316 tok/s | | 2026-12-26 |
 | RTX 4090 | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](convert.md); llama.cpp on the same file: 4.07 ms) | 3.77 ms (265 tok/s), 4 prompts | | | 2026-12-22 |
+| RTX 4090 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 (53 GB on 24 GB, `--expert-host lend`) | 17.7 ms English, 14.0 ms Korean (56-71 tok/s) | | | 2026-12-28 |
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | 31 tok/s English, 38 tok/s Korean | | | 2026-12-16 |
 | RTX 4070 Laptop | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](convert.md); most experts in host memory) | 38.4-39.4 ms English, 33.3-34.0 ms Korean (25-30 tok/s) | | | 2026-12-23 |
+| RTX 4070 Laptop | Qwen4-35B-A3B UD-Q2_K_XL | 19.9 ms English, 17.3 ms Korean (50-58 tok/s) | | | 2026-12-28 |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | 27.0 ms (37 tok/s) | | | 2026-12-16 |
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s | | 2026-12-17 |
 | Jetson AGX Thor | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](convert.md)) | 14.4-14.6 ms (69 tok/s) | 8: 122-129 tok/s | | 2026-12-22 |
+| Jetson AGX Thor | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 | 33.1 ms (30 tok/s) | | | 2026-12-28 |
 | RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q4_K_XL (experts read from the model file) | 65.5 ms English, 40.3 ms Korean (15-25 tok/s) | | | 2026-12-18 |
 | RTX 3080 (16 GB host, SATA SSD) | Qwen3-30B-A3B Q4_K_M (experts read from the model file) | 48.4 ms English, 25.7 ms Korean (21-39 tok/s) | | | 2026-12-18 |
 | RTX 3080 (16 GB host, SATA SSD) | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](convert.md); experts read from the model file) | 24.8-24.9 ms English, 25.6 ms Korean (39-40 tok/s) | | | 2026-12-23 |
+| RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q2_K_XL, `--ctx 16384` (all experts in GPU and host memory) | 9.7 ms English, 8.7 ms Korean (103-115 tok/s) | | | 2026-12-28 |
 
 ### How they were measured
 
@@ -156,6 +164,9 @@ by the time until the last one ends. Temperature 0 unless named; the engine runs
 | H200 | Gemma 4 31B BF16 | `QML_DEC_BF16_MMA=1`; `--slots 12 --ctx 65536 --batch-invariant off --prefill-batch 1280` | 1 user | 2026-12-15 |
 | H200 | Muse Glimmer 1.5 30B, Meta `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` | `QML_DEC_GPU_SAMPLE=1`; `--slots 1 --ctx 4096 --embed-model none --batch-invariant on --draft-model dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --mtp-tokens 15`; concurrent: `--slots 8` | 1 user, temperature 0, 4 prompts (English and Korean, raw and chat) x 256 tokens; 2, 4 and 8 users with the 4 prompts in turn (8: the drafter is not used) | 2026-12-26 |
 | RTX A6000 | Qwen4-35B-A3B Q8_0 | `--ple-host on --slots 8 --ctx 16384` | 1 user (400-token answer), 8 users | 2026-12-16 |
+| H200, 2 x RTX A6000, RTX A6000, RTX 4090, Jetson AGX Thor | Mistral 5 Nano Preview 95B, `qml_convert --dtype q8_0` | `--slots 1 --ctx 16384 --embed-model none --date-line off` (H200 `--slots 2`), with `--gpus 2` on two RTX A6000 and `--expert-host lend` on one RTX A6000 or RTX 4090 | 1 user, 256-token answers in English and Korean, temperature 0, the second of two runs | 2026-12-28 |
+| RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q2_K_XL | `--slots 1 --ctx 16384 --batch 256 --prefill-batch 512 --expert-host hybrid --embed-model none --date-line off`; about 14.7 GB of host memory free at the start | 1 user, 256-token answers in English and Korean, temperature 0, the second of two runs | 2026-12-28 |
+| RTX 4070 Laptop | Qwen4-35B-A3B UD-Q2_K_XL | `--slots 1 --ctx 4096 --batch 256 --prefill-batch 1024 --expert-host lend --ple-host file --embed-model none --date-line off` | 1 user, 256-token answers in English and Korean, temperature 0, the second of two runs | 2026-12-28 |
 | RTX 4090 | Qwen4-35B-A3B Q8_0 | `--slots 1 --ctx 4096 --expert-host on --ple-host file` | 1 user, 400-token answer, thinking off | 2026-12-16 |
 | RTX 4090 | Muse Glimmer 1.5 30B, Meta `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` | `QML_DEC_GPU_SAMPLE=1`; `--slots 1 --ctx 4096 --embed-model none --batch-invariant off`; drafter row: `--batch-invariant on --draft-model dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --mtp-tokens 15` | 1 user, temperature 0, 4 prompts (English and Korean, raw and chat) x 256 tokens; llama.cpp 6a72ead `-ngl 99 -c 4096 -np 1` on the same prompts: the same text, 18.24 ms. Drafter row, concurrent: `--slots 8`, the 4 prompts in turn, 256-token answers; the drafter works with up to 4 requests at once | 2026-12-21; drafter row 2026-12-26 |
 | RTX 4090 | Nemotron-Labs Cascade-3 30B-A3B GGUF Q4_0, its Q4_1 and Q5_0 tensors as Q4_0 and Q8_0 ([convert.md](convert.md) section 7) | `--slots 1 --ctx 4096 --embed-model none`, all weights on the GPU | 1 user, temperature 0, 4 prompts x 256 tokens; llama.cpp 6a72ead `-ngl 99 -c 4096 -np 1` on the same file and prompts: 4.07 ms | 2026-12-22 |

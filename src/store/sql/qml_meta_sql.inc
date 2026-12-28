@@ -1637,6 +1637,50 @@ qml_status_t mo_rig_text(qml_meta_backend_t * m, int64_t mem_id, char ** out)
 }
 
 //------------------------------------------------------------
+//Func : mo_rig_texts
+//the texts of a scope's rows past after_id by one query, oldest first
+//  in: m — backend; scope_hash; after_id — 0 = all
+//  in: ids (out), texts (out), out_n (out) — malloc'd (texts: n NUL-terminated strings one after another)
+// out: QML_OK, QML_ERR_NO_MEMORY, QML_ERR_IO
+//------------------------------------------------------------
+qml_status_t mo_rig_texts(qml_meta_backend_t * m, uint64_t scope_hash, int64_t after_id, int64_t ** ids, char ** texts, size_t * out_n)
+{
+    *ids = nullptr;
+    *texts = nullptr;
+    *out_n = 0;
+    std::vector<int64_t> r;
+    std::string t;
+    stmt_t p(m, QML_SQL_MEMORY_TEXTS);
+    bind_i64(p, 1, i64(scope_hash));
+    bind_i64(p, 2, after_id);
+    int rc;
+    while ((rc = step(p)) == DB_ROW)
+    {
+        const char * x = col_text(p, 1);
+        r.push_back(col_i64(p, 0));
+        t.append(x ? x : "").push_back('\0');
+    }
+    if (rc != DB_DONE)
+        return db_err(m, "memory texts");
+    if (r.empty())
+        return QML_OK;
+    *ids = QML_PTR_CAST(int64_t *, malloc(r.size() * sizeof(int64_t)));
+    *texts = QML_PTR_CAST(char *, malloc(t.size()));
+    if (!*ids || !*texts)
+    {
+        free(*ids);
+        free(*texts);
+        *ids = nullptr;
+        *texts = nullptr;
+        return QML_ERR_NO_MEMORY;
+    }
+    memcpy(*ids, r.data(), r.size() * sizeof(int64_t));
+    memcpy(*texts, t.data(), t.size());
+    *out_n = r.size();
+    return QML_OK;
+}
+
+//------------------------------------------------------------
 //Func : mo_conv_put
 //the session's current message hash (replaces its earlier one; inside the facade's transaction)
 //  in: m — backend; id — session; conv_key

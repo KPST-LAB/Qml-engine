@@ -87,7 +87,7 @@ typedef struct
                                // without one, or whose entities no archived row has, as without it
     uint32_t live_fact;        // 1 = with skip_live, the fact asked about still in the context (the identifier query's best
                                // row is a live turn, not the last exchange) is the one row out, as without skip_live
-                               // (qml_serve --rig-live-fact on); 0 (default) = nothing out
+                               // (qml_serve --rig-live-fact, on by default there); 0 = nothing out
 } qml_rig_params_t;
 
 //------------------------------------------------------------

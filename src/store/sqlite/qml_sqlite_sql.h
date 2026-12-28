@@ -951,6 +951,12 @@
 #define QML_SQL_MEMORY_TEXT "SELECT text FROM qml_memory WHERE mem_id = ?;"
 
 //------------------------------------------------------------
+//Func : QML_SQL_MEMORY_TEXTS
+//texts of the RIG rows of a scope, oldest first (mo_rig_texts); ?1 scope_hash, ?2 after mem_id
+//------------------------------------------------------------
+#define QML_SQL_MEMORY_TEXTS "SELECT mem_id, text FROM qml_memory WHERE scope_hash = ? AND mem_id > ? ORDER BY mem_id;"
+
+//------------------------------------------------------------
 //Func : QML_SQL_CONV_PUT
 //prefix-caching hash of a session (sq_conv_put); ?1 owner_hash, ?2 scope_hash, ?3 conv_key, ?4 session_id, ?5 set_us
 //------------------------------------------------------------

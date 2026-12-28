@@ -9,6 +9,11 @@
 // at a time as with SQLite's BEGIN IMMEDIATE, also across engine processes sharing the database. A second connection
 // LISTENs on qml_control (a trigger notifies on every new command) for the control-plane wait. The facade serializes
 // calls on the main connection.
+//
+// Round trips: a server on another machine answers one statement in 10 to 40 ms, and a question took 43 of them. So the
+// writes of a transaction wait in a queue and go together (libpq pipeline) with its next read or its COMMIT, and a read
+// that others always follow takes them along (pg_fence, pg_rig_scan). An error of a queued write comes with that read or
+// with the COMMIT; the transaction is rolled back either way.
 
 #include "qml/qml_platform.h"
 #include "store/postgres/qml_pg_store.h"
@@ -19,6 +24,7 @@
 #include <libpq-fe.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -33,6 +39,40 @@
 namespace
 {
 //------------------------------------------------------------
+//Type : param_t — one bound parameter
+//------------------------------------------------------------
+struct param_t
+{
+    Oid         type = 0;       // 20 int8, 25 text, 17 bytea
+    std::string val;
+    int         fmt = 0;        // 1 = binary (bytea)
+    bool        null = true;
+};
+
+//------------------------------------------------------------
+//Type : cmd_t — one statement to send: text and parameters
+//------------------------------------------------------------
+struct cmd_t
+{
+    std::string           sql;
+    std::vector<param_t>  prm;
+};
+
+//------------------------------------------------------------
+//Type : ahead_t — a read sent along with the one before it, and its result
+//------------------------------------------------------------
+struct ahead_t
+{
+    cmd_t       c;
+    PGresult *  res = nullptr;
+};
+
+const size_t  k_queue_max = 256;             // queued writes of a transaction sent without waiting for a read (an import)
+const size_t  k_queue_bytes = 4u << 20;
+const int64_t k_ahead_us = 1000000;          // a result read ahead and not asked for in this time is dropped
+const int64_t k_claim_us = 2000000;          // the control commands are looked up this often without a notification
+
+//------------------------------------------------------------
 //Type : pg_t — backend state behind qml_pg_meta_t
 //------------------------------------------------------------
 struct pg_t
@@ -42,7 +82,25 @@ struct pg_t
     int64_t       id_last;      // first column of the last INSERT ... RETURNING
     std::string   err;          // message of the last failed statement
     std::string   sqlstate;
+    bool                  in_tx;        // between pg_begin and pg_commit / pg_rollback
+    bool                  sent;         // the server has seen a statement of the transaction
+    std::vector<cmd_t>    queue;        // the transaction's statements not sent yet
+    size_t                queue_bytes;
+    std::vector<cmd_t>    want;         // reads that go with the next read
+    std::vector<ahead_t>  ahead;        // their results, in order, until they are asked for
+    int64_t               ahead_us;     // when they came
+    std::atomic<bool>     quiet;        // the last pg_wait_control ended without a notification
+    int64_t               claim_us;     // when the control commands were last looked up
 };
+
+//------------------------------------------------------------
+//Func : mono_us
+// out: monotonic microseconds
+//------------------------------------------------------------
+int64_t mono_us()
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 //------------------------------------------------------------
 //Func : S
@@ -78,17 +136,6 @@ qml_status_t db_err(qml_meta_backend_t * m, const char * what)
 }
 
 //------------------------------------------------------------
-//Type : param_t — one bound parameter
-//------------------------------------------------------------
-struct param_t
-{
-    Oid         type = 0;       // 20 int8, 25 text, 17 bytea
-    std::string val;
-    int         fmt = 0;        // 1 = binary (bytea)
-    bool        null = true;
-};
-
-//------------------------------------------------------------
 //Type : db_stmt — one statement of the driver: text, parameters, result and the current row
 //------------------------------------------------------------
 struct db_stmt
@@ -97,6 +144,7 @@ struct db_stmt
     const char *              sql = nullptr;
     std::vector<param_t>      prm;
     PGresult *                res = nullptr;
+    bool                      queued = false;   // a write waiting in the transaction's queue
     int                       row = -1, nrows = 0;
     std::vector<std::string>  bytea;      // decoded bytea values of the current row
     std::vector<int>          bytea_row;
@@ -202,52 +250,231 @@ inline void bind_null(db_stmt * p, int i)
 }
 
 //------------------------------------------------------------
+//Func : drop_ahead
+//  in: b — backend
+// out: none (results read ahead and not asked for are freed)
+//------------------------------------------------------------
+void drop_ahead(pg_t * b)
+{
+    for (ahead_t & a : b->ahead)
+        PQclear(a.res);
+    b->ahead.clear();
+}
+
+//------------------------------------------------------------
+//Func : note
+//an executed statement's outcome kept in the backend: its error, or its row count and returned identity
+//  in: b — backend; sql — text; res — result (NULL: none came)
+// out: true when it succeeded
+//------------------------------------------------------------
+bool note(pg_t * b, const char * sql, PGresult * res)
+{
+    const ExecStatusType st = PQresultStatus(res);
+    if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK)
+    {
+        PGconn * c = QML_PTR_CAST(PGconn *, b->pub.conn[QML_PG_CONN_REQUEST]);
+        const char * e = res ? PQresultErrorMessage(res) : c ? PQerrorMessage(c) : "no connection";
+        const char * code = res ? PQresultErrorField(res, PG_DIAG_SQLSTATE) : nullptr;
+        b->err = e && *e ? e : "?";
+        while (!b->err.empty() && (b->err.back() == '\n' || b->err.back() == ' '))
+            b->err.pop_back();
+        b->sqlstate = code ? code : "";
+        return false;
+    }
+    b->err.clear();
+    b->sqlstate.clear();
+    const char * ct = PQcmdTuples(res);
+    b->n_changed = ct && *ct ? atoll(ct) : 0;
+    if (st == PGRES_TUPLES_OK && PQntuples(res) > 0 && PQnfields(res) > 0 && !strncmp(sql, "INSERT", 6))
+        b->id_last = atoll(PQgetvalue(res, 0, 0));                        // INSERT ... RETURNING id
+    return true;
+}
+
+//------------------------------------------------------------
+//Func : send_all
+//runs statements in order in one round trip (every bound parameter passed with its type: a statement may leave one
+//unused). After one that fails the server runs none of the rest
+//  in: b — backend; cmds — statements; res (out) — a result each (the caller's to clear), NULL where none came
+// out: none
+//------------------------------------------------------------
+void send_all(pg_t * b, const std::vector<cmd_t> & cmds, std::vector<PGresult *> & res)
+{
+    PGconn * c = QML_PTR_CAST(PGconn *, b->pub.conn[QML_PG_CONN_REQUEST]);
+    res.assign(cmds.size(), nullptr);
+    if (!c)
+        return;
+#ifdef LIBPQ_HAS_PIPELINING
+    const bool pipe = cmds.size() > 1 && PQenterPipelineMode(c);
+#else
+    const bool pipe = false;
+#endif
+    for (size_t k = 0; k < cmds.size(); k++)
+    {
+        const std::vector<param_t> & prm = cmds[k].prm;
+        std::vector<Oid> types(prm.size());
+        std::vector<const char *> vals(prm.size());
+        std::vector<int> lens(prm.size()), fmts(prm.size());
+        for (size_t i = 0; i < prm.size(); i++)
+        {
+            types[i] = prm[i].type ? prm[i].type : 25;
+            vals[i] = prm[i].null ? nullptr : prm[i].val.data();
+            lens[i] = QML_CAST(int, prm[i].val.size());
+            fmts[i] = prm[i].fmt;
+        }
+        const int n = QML_CAST(int, prm.size());
+        if (pipe)
+        {
+            if (!PQsendQueryParams(c, cmds[k].sql.c_str(), n, types.data(), vals.data(), lens.data(), fmts.data(), 0))
+                break;
+        }
+        else
+        {
+            res[k] = PQexecParams(c, cmds[k].sql.c_str(), n, types.data(), vals.data(), lens.data(), fmts.data(), 0);
+            const ExecStatusType st = PQresultStatus(res[k]);
+            if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK)
+                break;
+        }
+    }
+#ifdef LIBPQ_HAS_PIPELINING
+    if (!pipe)
+        return;
+    const bool synced = PQpipelineSync(c) == 1;
+    for (size_t k = 0; k < cmds.size() && PQstatus(c) == CONNECTION_OK; k++)
+    {
+        res[k] = PQgetResult(c);
+        while (PGresult * more = res[k] ? PQgetResult(c) : nullptr)      // the NULL that ends each statement's results
+            PQclear(more);
+    }
+    if (synced && PQstatus(c) == CONNECTION_OK)
+        PQclear(PQgetResult(c));                                          // PGRES_PIPELINE_SYNC
+    PQexitPipelineMode(c);
+#endif
+}
+
+//------------------------------------------------------------
+//Func : flush
+//sends the transaction's queued statements
+//  in: b — backend
+// out: true when all of them succeeded (none queued: true); the first error is kept for db_err
+//------------------------------------------------------------
+bool flush(pg_t * b)
+{
+    if (b->queue.empty())
+        return true;
+    std::vector<cmd_t> cmds;
+    cmds.swap(b->queue);
+    b->queue_bytes = 0;
+    b->sent = true;
+    std::vector<PGresult *> res;
+    send_all(b, cmds, res);
+    bool ok = true;
+    for (size_t k = 0; k < cmds.size(); k++)
+    {
+        ok = ok && note(b, cmds[k].sql.c_str(), res[k]);
+        PQclear(res[k]);
+    }
+    if (!ok)
+        b->n_changed = 0;
+    return ok;
+}
+
+//------------------------------------------------------------
+//Func : is_write
+//  in: sql — statement text
+// out: true for a statement whose result nobody reads (a write without RETURNING, a savepoint)
+//------------------------------------------------------------
+bool is_write(const char * sql)
+{
+    for (const char * w : { "INSERT", "UPDATE", "DELETE", "SAVEPOINT", "RELEASE", "ROLLBACK TO" })
+        if (!strncmp(sql, w, strlen(w)))
+            return !strstr(sql, "RETURNING");
+    return false;
+}
+
+//------------------------------------------------------------
+//Func : same_cmd
+//  in: c — a statement sent; p — a statement asked for
+// out: true when text and parameters are the same
+//------------------------------------------------------------
+bool same_cmd(const cmd_t & c, const db_stmt * p)
+{
+    if (c.sql != p->sql || c.prm.size() != p->prm.size())
+        return false;
+    for (size_t i = 0; i < c.prm.size(); i++)
+        if (c.prm[i].type != p->prm[i].type || c.prm[i].null != p->prm[i].null || c.prm[i].val != p->prm[i].val)
+            return false;
+    return true;
+}
+
+//------------------------------------------------------------
 //Func : step
-//runs the statement at its first step (every bound parameter passed with its type: a statement may leave one unused),
-//then walks its rows
+//runs the statement at its first step, then walks its rows. A write of a transaction is queued instead (its error comes
+//with the transaction's next read or COMMIT); a read sends the queue before itself, or takes a result read ahead
 //  in: p — statement
 // out: DB_ROW (a row is current), DB_DONE, DB_ERR (message kept for db_err)
 //------------------------------------------------------------
 int step(db_stmt * p)
 {
+    if (p->queued)
+        return DB_DONE;
     if (!p->res)
     {
         pg_t * b = p->b;
-        PGconn * c = QML_PTR_CAST(PGconn *, b->pub.conn[QML_PG_CONN_REQUEST]);
-        if (!c)
+        if (!b->pub.conn[QML_PG_CONN_REQUEST])
             return DB_ERR;
-        const int n = QML_CAST(int, p->prm.size());
-        std::vector<Oid> types(QML_CAST(size_t, n));
-        std::vector<const char *> vals(QML_CAST(size_t, n));
-        std::vector<int> lens(QML_CAST(size_t, n)), fmts(QML_CAST(size_t, n));
-        for (int i = 0; i < n; i++)
+        if (b->in_tx && is_write(p->sql))
         {
-            const param_t & x = p->prm[QML_CAST(size_t, i)];
-            types[QML_CAST(size_t, i)] = x.type ? x.type : 25;
-            vals[QML_CAST(size_t, i)] = x.null ? nullptr : x.val.data();
-            lens[QML_CAST(size_t, i)] = QML_CAST(int, x.val.size());
-            fmts[QML_CAST(size_t, i)] = x.fmt;
+            drop_ahead(b);
+            b->queue.push_back({ p->sql, p->prm });
+            for (const param_t & x : p->prm)
+                b->queue_bytes += x.val.size();
+            p->queued = true;
+            return (b->queue.size() < k_queue_max && b->queue_bytes < k_queue_bytes) || flush(b) ? DB_DONE : DB_ERR;
         }
-        p->res = PQexecParams(c, p->sql, n, types.data(), vals.data(), lens.data(), fmts.data(), 0);
-        const ExecStatusType st = PQresultStatus(p->res);
-        if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK)
+        for (size_t k = 0; k < b->ahead.size() && mono_us() - b->ahead_us < k_ahead_us; k++)
+            if (same_cmd(b->ahead[k].c, p))
+            {
+                p->res = b->ahead[k].res;
+                b->ahead[k].res = nullptr;
+                for (size_t i = 0; i < k; i++)
+                    PQclear(b->ahead[i].res);
+                b->ahead.erase(b->ahead.begin(), b->ahead.begin() + QML_CAST(std::ptrdiff_t, k + 1));
+                break;
+            }
+        if (!p->res)
         {
-            const char * e = PQresultErrorMessage(p->res);
-            const char * code = PQresultErrorField(p->res, PG_DIAG_SQLSTATE);
-            b->err = e ? e : "?";
-            while (!b->err.empty() && (b->err.back() == '\n' || b->err.back() == ' '))
-                b->err.pop_back();
-            b->sqlstate = code ? code : "";
+            drop_ahead(b);
+            std::vector<cmd_t> cmds, want;
+            cmds.swap(b->queue);
+            want.swap(b->want);
+            b->queue_bytes = 0;
+            b->sent = b->sent || b->in_tx;
+            const size_t at = cmds.size();
+            cmds.push_back({ p->sql, p->prm });
+            for (cmd_t & w : want)
+                cmds.push_back(std::move(w));
+            std::vector<PGresult *> res;
+            send_all(b, cmds, res);
+            bool ok = true;
+            for (size_t k = 0; k < at; k++)
+            {
+                ok = ok && note(b, cmds[k].sql.c_str(), res[k]);
+                PQclear(res[k]);
+            }
+            p->res = res[at];
+            for (size_t k = at + 1; k < cmds.size(); k++)
+                if (ok && PQresultStatus(res[k]) == PGRES_TUPLES_OK)
+                    b->ahead.push_back({ std::move(cmds[k]), res[k] });
+                else
+                    PQclear(res[k]);
+            b->ahead_us = mono_us();
+            if (!ok)
+                return DB_ERR;                                            // a queued write failed: this read did not run
+        }
+        if (!note(b, p->sql, p->res))
             return DB_ERR;
-        }
-        b->err.clear();
-        b->sqlstate.clear();
-        const char * ct = PQcmdTuples(p->res);
-        b->n_changed = ct && *ct ? atoll(ct) : 0;
-        p->nrows = st == PGRES_TUPLES_OK ? PQntuples(p->res) : 0;
+        p->nrows = PQresultStatus(p->res) == PGRES_TUPLES_OK ? PQntuples(p->res) : 0;
         p->row = -1;
-        if (p->nrows > 0 && PQnfields(p->res) > 0 && !strncmp(p->sql, "INSERT", 6))
-            b->id_last = atoll(PQgetvalue(p->res, 0, 0));                 // INSERT ... RETURNING id
     }
     return ++p->row < p->nrows ? DB_ROW : DB_DONE;
 }
@@ -262,6 +489,7 @@ inline void reset(db_stmt * p)
     if (p->res)
         PQclear(p->res);
     p->res = nullptr;
+    p->queued = false;
     p->row = -1;
     p->nrows = 0;
 }
@@ -348,10 +576,11 @@ inline int col_bytes(db_stmt * p, int c)
 //------------------------------------------------------------
 //Func : changes / last_id
 //  in: m — backend
-// out: rows of the last statement / identity returned by the last INSERT
+// out: rows of the last statement (a queued one is sent first) / identity returned by the last INSERT
 //------------------------------------------------------------
 inline int64_t changes(qml_meta_backend_t * m)
 {
+    flush(S(m));
     return S(m)->n_changed;
 }
 
@@ -446,6 +675,7 @@ qml_status_t pg_open(qml_meta_backend_t * m, const qml_store_params_t * p)
 //------------------------------------------------------------
 void pg_close(qml_meta_backend_t * m)
 {
+    drop_ahead(S(m));
     for (struct pg_conn *& c : S(m)->pub.conn)
     {
         if (c)
@@ -496,30 +726,57 @@ qml_status_t pg_migrate(qml_meta_backend_t * m, int32_t * out_version)
 
 //------------------------------------------------------------
 //Func : pg_begin
-//write transaction: one writer at a time (transaction advisory lock), as SQLite's BEGIN IMMEDIATE
+//write transaction: one writer at a time (transaction advisory lock), as SQLite's BEGIN IMMEDIATE. It goes to the server
+//with the transaction's first read or its COMMIT; one that asks nothing of the server never goes
 //  in: m — backend
 // out: QML_OK, QML_ERR_IO
 //------------------------------------------------------------
 qml_status_t pg_begin(qml_meta_backend_t * m)
 {
-    return exec_sql(conn(m), QML_PG_SQL_BEGIN_WRITE);
+    pg_t * b = S(m);
+    if (!conn(m))
+        return db_err(m, "begin");
+    drop_ahead(b);
+    b->want.clear();
+    b->queue.clear();
+    b->queue_bytes = 0;
+    b->queue.push_back({ QML_PG_SQL_BEGIN, {} });
+    b->queue.push_back({ QML_PG_SQL_WRITE_LOCK, {} });
+    b->in_tx = true;
+    b->sent = false;
+    return QML_OK;
 }
 
 //------------------------------------------------------------
 //Func : pg_commit
 //  in: m — backend
-// out: QML_OK (durable: synchronous_commit), QML_ERR_IO
+// out: QML_OK (durable: synchronous_commit), QML_ERR_BUSY, QML_ERR_IO (also: a queued write failed)
 //------------------------------------------------------------
 qml_status_t pg_commit(qml_meta_backend_t * m)
 {
-    PGresult * r = PQexec(conn(m), QML_PG_SQL_COMMIT);
+    pg_t * b = S(m);
+    drop_ahead(b);
+    b->in_tx = false;
+    if (!b->sent && b->queue.size() == 2)                      // BEGIN and the lock alone
+    {
+        b->queue.clear();
+        return QML_OK;
+    }
+    std::vector<cmd_t> cmds;
+    cmds.swap(b->queue);
+    b->queue_bytes = 0;
+    cmds.push_back({ QML_PG_SQL_COMMIT, {} });
+    std::vector<PGresult *> res;
+    send_all(b, cmds, res);
+    bool ok = true;
+    for (size_t k = 0; k < cmds.size(); k++)
+        ok = ok && note(b, cmds[k].sql.c_str(), res[k]);
     // a transaction that had a failed statement ends in ROLLBACK: COMMIT reports it as a command tag only
-    const bool ok = PQresultStatus(r) == PGRES_COMMAND_OK && !strcmp(PQcmdStatus(r), QML_PG_SQL_COMMIT_TAG);
-    std::string e = ok ? "" : PQresultErrorMessage(r);
-    PQclear(r);
-    if (!ok)
-        return qml_error_set(QML_ERR_MAKE(QML_MOD_STORE, QML_E_IO), "postgres commit: %s", e.empty() ? "rolled back" : e.c_str());
-    return QML_OK;
+    if (ok && strcmp(PQcmdStatus(res.back()), QML_PG_SQL_COMMIT_TAG))
+        ok = false, b->err = "rolled back";
+    for (PGresult * r : res)
+        PQclear(r);
+    return ok ? QML_OK : db_err(m, "commit");
 }
 
 //------------------------------------------------------------
@@ -529,8 +786,91 @@ qml_status_t pg_commit(qml_meta_backend_t * m)
 //------------------------------------------------------------
 void pg_rollback(qml_meta_backend_t * m)
 {
+    pg_t * b = S(m);
+    drop_ahead(b);
+    b->want.clear();
+    b->queue.clear();
+    b->queue_bytes = 0;
+    b->in_tx = false;
     if (conn(m) && PQtransactionStatus(conn(m)) != PQTRANS_IDLE)
         exec_sql(conn(m), QML_PG_SQL_ROLLBACK);
+}
+
+//------------------------------------------------------------
+//Func : pg_savepoint
+//mo_savepoint, with the errors of the write's queued statements: they belong to this write, not to the next one of the
+//group. A write that fails at its release is undone here
+//  in: m — backend; action — 0 open, 1 release (keep), 2 roll back to it and release
+// out: QML_OK, QML_ERR_BUSY, QML_ERR_IO
+//------------------------------------------------------------
+qml_status_t pg_savepoint(qml_meta_backend_t * m, int action)
+{
+    pg_t * b = S(m);
+    if (action == 2)
+        flush(b);                                              // SAVEPOINT itself may still be queued
+    qml_status_t r = mo_savepoint(m, action);
+    if (action != 1 || (r == QML_OK && flush(b)))
+        return r;
+    const std::string err = b->err, state = b->sqlstate;
+    mo_savepoint(m, 2);
+    flush(b);
+    b->err = err;
+    b->sqlstate = state;
+    return db_err(m, "write");
+}
+
+//------------------------------------------------------------
+//Func : ask_ahead
+//  in: b — backend; p — a statement with its parameters, sent with the next read
+// out: none
+//------------------------------------------------------------
+void ask_ahead(pg_t * b, const db_stmt * p)
+{
+    b->want.push_back({ p->sql, p->prm });
+}
+
+//------------------------------------------------------------
+//Func : pg_fence
+//mo_fence, with the log's next position in the same round trip (mo_log_append asks for it next)
+//  in: m — backend; owner_hash — session; epoch — caller's epoch
+// out: QML_OK, QML_ERR_BUSY (fenced), QML_ERR_NOT_FOUND
+//------------------------------------------------------------
+qml_status_t pg_fence(qml_meta_backend_t * m, uint64_t owner_hash, int64_t epoch)
+{
+    stmt_t p(m, QML_SQL_LOG_NEXT_POS);
+    bind_i64(p, 1, i64(owner_hash));
+    S(m)->want.clear();
+    ask_ahead(S(m), p);
+    return mo_fence(m, owner_hash, epoch);
+}
+
+//------------------------------------------------------------
+//Func : pg_rig_scan
+//mo_rig_scan; when a cached scope looks for new rows, what the RIG index reads after it goes in the same round trip: the
+//new rows without a vector, their texts and the scope's two counts
+//  in: m — backend; scope_hash; dim; after_id; rows, vecs, out_n (out)
+// out: QML_OK, QML_ERR_NO_MEMORY, QML_ERR_IO
+//------------------------------------------------------------
+qml_status_t pg_rig_scan(qml_meta_backend_t * m, uint64_t scope_hash, uint32_t dim, int64_t after_id, qml_rig_row_t ** rows, float ** vecs,
+                         size_t * out_n)
+{
+    if (dim && after_id > 0)
+    {
+        stmt_t z(m, QML_SQL_MEMORY_SCAN), t(m, QML_SQL_MEMORY_TEXTS), c(m, QML_SQL_MEMORY_COUNT), c0(m, QML_SQL_MEMORY_COUNT);
+        bind_i64(z, 1, i64(scope_hash));
+        bind_i64(z, 2, 0);
+        bind_i64(z, 3, after_id);
+        bind_i64(t, 1, i64(scope_hash));
+        bind_i64(t, 2, after_id);
+        bind_i64(c, 1, i64(scope_hash));
+        bind_i64(c, 2, QML_CAST(int, dim));
+        bind_i64(c0, 1, i64(scope_hash));
+        bind_i64(c0, 2, 0);
+        S(m)->want.clear();
+        for (const db_stmt * p : { &z.s, &t.s, &c.s, &c0.s })
+            ask_ahead(S(m), p);
+    }
+    return mo_rig_scan(m, scope_hash, dim, after_id, rows, vecs, out_n);
 }
 
 //------------------------------------------------------------
@@ -777,7 +1117,26 @@ qml_status_t wait_on(PGconn * c, int32_t timeout_ms)
 //------------------------------------------------------------
 qml_status_t pg_wait_control(qml_meta_backend_t * m, int32_t timeout_ms)
 {
-    return wait_on(S(m)->pub.listening ? QML_PTR_CAST(PGconn *, S(m)->pub.conn[QML_PG_CONN_CONTROL]) : nullptr, timeout_ms);
+    pg_t * b = S(m);
+    const qml_status_t r = wait_on(b->pub.listening ? QML_PTR_CAST(PGconn *, b->pub.conn[QML_PG_CONN_CONTROL]) : nullptr, timeout_ms);
+    b->quiet.store(b->pub.listening && r != QML_OK);
+    return r;
+}
+
+//------------------------------------------------------------
+//Func : pg_control_claim
+//mo_control_claim, but right after a wait that no command ended the server is asked only every k_claim_us: the control
+//thread looks five times a second, and each look held the connection for three round trips
+//  in: m — backend; node_id, pid — claimer; out (out) — command
+// out: QML_OK, QML_EMPTY, QML_ERR_IO
+//------------------------------------------------------------
+qml_status_t pg_control_claim(qml_meta_backend_t * m, uint64_t node_id, int32_t pid, qml_control_cmd_t * out)
+{
+    pg_t * b = S(m);
+    if (b->quiet.exchange(false) && mono_us() - b->claim_us < k_claim_us)
+        return QML_EMPTY;
+    b->claim_us = mono_us();
+    return mo_control_claim(m, node_id, pid, out);
 }
 
 //------------------------------------------------------------
@@ -845,12 +1204,12 @@ qml_status_t pg_set_tenant(qml_meta_backend_t * m, const char * tenant_id)
 }
 
 const qml_meta_ops_t k_pg_ops = {
-    pg_open, pg_close, pg_migrate, pg_begin, pg_commit, pg_rollback, mo_savepoint, mo_fence, mo_session_alloc, mo_session_get,
+    pg_open, pg_close, pg_migrate, pg_begin, pg_commit, pg_rollback, pg_savepoint, pg_fence, mo_session_alloc, mo_session_get,
     mo_session_put, mo_session_del, mo_session_lock, mo_session_renew, mo_session_unlock, mo_session_set_date, mo_log_append, mo_log_read,
     mo_log_trim_to_archive, pg_archive_search, mo_seg_insert, mo_seg_set_ready, mo_seg_get, mo_seg_chain,
     mo_seg_mark_stale, mo_seg_delete, mo_seg_list_live, mo_seg_list_dead, mo_seg_list_lru, mo_tenant_get, mo_tenant_put,
-    mo_key_get, mo_key_put, mo_audit_append, mo_audit_verify, mo_control_post, mo_control_claim, mo_control_finish,
-    pg_wait_control, pg_set_tenant, mo_stats, mo_rig_put, mo_rig_scan, mo_rig_count, pg_rig_lex,
+    mo_key_get, mo_key_put, mo_audit_append, mo_audit_verify, mo_control_post, pg_control_claim, mo_control_finish,
+    pg_wait_control, pg_set_tenant, mo_stats, mo_rig_put, pg_rig_scan, mo_rig_count, pg_rig_lex,
     mo_rig_text, mo_conv_put, mo_conv_find, mo_session_set_encrypted, mo_block_append, mo_block_list,
     mo_block_replace_log, mo_control_get, mo_session_ensure, mo_archive_read, mo_archive_append, mo_session_list,
     mo_session_title, mo_tenant_doc_get, mo_tenant_doc_put, mo_tenant_usage, mo_rig_row, mo_log_rewind, mo_forget_turns,
@@ -858,7 +1217,7 @@ const qml_meta_ops_t k_pg_ops = {
     pg_rig_lex_in, mo_session_set_vocab, mo_rig_time_rows, mo_rig_segments, mo_rig_segment_put,
     mo_images, mo_image_put, mo_rig_vec_put, mo_key_owners,
     mo_request_claim, mo_request_put, mo_request_pending, pg_request_wanted, pg_request_recover, pg_sync_full,
-    mo_request_part, pg_request_wait,
+    mo_request_part, pg_request_wait, mo_rig_texts,
 };
 } // namespace
 

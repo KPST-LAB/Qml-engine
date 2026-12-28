@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(k_dim) idx_put_k(const qml_tensor_idx_t p, con
 
 //------------------------------------------------------------
 //Func : idx_score_k
-//one block per (query row, 256 keys): the row's 8 query heads as e4m3 values (as idx_put_k's scale and rounding, no norm), the
+//one block per (query row, 256 keys): the row's query heads (p.heads, up to 8; the others zero) as e4m3 values (as idx_put_k's scale and rounding, no norm), the
 //dot products of 16 keys by 8 heads a tile (fp32 sums of exact f16 products, a warp two tiles), then each key's heads summed
 //in one order
 //  in: p; q — [rows][q_rs]: 8 heads of 128; w — [rows][w_rs]: 8 weights; dev — [rows][2]: slot, last KV row; out — [rows][out_rs]
@@ -152,8 +152,8 @@ __global__ void __launch_bounds__(k_split) idx_score_k(const qml_tensor_idx_t p,
     float v[k_dim / 32], mx = 0.0f;
 #pragma unroll
     for (int i = 0; i < k_dim / 32; i++)
-        v[i] = q[QML_CAST(uint64_t, r) * q_rs + wp * k_dim + i * 32 + lane], mx = fmaxf(mx, fabsf(v[i]));
-    const float wv = lane == 0 ? w[QML_CAST(uint64_t, r) * w_rs + wp] : 0.0f;
+        v[i] = wp < p.heads ? q[QML_CAST(uint64_t, r) * q_rs + wp * k_dim + i * 32 + lane] : 0.0f, mx = fmaxf(mx, fabsf(v[i]));
+    const float wv = lane == 0 && wp < p.heads ? w[QML_CAST(uint64_t, r) * w_rs + wp] : 0.0f;
 #pragma unroll
     for (int i = 1; i < 32; i <<= 1)
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, i));
@@ -165,7 +165,7 @@ __global__ void __launch_bounds__(k_split) idx_score_k(const qml_tensor_idx_t p,
         qh[wp][i * 32 + lane] = __low2half(half2_of(e));
     }
     if (lane == 0)
-        wh[wp] = wv * sc * (1.0f / 32.0f);                                 // sqrt(128 x 8) = 32
+        wh[wp] = wv * sc * (1.0f / 32.0f);                                 // sqrt(128 x 8) = 32 (the same factor for every key: with fewer heads the same order)
 #pragma unroll
     for (uint32_t c = 0; c < k_dim / 16; c++)
         QML_PTR_CAST(uint4 *, ks[t])[c] = kv[c];
@@ -417,7 +417,7 @@ qml_tensor_status_t qml_tensor_idx_put(const qml_tensor_idx_t * p, const float *
 qml_tensor_status_t qml_tensor_idx_score(const qml_tensor_idx_t * p, const float * q, uint32_t q_rs, const float * w, uint32_t w_rs, uint32_t rows,
                                          const uint32_t * dev, uint32_t max_rows, float * scores, uint32_t s_rs, cudaStream_t st)
 {
-    if (!pool_ok(p) || p->heads != k_heads || !q || q_rs < k_heads * k_dim || !w || w_rs < k_heads || !rows || !dev || !max_rows || !scores || s_rs < max_rows)
+    if (!pool_ok(p) || !p->heads || p->heads > k_heads || !q || q_rs < k_heads * k_dim || !w || w_rs < k_heads || !rows || !dev || !max_rows || !scores || s_rs < max_rows)
         return QML_TENSOR_E_ARG;
     qml_tensor_launch(idx_score_k, dim3(rows, (max_rows + k_split - 1) / k_split), dim3(k_split), 0, st, *p, q, q_rs, w, w_rs, dev, scores, s_rs);
     return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;

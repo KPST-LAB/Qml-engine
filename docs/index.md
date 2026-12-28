@@ -24,6 +24,7 @@ its own GPU kernels.
 
 | Date | Update |
 |---|---|
+| 2026-12-28 | **Release 0.1.6:** Mistral 5 Nano Preview 95B on one GPU (H200 185 tok/s, RTX A6000 90, RTX 4090 56-71); Qwen4-35B-A3B UD-Q2_K_XL on an RTX 3080 with 10 GB at 103-115 tok/s; faster memory (RIG) with recurrent models and PostgreSQL ([release notes](https://github.com/KPST-LAB/Qml-engine/blob/main/CHANGELOG.md)) |
 | 2026-12-27 | **Release 0.1.5:** long conversations with conversation memory (RIG): only the new part of the KV cache is saved after a turn. 20,000 turns, H200, Qwen3-30B-A3B: median time of a question 3.33 -> 0.074 s, the same answers, far less written to the SSD ([release notes](https://github.com/KPST-LAB/Qml-engine/blob/main/CHANGELOG.md)) |
 | 2026-12-27 | **Release 0.1.4:** `pip install qml-engine` and the set-up command `qml_setup`; nothing is compiled ([release notes](https://github.com/KPST-LAB/Qml-engine/blob/main/CHANGELOG.md)) |
 | 2026-12-27 | **Release 0.1.3:** the updates below in one version ([release notes](https://github.com/KPST-LAB/Qml-engine/blob/main/CHANGELOG.md)) |
@@ -85,17 +86,24 @@ conditions of every row are in [devices.md](manual/devices.md) section 5.
 | H200 | Qwen4-35B-A3B BF16, multi-token prediction | 2.64 ms (379 tok/s) | 32: 3,630 tok/s | 1 user 2026-12-16; 32 users 2026-12-09 |
 | H200 | DeepSeek-V4.1-Flash (GPU, host memory, SSD) | 12.74 ms; 11.1 ms with CPU expert threads | | 2026-12-14 |
 | H200 | Muse Glimmer 1.5 30B, Meta INT4 GGUF; without and with the DFlash-2 drafter | 9.72 ms (103 tok/s); 4.26 ms (235 tok/s) | with the drafter, 4: 418 tok/s | 2026-12-26 |
+| H200 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 | 5.4 ms (185 tok/s) | | 2026-12-28 |
+| 2 x RTX A6000 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 (`--gpus 2`) | 10.7 ms (93 tok/s) | | 2026-12-28 |
 | RTX A6000 | Qwen4-35B-A3B Q8_0 | 8.41 ms (119 tok/s) | 8: 313-316 tok/s | 2026-12-16 |
+| RTX A6000 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 (53 GB on 48 GB, `--expert-host lend`) | 11.1 ms (90 tok/s) | | 2026-12-28 |
 | RTX 4090 | Qwen4-35B-A3B Q8_0 (38 GB on 24 GB) | 9.00 ms (111 tok/s) | 8: 140.6 tok/s | 2026-12-16 |
 | RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF; with the DFlash-2 drafter | 17.84 ms (56 tok/s); 5.34 ms (187 tok/s) | with the drafter, 4: 323 tok/s | 2026-12-21; drafter 2026-12-26 |
 | RTX 4090 | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 | 3.77 ms (265 tok/s) | | 2026-12-22 |
+| RTX 4090 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 (53 GB on 24 GB, `--expert-host lend`) | 17.7 ms English, 14.0 ms Korean (56-71 tok/s) | | 2026-12-28 |
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | 31 tok/s English, 38 tok/s Korean | | 2026-12-16 |
 | RTX 4070 Laptop | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 (most experts in host memory) | 38.4-39.4 ms English, 33.3-34.0 ms Korean | | 2026-12-23 |
+| RTX 4070 Laptop | Qwen4-35B-A3B UD-Q2_K_XL | 19.9 ms English, 17.3 ms Korean (50-58 tok/s) | | 2026-12-28 |
 | RTX 3080 (16 GB host) | Qwen3-30B-A3B Q4_K_M (experts read from the model file) | 48.4 ms English, 25.7 ms Korean | | 2026-12-18 |
 | RTX 3080 (16 GB host) | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 (experts read from the model file) | 24.8-24.9 ms English, 25.6 ms Korean | | 2026-12-23 |
+| RTX 3080 (16 GB host) | Qwen4-35B-A3B UD-Q2_K_XL, `--ctx 16384` (all experts in GPU and host memory) | 9.7 ms English, 8.7 ms Korean (103-115 tok/s) | | 2026-12-28 |
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | 27.0 ms (37 tok/s) | | 2026-12-16 |
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s | 2026-12-17 |
 | Jetson AGX Thor | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 | 14.4-14.6 ms (69 tok/s) | 8: 122-129 tok/s | 2026-12-22 |
+| Jetson AGX Thor | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 | 33.1 ms (30 tok/s) | | 2026-12-28 |
 
 The full table, with more models and the vLLM numbers on the same devices, is in
 [devices.md](manual/devices.md) section 5.

@@ -161,7 +161,7 @@ const opt_t k_opts[] = {
     {"--file-inline-tokens", "N", "4096", OPER, "a document attached in a message whose text is at most N tokens goes into the turn after its marker (kept in the session, not in RIG); 0 = off: the model reads it with qml__read_attachment", "4096"},
     {"--knowledge-query", "turn|history", "history", OPER, "reference data of a follow-up: history = a question that selects nothing is tried again with the session's last question that selected records", "history"},
     {"--rig-entities", "on|off", "off", EXPER, "RIG entity lookup (\"P-107\"): the archived turns with a question's entity go in before any ranking, as the qml-router entity index (docs/manual/memory.md)", "off"},
-    {"--rig-live-fact", "on|off", "off", EXPER, "RIG: the fact asked about still in the context, not the last exchange, goes in alone in front of the question (docs/manual/memory.md)", "off"},
+    {"--rig-live-fact", "on|off", "on", OPER, "RIG: when the question's identifier (a word with a digit) is best matched by a turn still in the context, not the last exchange, that turn alone goes in again in front of the question; off = nothing goes in then", "on"},
     {"--rig-select", "fused|lexical", "fused", REPRO, "RIG rows: embedding + BM25 fused; lexical = BM25 of every question word (qml-router recall)", "fused"},
     {"--block-char-china", "on|off|auto", "off", OPER, "auto: as on, except a request whose last user message holds kana or names Japanese / hiragana / katakana (only the simplified-only Chinese ideographs kept out), holds a simplified-only ideograph or names Chinese / Mandarin (kana only), or holds another Han ideograph or names Hanja / Hanmun (kana and simplified-only ideographs); on: answers are drawn without the tokens holding a Han ideograph (Hanzi / Hanja) or kana unless the request says \"block_char_china\": false; off: only requests with \"block_char_china\": true", "on"},
     {"--block-char-other", "on|off|auto", "off", OPER, "on: answers are drawn without the tokens holding a letter of a script other than Hangul, Latin, Greek and Han / kana (Cyrillic, Arabic / Persian, Hebrew, the Indic scripts, Thai, Lao, Tibetan, Myanmar, Georgian, Armenian, Ethiopic, Khmer, Mongolian, ...) unless the request says \"block_char_other\": false; auto: as on, except a request whose last user message holds such a letter or names such a language (Russian, Arabic, Persian, Hebrew, Thai, Hindi, ...); off: only requests with \"block_char_other\": true", "on"},
@@ -301,7 +301,7 @@ int main(int argc, char ** argv)
     int restore_min_ms = 150;
     int store_budget_mb = 0;                       // --store-budget-mb: qml_store_params_t.blob_budget_bytes in MiB
     std::string rig_same_text = "skip";
-    std::string rig_blocks = "turn", rig_filter = "on", rig_select = "fused", rig_decide, rig_segments = "off", rig_entities = "off", rig_live_fact = "off", knowledge_query = "history", batch_invariant = "on";
+    std::string rig_blocks = "turn", rig_filter = "on", rig_select = "fused", rig_decide, rig_segments = "off", rig_entities = "off", rig_live_fact = "on", knowledge_query = "history", batch_invariant = "on";
     int file_inline_tokens = 4096;
     double video_fps = 2.0;
     int video_max_frames = 32;

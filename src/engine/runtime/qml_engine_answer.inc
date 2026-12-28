@@ -146,7 +146,8 @@ bool answer_bare(const qml_engine * e, const slot_t & s, int64_t turn)
 
 //------------------------------------------------------------
 //Func : slot_back
-//the slot's KV back to at most `to` rows: in place, else from the kept states of the system prefix, else from row 0
+//the slot's KV back to at most `to` rows: in place, else from the kept states before the last exchange or of the system
+//prefix, else from row 0
 //  in: e; s — slot; to — rows wanted
 // out: none (s.n_kv set)
 //------------------------------------------------------------
@@ -157,6 +158,8 @@ void slot_back(qml_engine * e, slot_t & s, uint32_t to)
     {
         if (!qml_exec_state_bytes(e->x) || qml_exec_state_rewind(e->x, slot, QML_CAST(int32_t, to), s.owner) == QML_OK)
             s.n_kv = to;
+        else if (turn_states_load(e, s, slot, to))
+            ;
         else if (P && to >= P && pfx_states_ok(s, P) &&
                  qml_exec_state_load(e->x, slot, s.st_pfx.data(), s.st_pfx.size(), QML_CAST(int32_t, P), s.owner) == QML_OK)
             s.n_kv = P;

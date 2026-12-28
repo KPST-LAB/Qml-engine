@@ -389,8 +389,8 @@ static void recipient_split(const std::string & t, std::string & content, std::s
         const std::string body = t.substr(at, e - at);
         if (self)
             reasoning += e < t.size() ? trim(body.data(), body.size()) : body;
-        else
-            content += body;
+        else if (!body.empty())
+            content += (content.empty() ? "" : "\n\n") + body;       // messages are paragraphs of the answer
         const size_t s = t.find(start, e);
         if (s == std::string::npos)
             break;

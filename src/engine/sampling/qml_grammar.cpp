@@ -15,6 +15,7 @@
 
 namespace
 {
+const uint32_t k_token0 = 0x110000;  // code of the first control token a grammar names: past every Unicode character
 const int    k_max_depth = 512;      // rule references followed without reading a character
 const size_t k_max_stacks = 4096;    // parser stacks kept (ambiguous grammars)
 const size_t k_max_stack_len = 512;  // positions in one stack (nesting); deeper paths are dropped
@@ -112,8 +113,9 @@ struct partial_t
 //------------------------------------------------------------
 struct qml_grammar
 {
-    std::vector<rule_t> rules;
-    uint32_t            root = 0;
+    std::vector<rule_t>      rules;
+    uint32_t                 root = 0;
+    std::vector<std::string> tokens;         // control tokens the rules name (<|message|>): token k is read as k_token0 + k
 };
 
 //------------------------------------------------------------
@@ -335,6 +337,23 @@ struct parser_t
                 if (*p != ']')
                     return fail("unterminated character class");
                 p++;
+                seq.push_back(e);
+            }
+            else if (*p == '<')
+            {
+                // <name>: the control token of that text (as llama.cpp's grammars write one)
+                const char * s = p;
+                while (*p && *p != '>' && *p != '\n')
+                    p++;
+                if (*p != '>')
+                    return fail("unterminated token");
+                p++;
+                const std::string t(s, QML_CAST(size_t, p - s));
+                const size_t k = QML_CAST(size_t, std::find(g->tokens.begin(), g->tokens.end(), t) - g->tokens.begin());
+                if (k == g->tokens.size())
+                    g->tokens.push_back(t);
+                el_t e;
+                e.ranges.push_back({ k_token0 + QML_CAST(uint32_t, k), k_token0 + QML_CAST(uint32_t, k) });
                 seq.push_back(e);
             }
             else if (*p == '.')
@@ -624,6 +643,8 @@ inline bool match(const el_t & e, uint32_t c)
             in = true;
             break;
         }
+    if (c >= k_token0)
+        return in && !e.neg;                                 // a control token: only where the grammar names it, never by "." or [^...]
     return in != e.neg;
 }
 
@@ -666,14 +687,26 @@ bool match_partial(const el_t & e, const partial_t & pt)
 
 //------------------------------------------------------------
 //Func : decode
-//UTF-8 bytes after a partial character into code points and the partial left at the end
-//  in: s, n — bytes; pt — partial before them
+//UTF-8 bytes after a partial character into code points and the partial left at the end; a control token's text
+//(QML_GRAMMAR_TOKEN in front) into the code of the token
+//  in: g — grammar (the control tokens it names); s, n — bytes; pt — partial before them
 //  in: cps (out); end (out) — partial after them
-// out: false on invalid UTF-8
+// out: false on invalid UTF-8 and on a control token the grammar does not name
 //------------------------------------------------------------
-bool decode(const char * s, size_t n, partial_t pt, std::vector<uint32_t> & cps, partial_t & end)
+bool decode(const qml_grammar & g, const char * s, size_t n, partial_t pt, std::vector<uint32_t> & cps, partial_t & end)
 {
     cps.clear();
+    if (n > 1 && s[0] == QML_GRAMMAR_TOKEN)
+    {
+        for (size_t k = 0; k < g.tokens.size() && !pt.left; k++)
+            if (g.tokens[k].size() == n - 1 && !memcmp(g.tokens[k].data(), s + 1, n - 1))
+            {
+                cps.push_back(k_token0 + QML_CAST(uint32_t, k));
+                end = pt;
+                return true;
+            }
+        return false;
+    }
     for (size_t i = 0; i < n; i++)
     {
         const unsigned char c = QML_CAST(unsigned char, s[i]);
@@ -742,7 +775,7 @@ void step(const qml_grammar & g, const std::vector<stack_t> & in, uint32_t c, st
 bool run_text(const qml_grammar_state * s, const char * text, size_t n, std::vector<stack_t> & stacks, partial_t & end)
 {
     std::vector<uint32_t> cps;
-    if (!decode(text, n, s->part, cps, end))
+    if (!decode(*s->g, text, n, s->part, cps, end))
         return false;
     stacks = s->stacks;
     std::vector<stack_t> nx;
@@ -1161,7 +1194,7 @@ void qml_grammar_filter(const qml_grammar_state_t * s, const std::vector<const s
     for (size_t i = 0; i < cand.size(); i++)
     {
         partial_t end;
-        if (!cand[i] || cand[i]->empty() || !decode(cand[i]->data(), cand[i]->size(), s->part, cps[i], end))
+        if (!cand[i] || cand[i]->empty() || !decode(*s->g, cand[i]->data(), cand[i]->size(), s->part, cps[i], end))
         {
             rejected[i] = 1;
             continue;

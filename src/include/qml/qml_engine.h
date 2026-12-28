@@ -175,10 +175,10 @@ typedef struct
     // is followed by that text in the turn, so it stays in the session's KV; RIG indexes the client's text (the marker)
     // only (default 4096). 0 = off: the model reads files with qml__read_attachment
     uint32_t file_inline_tokens;
-    // 1 = the fact asked about in the context goes in (qml_serve --rig-live-fact on, experimental;
+    // 1 = the fact asked about in the context goes in (qml_serve --rig-live-fact, default on;
     // qml_rig_params_t live_fact): when the identifier query's best row is a turn still in
     // the session's context and not its last exchange, that row alone goes in front of the question (the model took
-    // another one's value of the same sentence form from the context); 0 (default) = such a turn puts nothing in (TAWT logic)
+    // another one's value of the same sentence form from the context); 0 = such a turn puts nothing in (TAWT logic)
     uint8_t  rig_live_fact;
     // chat template file (qml_serve --chat-template-file): a Jinja template the engine uses in place of
     // the model's own (GGUF tokenizer.chat_template, tokenizer_config.json), for models without one (LLaVA-1.5 GGUF) as

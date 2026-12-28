@@ -1206,6 +1206,7 @@ bool dec_model_fill(qml_exec * x, std::vector<qml_runner_layer_t> & L, const qml
         m.wide_n = QML_CAST(uint32_t, meta_num(x->m, "mistral5_streams", 0)), m.wide_out = runner_w(x, QML_ROLE_WIDE_READ, -1);
         m.gdp_steps = QML_CAST(uint32_t, meta_num(x->m, "mistral5_gdp_steps", 1)), m.act_clamp = QML_CAST(float, meta_num(x->m, "mistral5_clamp", 0));
         m.gdp_floor = QML_CAST(float, meta_num(x->m, "mistral5_gdp_decay_floor", 0)), m.moe_act = 4, m.ffn_act = 3;
+        m.bias_score = meta_num(x->m, "mistral5_bias_score", 0) > 0;
         m.idx_topk = h.idx_n_head ? h.idx_budget : 0;                              // the sparse attention's rows
     }
     if (h.n_expert_groups > 1)
@@ -2103,6 +2104,11 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         }
     }
     std::vector<uint8_t> resident(h.n_layer, 0);           // --expert-host: layers whose experts stay on their GPU
+    // the experts of an MTP layer that does not run (--mtp-tokens 0): not loaded, not counted. RTX 3080, Qwen4-35B-A3B
+    // UD-Q2_K_XL: 0.45 GB of pinned host memory, and at --ctx 16384 the 0.2 GB that sent every expert to the model file
+    const auto unused = [&](const qml_tensor_desc_t & d) {
+        return x->expert_host && expert_role(d.role) && d.layer >= 0 && QML_CAST(uint32_t, d.layer) >= h.n_layer + x->mtp;
+    };
     if (!why && x->expert_host && x->host_budget)
     {
         // --expert-host hybrid: the n-gram tables pinned when they and every expert fit the budget, else read from the model
@@ -2111,7 +2117,7 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         for (uint32_t i = 0; i < mb->n_tensors; i++)
             if (mb->tensors[i].role == QML_ROLE_PLE_TABLE)
                 tab += (mb->tensors[i].n_bytes + 255) / 256 * 256;
-            else if (expert_role(mb->tensors[i].role) && mb->tensors[i].layer >= 0)
+            else if (expert_role(mb->tensors[i].role) && mb->tensors[i].layer >= 0 && !unused(mb->tensors[i]))
                 exp += (mb->tensors[i].n_bytes + 255) / 256 * 256;
         x->ple_host = tab != 0, x->ple_file = tab && tab + exp > x->host_budget;
         if (tab)
@@ -2124,12 +2130,19 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         uint64_t other = 0;
         bool conv_exp = false;
         std::vector<uint64_t> layer_exp(h.n_layer, 0);   // each layer's expert bytes: the cache holds at least one layer's
+        uint64_t kind_exp[4] = {};                       // the largest gate, up, down and joined gate | up tensor of the layers run
+                                                         // (the MTP layer too): a slot of the runner's stage holds an expert of each
         for (uint32_t i = 0; i < mb->n_tensors; i++)
         {
             const qml_tensor_desc_t & d = mb->tensors[i];
             if (expert_role(d.role) && d.layer >= 0)
             {
                 conv_exp = conv_exp || conv[i] || d.xform;
+                if (QML_CAST(uint32_t, d.layer) < h.n_layer + x->mtp)
+                {
+                    uint64_t & k = kind_exp[d.role == QML_ROLE_FFN_GATE_EXPS ? 0 : d.role == QML_ROLE_FFN_UP_EXPS ? 1 : d.role == QML_ROLE_FFN_DOWN_EXPS ? 2 : 3];
+                    k = std::max<uint64_t>(k, d.n_bytes);
+                }
                 if (QML_CAST(uint32_t, d.layer) < h.n_layer)
                     layer_exp[QML_CAST(size_t, d.layer)] += (d.n_bytes + 255) / 256 * 256;
             }
@@ -2159,9 +2172,13 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         const uint64_t dev_room = fr > taken ? fr - taken : 0;
         if (exp > host_room + dev_room && x->n_gpus <= 1 && !x->expert_cpu && !x->expert_peer && !integrated && !conv_exp && mb->ops->map_tensor)
         {
-            // the budget's experts pinned (cache_floor / one layer's experts: an expert; more than all of them never)
-            const uint64_t per = std::max<uint64_t>(cache_floor / std::max<uint32_t>(h.n_expert, 1), 1);
-            x->expert_file = QML_CAST(uint32_t, std::clamp<uint64_t>(host_room / per, 1, QML_CAST(uint64_t, h.n_layer) * h.n_expert));
+            // the budget's experts pinned (per: a slot of the stage, 16-byte multiples of each kind's rows; more than all experts
+            // never). A layer's bytes / n_expert were too few with an MTP layer of larger experts (RTX 3080, Qwen4-35B-A3B
+            // UD-Q2_K_XL, --mtp-tokens 1: 12.69 GB pinned with a budget of 9.75)
+            uint64_t per = 0;
+            for (const uint64_t k : kind_exp)
+                per += (k / std::max<uint32_t>(h.n_expert, 1) + 15) / 16 * 16;
+            x->expert_file = QML_CAST(uint32_t, std::clamp<uint64_t>(host_room / std::max<uint64_t>(per, 1), 1, QML_CAST(uint64_t, h.n_layer + x->mtp) * h.n_expert));
             qml_log(QML_LOG_INFO, "exec", "--expert-host hybrid: experts %.2f GB, host budget %.2f GB, GPU free past the other weights %.2f GB: "
                     "the experts stay in the model file, the device cache gets them from it", QML_CAST(double, exp) / 1e9,
                     QML_CAST(double, host_room) / 1e9, QML_CAST(double, dev_room) / 1e9);
@@ -2205,8 +2222,8 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
                 w.type = QML_TENSOR_T_Q8_0R, w.nb1 = ne[0] / 32 * 34, w.nb2 = w.nb1 * ne[1];
                 stage_off[i] = stage_total[tdev[i]], stage_total[tdev[i]] += (d.n_bytes + 255) / 256 * 256;
             }
-            if ((x->ple_file && d.role == QML_ROLE_PLE_TABLE) || (x->expert_file && expert_role(d.role) && d.layer >= 0))
-                continue;                                 // in no arena: the file's mapping (below)
+            if ((x->ple_file && d.role == QML_ROLE_PLE_TABLE) || (x->expert_file && expert_role(d.role) && d.layer >= 0) || unused(d))
+                continue;                                 // in no arena: the file's mapping (below), or not loaded
             if (x->expert_ram_slots && expert_role(d.role) && d.layer >= 0)
             {
                 on_host[i] = 1;                           // GPU / RAM tiers: the RAM slots' pool of its kind (below)
@@ -2264,6 +2281,8 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
     std::vector<void *> dst(mb->n_tensors);
     for (uint32_t i = 0; i < mb->n_tensors && !why; i++)
     {
+        if (unused(mb->tensors[i]))
+            continue;                                      // (the loader skips a tensor without a destination)
         dst[i] = (on_host[i] ? QML_PTR_CAST(char *, x->harena) : tdev[i] ? QML_PTR_CAST(char *, x->warenas[tdev[i]]) : QML_PTR_CAST(char *, x->warena)) + off[i];
         x->wh[i].data = on_host[i] ? QML_PTR_CAST(char *, hdev) + off[i] : dst[i];
         if (q8[i])

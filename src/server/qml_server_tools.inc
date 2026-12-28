@@ -629,6 +629,8 @@ void run_round(qml_server * s, chat_t * c)
                 c->out += chunk_json(c, "{}", nullptr, ",\"qml\":{\"tool_runs\":[" + runs + "]}");
             // the next answer is read from the start (reasoning split, call parsing)
             c->raw_all.clear();
+            c->said_before = c->said;
+            c->msg_text = c->msg_next = false;
             c->sstate = c->fam == FAM_THINK && (c->think >= 0 && qml_engine_think_vars(s->e) ? qml_engine_think_open(s->e, c->think) != 0
                                                                                                 : s->gen_think && !c->no_think) ? SS_THINK : 0;
             c->sbuf.clear();

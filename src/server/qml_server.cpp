@@ -264,6 +264,11 @@ struct chat_t
     std::string          call_buf;             // tools on, stream: content held back (call_push)
     std::string          call_sent;            // tools on, stream: content already sent before the parse at the end
     bool                 call_hold = false;    // tools on, stream: a call marker came, the rest waits for the parse
+    bool                 grammar_all = false;  // the grammar reads the whole answer, its reasoning too (recipient_grammar): no trigger
+    std::string          said;                 // server tool loop: the content the client has so far, all rounds
+    std::string          said_before;          // and what it had when this round began
+    bool                 msg_text = false;     // messages by recipient: this answer has content already
+    bool                 msg_next = false;     // and a new message began after it
     std::string          hdr;                  // harmony: header text of the message being read
     std::vector<std::pair<std::string, std::string>> calls;   // parsed tool calls of the answer
     std::vector<std::string> call_ids;         // their ids (capability tokens when the tool gateway is on)
@@ -1263,6 +1268,11 @@ void split_push(chat_t * c, const char * p, size_t n, bool final, std::string & 
         case SS_HEADER: c->hdr += t; break;           // role text (harmony: "assistant to=functions.NAME")
         case SS_BETWEEN: break;                       // text between messages
         default:
+            if (rcpt && c->msg_next)
+            {
+                c->msg_next = false;                  // the text of a further message: a blank line before it (recipient_split)
+                content += "\n\n";
+            }
             if (c->strip_lead)
             {
                 const size_t k = t.find_first_not_of(" \t\r\n");
@@ -1273,6 +1283,7 @@ void split_push(chat_t * c, const char * p, size_t n, bool final, std::string & 
             }
             else
                 content += t;
+            c->msg_text = true;
         }
     };
     for (;;)
@@ -1306,7 +1317,7 @@ void split_push(chat_t * c, const char * p, size_t n, bool final, std::string & 
         if (rcpt)
         {
             if (mi == 1)
-                c->sstate = c->hdr.size() >= 7 && c->hdr.compare(c->hdr.size() - 7, 7, "to=self") == 0 ? SS_REASON : SS_FINAL;
+                c->sstate = c->hdr.size() >= 7 && c->hdr.compare(c->hdr.size() - 7, 7, "to=self") == 0 ? SS_REASON : SS_FINAL, c->msg_next = c->msg_text;
             else
                 c->sstate = mi == 0 ? SS_HEADER : SS_BETWEEN;
             c->hdr.clear();
@@ -2026,6 +2037,27 @@ void call_push(chat_t * c, std::string & content)
 }
 
 //------------------------------------------------------------
+//Func : round_text
+//content on its way to the client: the first text of a round after tool calls the server ran starts a paragraph of its own
+//when earlier rounds wrote text
+//  in: c — chat (said, said_before); content (in/out)
+// out: none
+//------------------------------------------------------------
+void round_text(chat_t * c, std::string & content)
+{
+    if (c->collab || c->completion || content.empty())
+        return;
+    if (!c->said_before.empty() && c->said.size() == c->said_before.size())
+    {
+        const size_t k = content.find_first_not_of(" \t\r\n");
+        if (k == std::string::npos)
+            return content.clear();
+        content = "\n\n" + content.substr(k);
+    }
+    c->said += content;
+}
+
+//------------------------------------------------------------
 //Func : on_token
 //engine thread: queue a piece and wake the I/O thread
 //  in: user — chat; token_id — id; piece, len — text
@@ -2049,6 +2081,7 @@ int on_token(void * user, int32_t token_id, const char * piece, size_t len)
         {
             c->raw_all.append(piece, len);              // calls are parsed at the end; content before them goes out now
             call_push(c, content);
+            round_text(c, content);
         }
         if (c->completion && c->stream)
         {
@@ -2280,6 +2313,7 @@ void answer_done(chat_t * c, const qml_result_t * res)
             c->call_hold = false;
             gate_calls(c, res->id.hash, 0, c->calls, c->call_ids, c->gate_note);
             loop = round_of(c, res);
+            round_text(c, content);
             if (!c->stream)
                 reasoning = r2, c->reasoning_all.clear();
             else

@@ -3384,6 +3384,17 @@ qml_status_t f_rig_text(qml_store_t * s, int64_t mem_id, char ** out)
 }
 
 //------------------------------------------------------------
+//Func : f_rig_texts
+//  in: s — store; scope_hash; after_id — 0 = all; ids (out), texts (out), out_n (out) — malloc'd
+// out: QML_OK, QML_ERR_NO_MEMORY, QML_ERR_IO
+//------------------------------------------------------------
+qml_status_t f_rig_texts(qml_store_t * s, uint64_t scope_hash, int64_t after_id, int64_t ** ids, char ** texts, size_t * out_n)
+{
+    std::lock_guard<std::mutex> g(SS(s)->mu);
+    return M(s)->ops->rig_texts(M(s), scope_hash, after_id, ids, texts, out_n);
+}
+
+//------------------------------------------------------------
 //Facade operations that change a session's state record it in the state anchor afterwards
 //------------------------------------------------------------
 qml_status_t a_session_alloc(qml_store_t * s, const char * t, const char * u, const char * a, qml_identity_t * out)
@@ -3802,6 +3813,7 @@ const qml_store_ops_t k_store_ops = {
     f_request_recover,
     f_request_parts,
     f_request_wait,
+    f_rig_texts,
 };
 } // namespace
 

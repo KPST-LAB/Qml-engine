@@ -373,7 +373,7 @@ void recall_run(const qml_rig_recall_in_t * in, qml_rig_recall_out_t * out, std:
         for (int k = 0; k < n; k++)
         {
             const qml_rig_hit_t & h = hits[QML_CAST(size_t, k)];
-            if (h.owner_hash == id->hash && h.turn_no >= live && !live_fact)
+            if (h.owner_hash == id->hash && h.turn_no >= live && !(live_fact && k >= n_forced))
                 continue;
             uint64_t oh = 0;
             int64_t tn = 0, cu = 0;

@@ -172,7 +172,10 @@ qml_serve: no embedding model (bge-m3-f16.gguf next to the model or --embed-mode
 
 1. Candidates: rows of the same chat (`--rig-scope chat`, default) or of all the user's chats (`--rig-scope user`).
    With `chat`, the model can still search the user's other chats with the server tool `qml__search_chats`.
-2. Rows still in the session's context are not candidates: the model has them already.
+2. Rows still in the session's context are not candidates: the model has them already. One exception
+   (`--rig-live-fact on`, default): when the question has an identifier (a word with a digit, such as `P-107`) and its best
+   match is a turn still in the context, that turn alone goes in again in front of the question, unless it is the last
+   exchange. In a long context with many similar facts, a model otherwise often answers with another one's value.
 3. Two ranks: cosine similarity of the embeddings, and BM25 of the question's words. They are fused by reciprocal rank.
 4. Identifier filter: when the question has identifiers (words with a digit, such as `P-107`) and some rows have them,
    rows without them are left out.
@@ -183,7 +186,7 @@ qml_serve: no embedding model (bge-m3-f16.gguf next to the model or --embed-mode
 
 ### 5.3 What goes in
 
-The chosen archived turns go in as they were, user and assistant, oldest first, between the history and the new
+The chosen turns go in as they were, user and assistant, oldest first, between the history and the new
 question. No header, mark or instruction is added. A recalled turn longer than `--rig-budget` follows `--rig-long-turn`:
 left out (`skip`, default), its budget-sized part that shares the most with the question (`part`), or whole when the
 window has room (`whole`).
@@ -213,6 +216,7 @@ from a time range, oldest first, before RIG. It needs the embedding model and do
 | `--rig-budget` | `N` | `1024` | tokens of recalled turns per turn at most |
 | `--rig-long-turn` | `skip` / `part` / `whole` | `skip` | a recalled turn longer than `--rig-budget` (section 5.3) |
 | `--rig-scope` | `chat` / `user` | `chat` | candidates from the chat's own earlier turns, or from every chat of the user |
+| `--rig-live-fact` | `on` / `off` | `on` | a fact asked about that is still in the context goes in again, alone, in front of the question (section 5.2); `off` = nothing goes in then |
 | `--rig-cache-mb` | `N` | `1024` | RIG vectors kept in memory (MiB) |
 
 With `--embed-model none` or no embedding model, any `--rig-*` option given is listed in a log line as doing nothing.
@@ -231,7 +235,6 @@ Options that are not deployment settings. The server lists them at start in the 
 | `--rig-decide DIR`, `--rig-decide-min P`, `--rig-decide-k N` | experiment | none, `0.5`, `10` | a decision model picks one of the filtered rows, or none |
 | `--rig-segments on\|off` | experiment | `off` | recall by numbered segments of a conversation |
 | `--rig-entities on\|off` | experiment | `off` | archived turns with a question's entity go in before any ranking |
-| `--rig-live-fact on\|off` | experiment | `off` | the fact asked about, still in the context, goes in alone in front of the question |
 
 ## 6. Turning memory off
 

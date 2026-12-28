@@ -114,6 +114,18 @@ memory (for example Amazon Ergo), start with `--expert-host on` (experts in host
 two or more GPUs, `--gpus N` (layers split over the GPUs) with `--expert-peer on` (expert copies over both GPUs' PCIe
 links). See [multi-gpu.md](multi-gpu.md) and [install.md](install.md).
 
+### 5.1 Mistral 5 Nano Preview
+
+The downloaded folder (`params.json`, `tekken.json`, safetensors) becomes one folder with a 53 GB `model.qimg`: experts as they
+are (MXFP4), dense matrices as Q8_0.
+
+```
+qml_convert --model NemoChonk-Nano-95B-A7B-Preview --name nano-q8 --dir OUT_DIR --dtype q8_0
+qml_serve --model OUT_DIR/nano-q8 --store STORE --slots 1 --ctx 16384 --expert-host lend
+```
+
+`--expert-host lend` is for a GPU with less than about 60 GB; leave it out on an H200 or a Jetson AGX Thor.
+
 ## 6. Checking a conversion
 
 | Check | How |

@@ -62,6 +62,7 @@ The main options. TAWT and RIG, the conversation memory, are on by default; the 
 | RIG | `--rig-budget N` | `1024` | tokens of those turns, at most |
 | RIG | `--rig-scope chat\|user` | `chat` | search the chat's own earlier turns, or every chat of the user |
 | RIG | `--rig-long-turn skip\|part\|whole` | `skip` | a recalled turn longer than `--rig-budget` |
+| RIG | `--rig-live-fact on\|off` | `on` | a fact asked about that is still in the context goes in again, alone, in front of the question |
 | Sessions | `--slots N` | `4` | sessions on the GPU at once (users decoding together) |
 | Sessions | `--ctx N` | the model's trained length | context length of a session |
 | Network | `--host H`, `--port P` | `127.0.0.1`, `8080` | listen address; another address needs `--api-key-file` |
@@ -108,7 +109,7 @@ hf download CompendiumLabs/bge-m3-gguf bge-m3-f16.gguf --local-dir models   # on
 build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --ctx 4096 \
                 --window 4096 --tawt-keep 2048 --tawt-repair-first 1 --tawt-archive-first 1 \
                 --embed-model models/bge-m3-f16.gguf --rig-k 3 --rig-budget 1024 --rig-scope chat \
-                --rig-long-turn skip --rig-cache-mb 1024
+                --rig-long-turn skip --rig-live-fact on --rig-cache-mb 1024
 ```
 
 | Parameter | Value | What happens |
@@ -123,6 +124,7 @@ build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --ctx 4096 \
 | `--rig-budget` | `1024` | RIG: those turns take at most 1,024 tokens |
 | `--rig-scope` | `chat` | RIG: only the same chat's earlier turns are searched (`user`: every chat of the user) |
 | `--rig-long-turn` | `skip` | RIG: an archived turn longer than 1,024 tokens is left out (`part`, `whole`) |
+| `--rig-live-fact` | `on` | RIG: a fact asked about that is still in the context goes in again, alone, in front of the question |
 | `--rig-cache-mb` | `1024` | RIG: search vectors kept in host memory, MiB |
 
 These are the default values for `--ctx 4096`: `build/qml_serve --model ... --store ... --ctx 4096` with
@@ -624,7 +626,7 @@ with the value it has in this run (they are the defaults for `--ctx 4096`):
 build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --ctx 4096 \
                 --window 4096 --tawt-keep 2048 --tawt-repair-first 1 --tawt-archive-first 1 \
                 --embed-model models/bge-m3-f16.gguf --rig-k 3 --rig-budget 1024 --rig-scope chat \
-                --rig-long-turn skip --rig-cache-mb 1024
+                --rig-long-turn skip --rig-live-fact on --rig-cache-mb 1024
 ```
 
 What each parameter does in this run:
@@ -641,10 +643,11 @@ What each parameter does in this run:
 | `--rig-budget` | `1024` | those turns take at most 1,024 tokens of the context |
 | `--rig-scope` | `chat` | only the earlier turns of the same chat are searched (`user`: every chat of the same user) |
 | `--rig-long-turn` | `skip` | an archived turn longer than 1,024 tokens is left out (`part`: its part that matches best; `whole`: all of it when there is room) |
+| `--rig-live-fact` | `on` | when the question names an identifier (a word with a digit, such as `P-107`) and the turn that matches it best is still in the context, that turn alone goes in again in front of the question |
 | `--rig-cache-mb` | `1024` | memory-search vectors kept in host memory, MiB |
 
-Turns still in the context are never put back again, and the turns RIG puts back are the archived turns as they were,
-oldest first, without added text.
+Other turns still in the context are not put back again, and the turns RIG puts back are the turns as they were, oldest
+first, without added text.
 
 1. Send a fact in the first turn without a session: `"My room code is K-4417."`. Keep the `session_id` of the answer.
 2. With that `session_id`, ask for long answers (for example "Explain the history of the printing press in 600 words")
@@ -828,6 +831,7 @@ ctx 32768; the device and its options in [devices.md](devices.md)):
 | `--rig-budget N` | `1024` | tokens of recalled turns per turn at most |
 | `--rig-long-turn skip\|part\|whole` | `skip` | what to do with a recalled turn longer than `--rig-budget` |
 | `--rig-scope chat\|user` | `chat` | search the chat's own earlier turns, or every chat of the user |
+| `--rig-live-fact on\|off` | `on` | a fact asked about that is still in the context goes in again, alone, in front of the question; `off` = nothing goes in then |
 | `--rig-cache-mb N` | `1024` | memory-search vectors kept in memory, MiB |
 | `--file-inline-tokens N` | `4096` | an attached document of at most N tokens goes into the turn; `0` = the model reads it with a tool |
 | `--knowledge-query turn\|history` | `history` | reference data of a follow-up question: also try the session's last question that selected records |
@@ -856,7 +860,7 @@ Tool server configuration and tool policies: [tools.md](tools.md).
 | `--system TEXT` | none | system text of sessions whose requests bring none (up to 1023 bytes) |
 | `--image-model DIR`, `--music-model DIR` | none | on a video model's server: picture and music models beside it ([generation.md](generation.md)) |
 | `--date-line on\|off` | `on` | today's date in the system text of models whose template has none |
-| `--mtp-tokens N` | `0` | tokens the model's own multi-token prediction layer proposes per decode step (`0` or `1`; `1` works for Qwen4, and for Mistral 5 with `--gpus 2`; `5`: DeepSeek-V4.1 DSpark drafts with `--expert-store` and `--gpus 2`, see [multi-gpu.md](multi-gpu.md) 4; `2` .. `15` with `--draft-model`) |
+| `--mtp-tokens N` | `0` | tokens the model's own multi-token prediction layer proposes per decode step (`0` or `1`; `1` works for Qwen4, and for Mistral 5 Flash with `--gpus 2`; `5`: DeepSeek-V4.1 DSpark drafts with `--expert-store` and `--gpus 2`, see [multi-gpu.md](multi-gpu.md) 4; `2` .. `15` with `--draft-model`) |
 | `--draft-model FILE` | none | a separate drafter GGUF beside the model (DFlash-2, arch `dflash`: Muse Glimmer 1.5's `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`); with `--mtp-tokens N` a temperature-0 request checks the drafter's N tokens in one step; with `--batch-invariant on` up to 4 such requests at once share a step of 16 rows, with more the engine decodes without the drafter. One GPU, no `--expert-store`. With `--batch-invariant on` (default) the tokens are those of decoding without the drafter; with `off` another token may be picked where two logits are nearly equal |
 | `--block-char-china on\|off\|auto` | `off` | keep Han ideographs and kana out of answers (`auto`: unless the question uses them) |
 | `--block-char-other on\|off\|auto` | `off` | keep letters of other scripts (Cyrillic, Arabic, Thai, ...) out of answers |

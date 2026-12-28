@@ -194,6 +194,8 @@ typedef struct
     qml_status_t (*request_part)(struct qml_meta_backend * m, int64_t cmd_id, int64_t seq, const char * text);
     // sleeps until a question may have come (qml_store_ops_t.request_wait); no transaction, NULL: it cannot
     qml_status_t (*request_wait)(struct qml_meta_backend * m, int32_t timeout_ms);
+    // the texts of a scope's RIG rows past after_id (qml_store_ops_t.rig_texts)
+    qml_status_t (*rig_texts)(struct qml_meta_backend * m, uint64_t scope_hash, int64_t after_id, int64_t ** ids, char ** texts, size_t * out_n);
 } qml_meta_ops_t;
 
 //------------------------------------------------------------

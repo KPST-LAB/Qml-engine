@@ -118,10 +118,13 @@ struct qml_runner
         uint64_t                                   slot_bytes = 0;      // a slot: the largest layer's gate, up and down rows
         std::vector<int32_t>                       slot, key;           // [layers][experts] its slot (-1: none); a slot's expert
         std::vector<uint64_t>                      stamp;               // the fetch that used the slot last
-        std::vector<uint8_t>                       pass;                // the slot's expert was read by such a call
+        std::vector<uint8_t>                       pass;                // the slot's expert was read by a pass (xfetch_run)
+        uint32_t                                   n_step = 0;          // experts a decode step's call can ask for at most
+        uint32_t                                   last = UINT32_MAX;   // the last fetch's layer (key0): a smaller one is a new forward
+        bool                                       big = false;         // this forward has several calls a layer (a long pass)
+        std::vector<uint32_t>                      n_use;               // [layers][experts] fetches that asked for it
         std::vector<int32_t>                       pool;                // the expert in each device cache slot (-1: none)
         std::vector<uint8_t>                       on_gpu;              // [layers][experts] in the device cache
-        bool                                       back = false;        // evicted experts go back to the stage (all of one size)
         uint64_t                                   clock = 0, n_ask = 0, n_read = 0;   // fetches; experts asked for, read from the file
         std::vector<std::pair<uint32_t, uint32_t>> todo;                // this fetch's experts to read: expert, slot
     };
@@ -131,11 +134,14 @@ struct qml_runner
         xpool_t *       pool = nullptr;
         const uint8_t * gate = nullptr, * up = nullptr, * down = nullptr;
         uint64_t        gate_nb2 = 0, up_nb2 = 0, down_nb2 = 0, g = 0, u = 0, dn = 0;
+        uint64_t        o_up = 0, o_down = 0;            // where a stage slot's up and down rows start (the largest layer's sizes)
         int32_t *       list = nullptr;
         uint8_t *       stage = nullptr;
         xstage_t *      held = nullptr;
         uint32_t        key0 = 0;
         bool            pass = false;                    // the calls of a prompt over several passes
+        const xfetch_t * next = nullptr;                 // the next layer with fetched experts (none: the last one)
+        uint32_t        n_all = 1;                       // layers of the model (xstage_t.slot: [n_all][experts])
     };
     std::vector<xfetch_t>        xf;                      // [2][layers]: the calls of steps and short prompts, of a prompt over several passes
     std::vector<uint32_t>        xf_next;                 // [n_slots]: the row where the slot's prompt goes on in the next pass (0: none)
@@ -407,8 +413,8 @@ static void xfetch_one(const qml_runner::xfetch_t & f, uint32_t k)
     uint8_t * o = f.stage + f.held->todo[k].second * f.held->slot_bytes;
     if (f.g)
         memcpy(o, f.gate + e * f.gate_nb2, f.g);
-    memcpy(o + f.g, f.up + e * f.up_nb2, f.u);
-    memcpy(o + f.g + f.u, f.down + e * f.down_nb2, f.dn);
+    memcpy(o + f.o_up, f.up + e * f.up_nb2, f.u);
+    memcpy(o + f.o_down, f.down + e * f.down_nb2, f.dn);
 }
 
 //------------------------------------------------------------
@@ -425,6 +431,66 @@ struct qml_runner::xpool_t
     uint64_t                       gen = 0;
     std::atomic<uint32_t>          next{ 0 };
     bool                           stop = false;
+    // reading ahead: a thread that brings the next layer's experts into the page cache while no fetch reads the disk
+    struct range_t { const uint8_t * a; uint64_t b; };
+    std::thread                    ra;
+    std::mutex                     ra_mu;
+    std::condition_variable        ra_cv;
+    std::vector<range_t>           ra_list;                 // gate, up, down of an expert after the other
+    size_t                         ra_at = 0;
+    bool                           ra_hold = false, ra_stop = false;   // a fetch reads the disk; the thread ends
+
+    //Func : ahead — the kernel asked to read [a, a + b) ahead (its pages)
+    static void ahead(const uint8_t * a, uint64_t b)
+    {
+        if (!a || !b)
+            return;
+        const uintptr_t pg = QML_CAST(uintptr_t, sysconf(_SC_PAGESIZE)), a0 = QML_PTR_CAST(uintptr_t, a) & ~(pg - 1);
+        madvise(QML_PTR_CAST(void *, a0), QML_PTR_CAST(uintptr_t, a) + b - a0, MADV_WILLNEED);
+    }
+
+    //Func : ra_loop — the reading thread: an expert at a time (a fetch that comes waits for one at most), its pages touched so
+    //       that the next one is asked for when this one is read
+    void ra_loop()
+    {
+        std::unique_lock<std::mutex> g(ra_mu);
+        for (;;)
+        {
+            ra_cv.wait(g, [&] { return ra_stop || (!ra_hold && ra_at + 3 <= ra_list.size()); });
+            if (ra_stop)
+                return;
+            const range_t x[3] = { ra_list[ra_at], ra_list[ra_at + 1], ra_list[ra_at + 2] };
+            ra_at += 3;
+            g.unlock();
+            for (const range_t & y : x)
+                ahead(y.a, y.b);
+            for (const range_t & y : x)
+                for (uint64_t o = 0; y.a && o < y.b; o += 4096)
+                    (void)*QML_CAST(const volatile uint8_t *, y.a + o);
+            g.lock();
+        }
+    }
+
+    //Func : ra_pause — on: a fetch reads the disk, the reading thread waits; off: it goes on
+    void ra_pause(bool on)
+    {
+        {
+            std::lock_guard<std::mutex> g(ra_mu);
+            ra_hold = on;
+        }
+        if (!on)
+            ra_cv.notify_all();
+    }
+
+    //Func : ra_set — the ranges to read ahead from now on (the ones left of the former list dropped)
+    void ra_set(std::vector<range_t> & l)
+    {
+        {
+            std::lock_guard<std::mutex> g(ra_mu);
+            ra_list.swap(l), ra_at = 0;
+        }
+        ra_cv.notify_all();
+    }
 
     //Func : work — the entries left of the current fetch
     void work()
@@ -479,6 +545,7 @@ static qml_runner::xpool_t * xpool_open(uint32_t n)
     qml_runner::xpool_t * p = new qml_runner::xpool_t;
     for (uint32_t i = 0; i < n; i++)
         p->th.emplace_back([p] { p->loop(); });
+    p->ra = std::thread([p] { p->ra_loop(); });
     return p;
 }
 static void xpool_close(qml_runner::xpool_t * p)
@@ -490,6 +557,12 @@ static void xpool_close(qml_runner::xpool_t * p)
         p->stop = true;
     }
     p->cv.notify_all();
+    {
+        std::lock_guard<std::mutex> g(p->ra_mu);
+        p->ra_stop = true;
+    }
+    p->ra_cv.notify_all();
+    p->ra.join();
     for (std::thread & t : p->th)
         t.join();
     delete p;
@@ -2171,6 +2244,20 @@ void xlend_close(qml_runner * d)
 }
 
 //------------------------------------------------------------
+//Func : file_call_experts
+//--expert-host with the experts in the model file: the most experts one call reads, each in a device cache slot of its own. A
+//layer's n_expert; Mistral 5 calls its experts in pieces of as many rows as the slots serve (latent_moe_rows), k_wide_file_rows
+//at least (RTX 3080 10 GB, Mistral 5 Nano: 380 slots beside the pass buffers, 512 experts a layer)
+//  in: m
+// out: experts
+//------------------------------------------------------------
+constexpr uint32_t k_wide_file_rows = 16;
+uint32_t file_call_experts(const qml_runner_model_t & m)
+{
+    return m.wide_n ? std::min(m.n_expert, k_wide_file_rows * m.top_k) : m.n_expert;
+}
+
+//------------------------------------------------------------
 //Func : xlend_open
 //the cache's pools in virtual memory: per pool one range of all slots, the physical memory of the slots kept and of the last
 //ones (at least lend bytes over the three pools; their first slot such that every pool's split falls on the allocation
@@ -2213,14 +2300,14 @@ bool xlend_open(qml_runner * d, uint32_t slots, uint64_t g0, uint64_t u0, uint64
         // a lend larger than the cache takes all but the slots one step needs (with experts in the model file: a layer's), as
         // above, when the memory kept free beside the cache holds the rest of it (RTX 4070 Laptop, Cascade-3 Q4_0: pass buffers
         // of 5.03 GiB, a cache of 4.14 GiB; without this no cache was left)
-        const uint64_t least = std::max<uint64_t>(QML_CAST(uint64_t, d->max_seqs) * d->m.top_k, d->m.expert_file ? d->m.n_expert + 1ull : 0ull);
+        const uint64_t least = std::max<uint64_t>(QML_CAST(uint64_t, d->max_seqs) * d->m.top_k, d->m.expert_file ? file_call_experts(d->m) + 1ull : 0ull);
         if (slots > want + least)
             keep = QML_CAST(uint32_t, slots - want);
         else if (slots > least && lend + 3 * gran <= (slots - least) * (g0 + u0 + d0) + d->m.expert_keep_bytes)
             keep = QML_CAST(uint32_t, least);
     }
-    // (experts in the model file: a pass, too, needs a slot for every expert of a layer)
-    if (!keep || keep >= slots || (d->m.expert_file && keep <= d->m.n_expert))
+    // (experts in the model file: a pass, too, needs a slot for every expert of a call)
+    if (!keep || keep >= slots || (d->m.expert_file && keep <= file_call_experts(d->m)))
         return false;
     x.keep = keep, x.on = true;
     for (int p = 0; p < 3; p++)
@@ -2291,7 +2378,7 @@ bool xcache_open(qml_runner * d, uint64_t beside = 0)
     // no cache entries
     const auto cached = [&](const qml_runner_layer_t & y) {
         const uint8_t * a = QML_PTR_CAST(const uint8_t *, y.up_exps.data);
-        return has(y.gate_exps) && has(y.up_exps) && has(y.down_exps) &&
+        return (has(y.gate_exps) || m.wide_n) && has(y.up_exps) && has(y.down_exps) &&   // (Mistral 5: no gate rows)
                (m.expert_file || !m.host_arena_dev || (a >= m.host_arena_dev && a < m.host_arena_dev + m.host_arena_bytes));
     };
     for (const qml_runner_layer_t & y : d->layers)
@@ -2326,11 +2413,11 @@ bool xcache_open(qml_runner * d, uint64_t beside = 0)
     while (slots && al(slots * g0) + al(slots * u0) + al(slots * d0) + tab + 2 * al((slots + 1) * 4) > budget)
         slots--;
     slots = std::min<uint64_t>(slots, QML_CAST(uint64_t, n_layers) * m.n_expert);
-    if (m.expert_file && slots <= m.n_expert)
+    if (m.expert_file && slots <= file_call_experts(m))
     {
         // experts in the model file: every expert a call uses needs a slot (the device cannot read the file's mapping)
-        qml_log(QML_LOG_ERROR, "runner", "--expert-host: experts in the model file need more device cache slots than a layer's %u experts "
-                "(%llu slots in %.2f GiB)", m.n_expert, QML_CAST(unsigned long long, slots), QML_CAST(double, budget) / 1073741824.0);
+        qml_log(QML_LOG_ERROR, "runner", "--expert-host: experts in the model file need more device cache slots than the %u experts of a call "
+                "(%llu slots in %.2f GiB)", file_call_experts(m), QML_CAST(unsigned long long, slots), QML_CAST(double, budget) / 1073741824.0);
         return false;
     }
     if (slots < QML_CAST(uint64_t, d->max_seqs) * m.top_k + (m.expert_ram_slots ? 4 : 0))
@@ -2450,8 +2537,8 @@ bool xcache_open(qml_runner * d, uint64_t beside = 0)
         const uint32_t hc = std::max<uint32_t>(1, std::thread::hardware_concurrency());
         d->xf_pool = xpool_open(std::min<uint32_t>(k_xf_threads, std::max<uint32_t>(hc / 2, 1)) - 1);
         d->xf_held.slot_bytes = one_b, d->xf_held.slot.assign(L * m.n_expert, -1), d->xf_held.key.assign(ns, -1), d->xf_held.stamp.assign(ns, 0);
-        d->xf_held.pass.assign(ns, 0);
-        d->xf_held.pool.assign(slots, -1), d->xf_held.on_gpu.assign(L * m.n_expert, 0), d->xf_held.back = true;
+        d->xf_held.pass.assign(ns, 0), d->xf_held.n_use.assign(L * m.n_expert, 0), d->xf_held.n_step = d->max_seqs * m.top_k;
+        d->xf_held.pool.assign(slots, -1), d->xf_held.on_gpu.assign(L * m.n_expert, 0);
         d->xf.assign(2 * L, {});
         d->xf_next.assign(d->m.n_slots, 0);
         for (size_t l = 0; l < L; l++)
@@ -2466,8 +2553,16 @@ bool xcache_open(qml_runner * d, uint64_t beside = 0)
             f.g = m.moe_act == 4 ? 0 : QML_CAST(uint64_t, y.gate_exps.ne1) * y.gate_exps.nb1;
             f.u = QML_CAST(uint64_t, y.up_exps.ne1) * y.up_exps.nb1, f.dn = QML_CAST(uint64_t, y.down_exps.ne1) * y.down_exps.nb1;
             f.list = d->xf_list, f.stage = d->xf_stage, f.held = &d->xf_held, f.key0 = QML_CAST(uint32_t, l * m.n_expert), f.pool = d->xf_pool;
-            d->xf_held.back = d->xf_held.back && f.g == g0 && f.u == u0 && f.dn == d0;
+            f.o_up = g0, f.o_down = g0 + u0;
+            f.n_all = QML_CAST(uint32_t, L);
             d->xf[L + l] = f, d->xf[L + l].pass = true;
+        }
+        for (size_t l = d->xf.size(), nx = l; l-- > 0;)                  // (the two halves of d->xf hold the same layers)
+        {
+            if (l + 1 == L)
+                nx = d->xf.size();
+            if (d->xf[l].up)
+                d->xf[l].next = nx < d->xf.size() ? &d->xf[nx] : nullptr, nx = l;
         }
         qml_log(QML_LOG_INFO, "runner", "--expert-host: experts in the model file: %llu of them kept in pinned host memory (%.2f GB); "
                 "the device cache gets every expert a call uses from there", QML_CAST(unsigned long long, ns), QML_CAST(double, stage) / 1e9);
@@ -2488,7 +2583,12 @@ bool xcache_open(qml_runner * d, uint64_t beside = 0)
 //recently, so that the two together hold as many experts as they can. A prompt over several passes goes through all layers again
 //and again and uses more experts than both hold: least recent first would drop each one before the next pass needs it, so its
 //calls (f.pass) take the slots such a pass read into last and leave the others; a prompt of one pass has no next pass and takes
-//slots as a step does. Runs on the host in stream order (cudaLaunchHostFunc): no CUDA calls, and the copies of earlier fetches
+//slots as a step does, unless it is long enough to take a layer's rows in several calls: it uses most of the experts, and least
+//recent first would drop what its later layers need (on a short prompt too the rule costs the answer: RTX 3080, Qwen4-35B-A3B
+//Q8_0 138.7 -> 149.6 ms/token). While such a pass computes a layer the
+//disk would wait: a thread reads the next layer's experts that neither holds into the page cache, the most asked for first
+//(RTX 3080, Qwen4-35B-A3B UD-Q4_K_XL, a pass of 3,621 tokens: 18.9 s in fetches at the disk's rate, 8.8 s between them).
+//Runs on the host in stream order (cudaLaunchHostFunc): no CUDA calls, and the copies of earlier fetches
 //are done.
 //RTX 4090 with an RTX 3080's cache, host budget and page cache (2.5 GB), Qwen4-35B-A3B Q8_0, two runs each: a prompt of 3,692
 //tokens 48.0 -> 36.0 s to the first token (100 -> 64 GB read), short questions' decode 83 ms/token as before (86 with the
@@ -2511,6 +2611,13 @@ void xfetch_run(void * v)
         return;
     }
     h.clock++, h.todo.clear(), h.n_ask += n;
+    // again: another call of the same layer in this forward (more experts than a step asks for: not the next step's)
+    const bool same = f.key0 == h.last, again = same && n > h.n_step, was = h.big;
+    if (h.last == UINT32_MAX || f.key0 < h.last)
+        h.big = false;
+    h.last = f.key0, h.big = h.big || again;
+    const bool first = !same || (again && !was);                            // the layer's first fetch, or the one that shows a long pass
+    const bool pass = f.pass || h.big;
     // a slot for expert key: not one this fetch uses (-1: every slot is)
     // back: for an expert that leaves the device cache; in a pass only in the place of one held twice or read by a pass
     const auto take = [&](int32_t key, bool back) {
@@ -2522,13 +2629,13 @@ void xfetch_run(void * v)
             {
                 uint64_t r = h.stamp[i];
                 if (h.key[i] >= 0 && !h.on_gpu[QML_CAST(size_t, h.key[i])])
-                    r = !f.pass ? k_only + r : h.pass[i] ? 2 * k_only - r : 2 * k_only + r;
+                    r = !pass ? k_only + r : h.pass[i] ? 2 * k_only - r : 2 * k_only + r;
                 if (r < best)
                     best = r, s = i;
             }
-        if (best == UINT64_MAX || (back && f.pass && best >= 2 * k_only))
+        if (best == UINT64_MAX || (back && pass && best >= 2 * k_only))
             return -1;
-        h.pass[s] = f.pass && !back;
+        h.pass[s] = pass && !back;
         if (h.key[s] >= 0)
             h.slot[QML_CAST(size_t, h.key[s])] = -1;
         h.key[s] = key, h.stamp[s] = h.clock, h.slot[QML_CAST(size_t, key)] = QML_CAST(int32_t, s);
@@ -2545,7 +2652,7 @@ void xfetch_run(void * v)
     for (uint32_t k = 0; k < n; k++)
     {
         const int32_t key = QML_CAST(int32_t, f.key0) + ex[k], s = h.slot[QML_CAST(size_t, key)];
-        h.pool[QML_CAST(size_t, at[k])] = key, h.on_gpu[QML_CAST(size_t, key)] = 1;
+        h.pool[QML_CAST(size_t, at[k])] = key, h.on_gpu[QML_CAST(size_t, key)] = 1, h.n_use[QML_CAST(size_t, key)]++;
         if (s >= 0)
             h.stamp[QML_CAST(size_t, s)] = h.clock;
     }
@@ -2557,26 +2664,43 @@ void xfetch_run(void * v)
             s = take(key, false), h.todo.push_back({ QML_CAST(uint32_t, ex[k]), QML_CAST(uint32_t, s) });   // (n <= ns: one is free)
         f.list[1 + 4 * k] = s, f.list[2 + 4 * k] = at[k], f.list[3 + 4 * k] = -1, f.list[4 + 4 * k] = 0;
     }
-    for (uint32_t k = 0; k < n && h.back; k++)
+    for (uint32_t k = 0; k < n; k++)
         if (old[k] >= 0 && h.slot[QML_CAST(size_t, old[k])] < 0)
             f.list[3 + 4 * k] = take(old[k], true);
-    if (h.todo.empty())
+    if (!h.todo.empty())
+    {
+        h.n_read += h.todo.size();
+        if (f.pool)
+            f.pool->ra_pause(true);
+        for (const auto & t : h.todo)
+            qml_runner::xpool_t::ahead(f.gate ? f.gate + t.first * f.gate_nb2 : nullptr, f.g), qml_runner::xpool_t::ahead(f.up + t.first * f.up_nb2, f.u),
+                qml_runner::xpool_t::ahead(f.down + t.first * f.down_nb2, f.dn);
+        if (f.pool && h.todo.size() > 1)
+            f.pool->run(f, QML_CAST(uint32_t, h.todo.size()));
+        else
+            for (uint32_t k = 0; k < h.todo.size(); k++)
+                xfetch_one(f, k);
+        if (f.pool)
+            f.pool->ra_pause(false);
+    }
+    if (!f.pool || !(first || !pass))
         return;
-    h.n_read += h.todo.size();
-    const uintptr_t pg = QML_CAST(uintptr_t, sysconf(_SC_PAGESIZE));
-    const auto ahead = [&](const uint8_t * a, uint64_t b) {
-        if (!a || !b)
-            return;
-        const uintptr_t a0 = QML_PTR_CAST(uintptr_t, a) & ~(pg - 1), a1 = QML_PTR_CAST(uintptr_t, a) + b;
-        madvise(QML_PTR_CAST(void *, a0), a1 - a0, MADV_WILLNEED);
-    };
-    for (const auto & t : h.todo)
-        ahead(f.gate ? f.gate + t.first * f.gate_nb2 : nullptr, f.g), ahead(f.up + t.first * f.up_nb2, f.u), ahead(f.down + t.first * f.down_nb2, f.dn);
-    if (f.pool && h.todo.size() > 1)
-        f.pool->run(f, QML_CAST(uint32_t, h.todo.size()));
-    else
-        for (uint32_t k = 0; k < h.todo.size(); k++)
-            xfetch_one(f, k);
+    // the next layer's experts to read ahead (a forward that is no such pass: none)
+    std::vector<qml_runner::xpool_t::range_t> l;
+    const qml_runner::xfetch_t * x = pass ? f.next : nullptr;
+    if (x)
+    {
+        const uint32_t ne = QML_CAST(uint32_t, h.slot.size() / f.n_all);
+        std::vector<uint32_t> e;
+        for (uint32_t i = 0; i < ne; i++)
+            if (h.slot[QML_CAST(size_t, x->key0) + i] < 0 && !h.on_gpu[QML_CAST(size_t, x->key0) + i])
+                e.push_back(i);
+        std::stable_sort(e.begin(), e.end(), [&](uint32_t a, uint32_t b) { return h.n_use[QML_CAST(size_t, x->key0) + a] > h.n_use[QML_CAST(size_t, x->key0) + b]; });
+        for (const uint32_t i : e)
+            l.push_back({ x->gate ? x->gate + i * x->gate_nb2 : nullptr, x->g }), l.push_back({ x->up + i * x->up_nb2, x->u }),
+                l.push_back({ x->down + i * x->down_nb2, x->dn });
+    }
+    f.pool->ra_set(l);
 }
 
 //------------------------------------------------------------
@@ -3442,7 +3566,7 @@ qml_tensor_status_t attn_mla_step(step_t & c, uint32_t l)
     return QML_TENSOR_OK;
 }
 
-constexpr uint32_t k_idx_wat = 1024;       // Mistral 5's indexer: 8 query heads of 128 values, then the heads' weights in a row
+constexpr uint32_t k_idx_wat = 1024;       // Mistral 5's indexer: up to 8 query heads of 128 values, the heads' weights from here in a row
 
 //------------------------------------------------------------
 //Func : idx_pool_of
@@ -3706,7 +3830,12 @@ qml_tensor_status_t attn_std_step(step_t & c, uint32_t l)
         if (i8)
             at.kv_dtype = m.kv_dtype, at.any_order = 1;
         if (sparse)
-            r = idx_attn(d, y, d->wd, 0, at, S, attn, rows);
+        {
+            // the kernel of chosen rows gives no int8 codes: made from its rows
+            at.out_q = nullptr, at.out_d = nullptr, at.out_s = nullptr;
+            if ((r = idx_attn(d, y, d->wd, 0, at, S, attn, rows)) == QML_TENSOR_OK && quantized(y.wo))
+                r = quant(d, d->o, HQD, S, HQD, nullptr);
+        }
         else if (at.any_order && d->dev && d->dev->attn_dev_supported && d->dev->attn_dev && d->dev->attn_dev_supported(&at, S, rows))
             r = d->dev->attn_dev(&at, S, attn, rows, d->attn_ws, d->attn_ws_bytes, d->st);
         else
@@ -4226,18 +4355,34 @@ qml_tensor_status_t gdp_rows(qml_runner * d, wide_rows_t & w, uint32_t l, uint32
 
 // rows of a call of a latent MoE prefill pass's grouped int8 matmuls (10 experts a row: a call holds at most 16,384 pairs)
 const uint32_t k_pf_wide_moe_rows = 1024;
+// --expert-host, Nemotron-H: passes up to these rows go through the expert cache (two calls), longer ones copy the layers' experts.
+// RTX 4070 Laptop, Cascade-3: 127 tokens 1.77 s either way, and the cache keeps its experts (the next decode steps 36 against 41 ms)
+const uint32_t k_pf_relu2_cached = 2 * QML_TENSOR_MV_MAX_S;
+
+//------------------------------------------------------------
+//Func : relu2_on_host
+//  in: d; y — a Nemotron-H or Mistral 5 layer
+// out: true when its experts are in the host arena of --expert-host (a GPU with its own memory)
+//------------------------------------------------------------
+bool relu2_on_host(const qml_runner * d, const qml_runner_layer_t & y)
+{
+    const qml_runner_model_t & m = d->m;
+    const uint8_t * a = QML_PTR_CAST(const uint8_t *, y.up_exps.data);
+    return has(y.up_exps) && !m.expert_file && !m.expert_ram_slots && m.host_arena_dev && a >= m.host_arena_dev && a < m.host_arena_dev + m.host_arena_bytes &&
+           !(d->dev && d->dev->host_shared);
+}
 
 //------------------------------------------------------------
 //Func : wide_moe_grouped
 //whether a latent MoE block's experts can run on the grouped int8 matmuls in a prefill pass (each used expert's weights read once
 //for up to 64 of its rows, where the decode kernels read them for every row)
-//  in: d; y — layer
+//  in: d; y — layer; staged — its experts are copied to the device for the pass (--expert-host, latent_moe_rows)
 // out: true when they can
 //------------------------------------------------------------
-bool wide_moe_grouped(const qml_runner * d, const qml_runner_layer_t & y)
+bool wide_moe_grouped(const qml_runner * d, const qml_runner_layer_t & y, bool staged)
 {
     const uint32_t LT = y.latent_down.ne1, F = y.up_exps.ne1;
-    return d->dev && d->dev->i8_group_gemm && d->dev->i8_group_supported && !d->xc_slots && d->dev->i8_group_supported(y.up_exps.type, F, LT) &&
+    return d->dev && d->dev->i8_group_gemm && d->dev->i8_group_supported && (!d->xc_slots || staged) && d->dev->i8_group_supported(y.up_exps.type, F, LT) &&
            d->dev->i8_group_supported(y.down_exps.type, LT, F) && y.up_exps.nb2 == QML_CAST(uint64_t, F) * y.up_exps.nb1 &&
            y.down_exps.nb2 == QML_CAST(uint64_t, LT) * y.down_exps.nb1;
 }
@@ -4247,7 +4392,7 @@ bool wide_moe_grouped(const qml_runner * d, const qml_runner_layer_t & y)
 //a latent MoE block's FFN for R rows: the shared expert of the FFN read (w.xf) into w.u2; the router logits of the shortcut read
 //(w.xs) and the shortcut in the latent width; the experts on the decode kernel in pieces of QML_TENSOR_MV_MAX_S rows, a prefill
 //pass's on the grouped int8 matmuls in pieces of k_pf_wide_moe_rows where the device has them (any row count: the same bits)
-//(qml_tensor_moe_decode: choice by logit + selection bias, weights sigmoid(logit) summing to 1 times m.w_scale, ReLU^2 of the
+//(qml_tensor_moe_decode: choice by logit + selection bias, or by sigmoid(logit) + bias with m.bias_score, weights sigmoid(logit) summing to 1 times m.w_scale, ReLU^2 of the
 //clamped up rows, no gate) summed in the latent width, its RMS norm, back to the model width into w.u
 //  in: d; w; l; R; mm
 // out: kernel status
@@ -4265,13 +4410,26 @@ qml_tensor_status_t latent_moe_rows(qml_runner * d, wide_rows_t & w, uint32_t l,
         return d->rec_line = __LINE__, r;
     if (cudaMemsetAsync(w.ls, 0, QML_CAST(size_t, R) * LT * 4, st) != cudaSuccess)
         return d->rec_line = __LINE__, QML_TENSOR_E_CUDA;
-    const bool grouped = &w == &d->pw && d->pf_dmoe_rows >= std::min(R, k_pf_wide_moe_rows) && wide_moe_grouped(d, y);
-    const uint32_t piece = grouped ? k_pf_wide_moe_rows : QML_TENSOR_MV_MAX_S;
+    // --expert-host, a pass past k_pf_relu2_cached rows: the layer's experts copied once (as ffn_relu2_pass; the same rows, the same
+    // bits); the cache keeps what the decode steps put there
+    const uint8_t * stage = nullptr;
+    const size_t dn = relu2_stage_down(y), db = QML_CAST(size_t, y.down_exps.ne2) * y.down_exps.nb2;
+    if (&w == &d->pw && R > k_pf_relu2_cached && d->pf_xstage && relu2_on_host(d, y) && dn + db <= d->pf_xstage_bytes)
+    {
+        stage = QML_PTR_CAST(const uint8_t *, d->pf_xstage);
+        if (cudaMemcpyAsync(d->pf_xstage, y.up_exps.data, QML_CAST(size_t, y.up_exps.ne2) * y.up_exps.nb2, cudaMemcpyDefault, st) != cudaSuccess ||
+            cudaMemcpyAsync(QML_PTR_CAST(uint8_t *, d->pf_xstage) + dn, y.down_exps.data, db, cudaMemcpyDefault, st) != cudaSuccess)
+            return d->rec_line = __LINE__, QML_TENSOR_E_CUDA;
+    }
+    const bool grouped = &w == &d->pw && d->pf_dmoe_rows >= std::min(R, k_pf_wide_moe_rows) && wide_moe_grouped(d, y, stage != nullptr);
+    uint32_t piece = grouped ? k_pf_wide_moe_rows : QML_TENSOR_MV_MAX_S;
+    if (m.expert_file && d->xc_active <= NE)                   // a cache slot for every expert of a call (file_call_experts)
+        piece = std::clamp((d->xc_active - 1) / m.top_k, 1u, piece);
     for (uint32_t off = 0; off < R; off += piece)
     {
         qml_tensor_moe_dec_t e{};
         e.E = LT, e.F = y.up_exps.ne1, e.n_expert = NE, e.top_k = m.top_k, e.S = std::min<uint32_t>(piece, R - off);
-        e.gating = QML_TENSOR_MOE_SIGMOID_LOGIT, e.norm_topk = 1, e.w_scale = m.w_scale, e.router = fptr(y.gate_inp), e.sel_bias = fptr(y.exp_probs_b);
+        e.gating = m.bias_score ? QML_TENSOR_MOE_SIGMOID : QML_TENSOR_MOE_SIGMOID_LOGIT, e.norm_topk = 1, e.w_scale = m.w_scale, e.router = fptr(y.gate_inp), e.sel_bias = fptr(y.exp_probs_b);
         e.logits = w.lg + QML_CAST(size_t, off) * NE;
         e.gate_type = y.up_exps.type, e.up_type = y.up_exps.type, e.down_type = y.down_exps.type;
         e.gate = y.up_exps.data, e.gate_nb1 = y.up_exps.nb1, e.gate_nb2 = y.up_exps.nb2;   // act 4: no gate rows (never read)
@@ -4281,6 +4439,10 @@ qml_tensor_status_t latent_moe_rows(qml_runner * d, wide_rows_t & w, uint32_t l,
         e.norm_eps = m.eps, e.em_min_s = m.moe_em_min_s, e.act = 4, e.act_limit = m.act_clamp;
         if (grouped)
             e.ws = d->pf_dmoe_ws, e.ws_bytes = d->pf_dmoe_ws_bytes, e.em_min_s = 1, e.i8_group_supported = d->dev->i8_group_supported, e.i8_group_gemm = d->dev->i8_group_gemm;
+        if (stage)
+            e.gate = e.up = stage, e.down = stage + dn;
+        else
+            xcache_set(d, l, e);
         if ((r = moe_run(d, e)) != QML_TENSOR_OK)
             return d->rec_line = __LINE__, r;
     }
@@ -5041,10 +5203,10 @@ const char * wide_layer_why(const qml_runner_model_t & m, const qml_runner_layer
              !mv_ok(y.wo, ad.HQD) || y.wo.ne1 != E || m.q_gate || has(y.attn_gate) || has(y.q_norm) || has(y.k_norm))
         return "wide block attention weight type or shape";
     else if (m.idx_topk &&
-             (ad.D != 256 || m.HQ / ad.HKV <= 8 || m.kv_dtype == QML_DTYPE_I8 || !mv_ok(y.idx_q_b, E) || y.idx_q_b.ne1 != k_idx_wat || !mv_ok(y.idx_k, E) ||
-              y.idx_k.ne1 != 128 || !mv_ok(y.idx_weights, E) || y.idx_weights.ne1 != 8 || E < k_idx_wat + 8 || !f32_ok(y.idx_k_norm, 128) || !f32_ok(y.idx_k_norm_b, 128) ||
+             (ad.D != 256 || m.HQ / ad.HKV <= 8 || m.kv_dtype == QML_DTYPE_I8 || !mv_ok(y.idx_q_b, E) || !y.idx_weights.ne1 || y.idx_weights.ne1 > 8 || y.idx_q_b.ne1 != y.idx_weights.ne1 * 128 || !mv_ok(y.idx_k, E) ||
+              y.idx_k.ne1 != 128 || !mv_ok(y.idx_weights, E) || E < k_idx_wat + 8 || !f32_ok(y.idx_k_norm, 128) || !f32_ok(y.idx_k_norm_b, 128) ||
               !f32_ok(y.idx_in_norm, E) || !f32_ok(y.idx_in_norm_b, E) || y.idx_off % 16 || y.idx_off + 144 > m.bpt))
-        return "sparse attention indexer weight type or shape (8 heads of 128 values), or the KV rows' dtype";
+        return "sparse attention indexer weight type or shape (up to 8 heads of 128 values), or the KV rows' dtype";
     if (y.ffn_kind == QML_RUNNER_FFN_LATENT_MOE)
     {
         const uint32_t LT = has(y.latent_down) ? y.latent_down.ne1 : 0, NE = has(y.gate_inp) ? y.gate_inp.ne1 : 0;
@@ -7895,9 +8057,6 @@ const uint32_t k_pf_moe_piece = 1024;
 // each call reads and decodes every used expert's weights once, calls of 2,048 rows half as often; the same bits)
 const uint32_t k_pf_dmoe_rows = 2048;
 const uint32_t k_pf_relu2_rows = 1024;      // rows of an expert call of a Nemotron-H pass (ffn_relu2_pass)
-// --expert-host, Nemotron-H: passes up to these rows go through the expert cache (two calls), longer ones copy the layers' experts.
-// RTX 4070 Laptop, Cascade-3: 127 tokens 1.77 s either way, and the cache keeps its experts (the next decode steps 36 against 41 ms)
-const uint32_t k_pf_relu2_cached = 2 * QML_TENSOR_MV_MAX_S;
 // experts the grouped int8 matmuls do not take (gpt-oss: not pf_dmoe_grouped): the one-call block (the used experts expanded
 // to bf16 once per pass, about 28 ms flat) from this many rows; the decode kernel's pieces grow with the rows (H200
 // gpt-oss-20b pass compute, pieces / block: 32 rows 25.8 / 26.4 ms, 40 rows 31.7 / 28.1, 64 rows 45.3 / 28.4)
@@ -9212,19 +9371,6 @@ qml_tensor_status_t ffn_ergo_pass(pass_t & c, uint32_t l)
 }
 
 //------------------------------------------------------------
-//Func : relu2_on_host
-//  in: d; y — a Nemotron-H layer
-// out: true when its experts are in the host arena of --expert-host (a GPU with its own memory)
-//------------------------------------------------------------
-bool relu2_on_host(const qml_runner * d, const qml_runner_layer_t & y)
-{
-    const qml_runner_model_t & m = d->m;
-    const uint8_t * a = QML_PTR_CAST(const uint8_t *, y.up_exps.data);
-    return has(y.up_exps) && !m.expert_file && !m.expert_ram_slots && m.host_arena_dev && a >= m.host_arena_dev && a < m.host_arena_dev + m.host_arena_bytes &&
-           !(d->dev && d->dev->host_shared);
-}
-
-//------------------------------------------------------------
 //Func : ffn_relu2_pass
 //the prefill pass's Nemotron-H FFN of layer l (as ffn_relu2_step; the layer's end, nothing pending): from pf_x (the ffn_norm
 //rows), the gate-less ReLU^2 shared expert into pf_sh, the routed experts added into pf_h by the decode kernel on pieces, then
@@ -10349,6 +10495,21 @@ qml_status_t pf_ws_grow(qml_runner * d, uint32_t T, const std::vector<qml_tensor
         else
             d->pf_attn_ws_bytes = nb;
     }
+    if ((m.mamba_p || m.wide_n) && T > k_pf_relu2_cached && !d->pf_xstage)
+    {
+        size_t nb = 0;
+        for (const qml_runner_layer_t & y : d->layers)
+            if (relu2_on_host(d, y))
+                nb = std::max(nb, relu2_stage_down(y) + QML_CAST(size_t, y.down_exps.ne2) * y.down_exps.nb2);
+        // optional: without it every piece reads the experts it uses in host memory
+        if (nb && cudaMalloc(&d->pf_xstage, nb) == cudaSuccess)
+            d->pf_xstage_bytes = nb;
+        else if (nb)
+        {
+            cudaGetLastError();
+            d->pf_xstage = nullptr;
+        }
+    }
     // the decode expert kernel's workspace for pieces of its row limit, or of k_pf_dmoe_rows once a long pass may
     // use the router GEMM; its first 256 bytes zero
     // (the pass's rows up to k_pf_dmoe_rows, in steps of 256: the workspace of 2,048-row calls is about 300 MB for Qwen3.5-35B-A3B,
@@ -10364,7 +10525,7 @@ qml_status_t pf_ws_grow(qml_runner * d, uint32_t T, const std::vector<qml_tensor
         // Mistral 5: the latent MoE's grouped int8 matmuls (wide_moe_grouped); without the memory its experts stay on the decode kernels
         qml_tensor_moe_dec_t e{};
         for (uint32_t l = m.layer_first; l < end_of(m); l++)
-            if (const qml_runner_layer_t & y = d->layers[l]; has(y.up_exps) && wide_moe_grouped(d, y))
+            if (const qml_runner_layer_t & y = d->layers[l]; has(y.up_exps) && wide_moe_grouped(d, y, d->pf_xstage && relu2_on_host(d, y)))
                 e.E = std::max(e.E, y.latent_down.ne1), e.F = std::max(e.F, y.up_exps.ne1), e.n_expert = std::max(e.n_expert, y.gate_inp.ne1);
         e.S = std::min(k_pf_wide_moe_rows, (T + 255) / 256 * 256), e.top_k = m.top_k, e.act = 4, e.i8_group_gemm = d->dev->i8_group_gemm;
         if (e.F && d->pf_dmoe_rows < e.S)
@@ -10404,21 +10565,6 @@ qml_status_t pf_ws_grow(qml_runner * d, uint32_t T, const std::vector<qml_tensor
             return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_NO_MEMORY), "prefill pass: expert workspace %zu bytes", nb);
         }
         d->pf_dmoe_ws_bytes = nb, d->pf_dmoe_rows = dmoe_rows;
-    }
-    if (m.mamba_p && T > k_pf_relu2_cached && !d->pf_xstage)
-    {
-        size_t nb = 0;
-        for (const qml_runner_layer_t & y : d->layers)
-            if (relu2_on_host(d, y))
-                nb = std::max(nb, relu2_stage_down(y) + QML_CAST(size_t, y.down_exps.ne2) * y.down_exps.nb2);
-        // optional: without it every piece reads the experts it uses in host memory
-        if (nb && cudaMalloc(&d->pf_xstage, nb) == cudaSuccess)
-            d->pf_xstage_bytes = nb;
-        else if (nb)
-        {
-            cudaGetLastError();
-            d->pf_xstage = nullptr;
-        }
     }
     if (m.wide_n && !d->pf_gdn_ws)
         for (uint32_t l = m.layer_first; l < end_of(m) && !d->pf_gdn_ws; l++)

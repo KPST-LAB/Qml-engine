@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -330,7 +331,13 @@ qml_status_t mistral_config(const std::string & p_text, bool mtp, std::string & 
     cfg += ",\"mistral5_gdp_qk_heads\":" + num_s(n(gdp, "n_qk_heads", 0)) + ",\"mistral5_gdp_v_heads\":" + num_s(n(gdp, "n_v_heads", 0));
     cfg += ",\"mistral5_gdp_qk_dim\":" + num_s(n(gdp, "qk_head_dim", 0)) + ",\"mistral5_gdp_v_dim\":" + num_s(n(gdp, "v_head_dim", 0));
     cfg += ",\"mistral5_gdp_conv\":" + num_s(n(gdp, "conv_kernel_size", 0)) + ",\"mistral5_gdp_steps\":" + num_s(n(gdp, "num_householder", 1));
-    cfg += ",\"mistral5_gdp_decay_floor\":" + num_s(n(decay, "lower_bound", 0));
+    // lower_bound null (Nano): no bound
+    cfg += ",\"mistral5_gdp_decay_floor\":" + num_s(n(decay, "lower_bound", decay && decay->get("lower_bound") ? -FLT_MAX : 0.0));
+    // the routing bias added to the logits (Flash) or to their sigmoid (Nano): named only for the second (the text is part of the
+    // weight image's name)
+    const qml_json_t * bs = moe->get("router_bias_space");
+    if (bs && bs->kind == qml_json_t::STR && bs->str == "score")
+        cfg += ",\"mistral5_bias_score\":1";
     cfg += ",\"mistral5_streams\":" + num_s(n(wide, "num_residuals", 1)) + ",\"mistral5_max_forget\":" + num_s(n(ret, "max_forget", 0));
     cfg += ",\"mistral5_experts\":" + num_s(n(moe, "num_experts", 0)) + ",\"mistral5_experts_used\":" + num_s(n(moe, "num_experts_per_tok", 0));
     cfg += ",\"mistral5_expert_ff\":" + num_s(n(moe, "expert_hidden_dim", 0)) + ",\"mistral5_latent\":" + num_s(n(moe, "expert_latent_dim", 0));
@@ -2199,6 +2206,8 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                     nm.compare(0, 22, "pre_mm_projector_norm.") == 0 ||
                     (!s->base.hparams.idx_n_head && nm.find(".indexer.") != std::string::npos))
                     continue;
+                if (nm.size() > 14 && !nm.compare(nm.size() - 14, 14, ".qscale_weight"))
+                    continue;                                      // Nano: the FP8 block scales beside BF16 weights (read as BF16)
                 if (nm == "wide_residual_readout.read_logit")
                 {
                     if (!floats(m5_final) || m5_final.size() != m5_streams)
@@ -2610,8 +2619,8 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
             x.bytes = QML_CAST(uint64_t, off->arr[1].num) - QML_CAST(uint64_t, off->arr[0].num);
             // Mistral 5: the attention blocks' one K / V head (MQA, 32 query heads) read twice, as two KV heads of 16 query heads
             // each (the attention kernels take at most 16 a KV head); each query head reads the same values (mistral5_hf_hparams:
-            // n_head_kv 2)
-            if (m5_mapped && layer >= 0 && m5_mixers[QML_CAST(size_t, layer)] == '*' && (role == QML_ROLE_ATTN_K || role == QML_ROLE_ATTN_V) &&
+            // n_head_kv 2; Nano's 16 query heads read the one head)
+            if (m5_mapped && s->base.hparams.n_head_kv == 2 && layer >= 0 && m5_mixers[QML_CAST(size_t, layer)] == '*' && (role == QML_ROLE_ATTN_K || role == QML_ROLE_ATTN_V) &&
                 x.n_dims == 2)
             {
                 const int64_t n = x.shape[0];

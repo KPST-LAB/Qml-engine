@@ -257,6 +257,7 @@ struct req_t
     uint32_t                     own_rows = 0;   // rows its prefill computes in all its passes (qml_batch_seq_t.own_rows); a first turn that
                                                  // may share a prefix: the prefix's, the same for the request that writes it and its readers
     uint32_t                     pfx_stop = 0;   // the prefill stops once at this position (recurrent layers: to keep the states; a shared prefix being written)
+    uint32_t                     turn_stop = 0;  // and once here: where this turn's question starts (turn_states_plan)
     bool                         ephemeral = false; // qml_request_t.ephemeral: no session in the store
     bool                         raw_session = false; // qml_request_t.raw_session: raw tokens appended to a session
     // OpenAI n: a forked answer (sibling) of a request, or the forks a request still has to make
@@ -432,6 +433,12 @@ struct slot_t
     uint32_t                     st_pfx_pos = 0;
     uint64_t                     st_pfx_hash = 0;
     void *                       st_pfx_pinned = nullptr;  // st_pfx's buffer registered as pinned (keep_pfx_states), or NULL
+    // recurrent layers with RIG: the same at or before the first row of the last exchange, where the next turn's recalled
+    // exchanges go in (recall_first); turn_states_plan keeps it
+    std::vector<uint8_t>         st_turn;
+    uint32_t                     st_turn_pos = 0;
+    uint64_t                     st_turn_hash = 0;
+    void *                       st_turn_pinned = nullptr;
     std::vector<int64_t>         injected;       // RIG rows injected into this session while resident
     std::vector<int64_t>         injected_turn;  // the turn each of them went in with (same order)
     std::vector<std::pair<int64_t, std::string>> recalled;   // RIG turn mode: (turn, text key) of the recalled turns in the slot
@@ -1593,7 +1600,7 @@ bool pfx_states_ok(const slot_t & s, uint32_t P)
 
 //------------------------------------------------------------
 //Func : slot_reset
-//a slot back to empty, its prefix states' host buffer kept (st_pfx_pos 0: nothing in it is used until the next save
+//a slot back to empty, the host buffers of its kept states kept (st_pfx_pos 0: nothing in it is used until the next save
 //writes it). Allocating it again per session cost Qwen3.5-35B-A3B about 27 ms per new session (63 MB of new pages before
 //the copy)
 //  in: s — slot
@@ -1601,11 +1608,42 @@ bool pfx_states_ok(const slot_t & s, uint32_t P)
 //------------------------------------------------------------
 void slot_reset(slot_t & s)
 {
-    std::vector<uint8_t> pfx = std::move(s.st_pfx);
-    void * pinned = s.st_pfx_pinned;
+    std::vector<uint8_t> pfx = std::move(s.st_pfx), turn = std::move(s.st_turn);
+    void * pinned = s.st_pfx_pinned, * turn_pinned = s.st_turn_pinned;
     s = slot_t();
     s.st_pfx = std::move(pfx);
     s.st_pfx_pinned = pinned;
+    s.st_turn = std::move(turn);
+    s.st_turn_pinned = turn_pinned;
+}
+
+//------------------------------------------------------------
+//Func : states_out
+//the slot's states, standing at a position for its owner, into a host buffer
+//  in: e — engine; s — slot; si — slot index; pos — where they must stand
+//  in: buf, pinned (in/out) — the buffer (sized here) and its registration
+// out: true when copied; false: the buffer is cleared
+//------------------------------------------------------------
+bool states_out(qml_engine * e, slot_t & s, int si, uint32_t pos, std::vector<uint8_t> & buf, void *& pinned)
+{
+    const uint64_t sb = qml_exec_state_bytes(e->x);
+    int32_t at = -1;
+    uint64_t owner = 0;
+    buf.resize(sb);
+    // the buffer pinned once (kept across sessions: slot_reset): the copies from the device run at the bus's speed (pageable,
+    // 63 MB of Qwen3.5-35B-A3B states took about 11 ms on RTX 4090's PCIe 3.0)
+    if (sb && e->be->kind == QML_BACKEND_CUDA && pinned != buf.data())
+    {
+        if (pinned)
+            cudaHostUnregister(pinned);
+        pinned = cudaHostRegister(buf.data(), sb, cudaHostRegisterDefault) == cudaSuccess ? buf.data() : nullptr;
+        cudaGetLastError();
+    }
+    if (sb && qml_exec_state_save(e->x, QML_CAST(uint32_t, si), buf.data(), sb, &at, &owner) == QML_OK && at == QML_CAST(int32_t, pos) &&
+        owner == s.owner)
+        return true;
+    buf.clear();
+    return false;
 }
 
 //------------------------------------------------------------
@@ -1616,28 +1654,59 @@ void slot_reset(slot_t & s)
 //------------------------------------------------------------
 bool keep_pfx_states(qml_engine * e, slot_t & s, int si, uint32_t P)
 {
-    const uint64_t sb = qml_exec_state_bytes(e->x);
-    int32_t pos = -1;
-    uint64_t owner = 0;
-    s.st_pfx.resize(sb);
-    // the buffer pinned once (kept across sessions: slot_reset): the copies from the device run at the bus's speed (pageable,
-    // 63 MB of Qwen3.5-35B-A3B states took about 11 ms on RTX 4090's PCIe 3.0)
-    if (sb && e->be->kind == QML_BACKEND_CUDA && s.st_pfx_pinned != s.st_pfx.data())
-    {
-        if (s.st_pfx_pinned)
-            cudaHostUnregister(s.st_pfx_pinned);
-        s.st_pfx_pinned = cudaHostRegister(s.st_pfx.data(), sb, cudaHostRegisterDefault) == cudaSuccess ? s.st_pfx.data() : nullptr;
-        cudaGetLastError();
-    }
-    if (!sb || qml_exec_state_save(e->x, QML_CAST(uint32_t, si), s.st_pfx.data(), sb, &pos, &owner) != QML_OK || pos != QML_CAST(int32_t, P) ||
-        owner != s.owner)
-    {
-        s.st_pfx.clear();
-        s.st_pfx_pos = 0;
+    const bool ok = states_out(e, s, si, P, s.st_pfx, s.st_pfx_pinned);
+    s.st_pfx_pos = ok ? P : 0;
+    s.st_pfx_hash = ok ? rows_hash(s.rows, P) : 0;
+    return ok;
+}
+
+//------------------------------------------------------------
+//Func : states_fixed
+//  in: e — engine
+// out: true when the model's states stand only where the last pass left them (recurrent layers; the DeepSeek-V4.1 executor,
+//      whose one place to go back to is the last prompt's end): not a sliding-window ring alone, which goes back
+//------------------------------------------------------------
+bool states_fixed(const qml_engine * e)
+{
+    return qml_exec_state_bytes(e->x) && !(e->model->hparams.n_swa && e->model->hparams.swa_ring);
+}
+
+//------------------------------------------------------------
+//Func : turn_states_ok
+//  in: s — slot; to — position wanted
+// out: true when the slot keeps states past its system prefix, at or before `to`, for its current rows
+//------------------------------------------------------------
+bool turn_states_ok(const slot_t & s, uint32_t to)
+{
+    return s.st_turn_pos > prefix_rows(s.rows) && s.st_turn_pos <= to && s.st_turn_pos <= s.rows.size() && !s.st_turn.empty() && s.images.empty() &&
+           s.st_turn_hash == rows_hash(s.rows, s.st_turn_pos);
+}
+
+//------------------------------------------------------------
+//Func : keep_turn_states
+//the slot's states stand at pos, at or before its last exchange's first row: keep a host copy
+//  in: e — engine; s — slot; si — slot index; pos
+// out: none
+//------------------------------------------------------------
+void keep_turn_states(qml_engine * e, slot_t & s, int si, uint32_t pos)
+{
+    const bool ok = states_out(e, s, si, pos, s.st_turn, s.st_turn_pinned);
+    s.st_turn_pos = ok ? pos : 0;
+    s.st_turn_hash = ok ? rows_hash(s.rows, pos) : 0;
+}
+
+//------------------------------------------------------------
+//Func : turn_states_load
+//the slot goes back to its kept turn states (the KV rows before them are still in place)
+//  in: e — engine; s — slot; si — slot index; to — position wanted, at most its KV rows
+// out: true when it stands there now (s.n_kv set), false when nothing changed
+//------------------------------------------------------------
+bool turn_states_load(qml_engine * e, slot_t & s, uint32_t si, uint32_t to)
+{
+    if (!turn_states_ok(s, std::min(to, s.n_kv)) ||
+        qml_exec_state_load(e->x, si, s.st_turn.data(), s.st_turn.size(), QML_CAST(int32_t, s.st_turn_pos), s.owner) != QML_OK)
         return false;
-    }
-    s.st_pfx_pos = P;
-    s.st_pfx_hash = rows_hash(s.rows, P);
+    s.n_kv = s.st_turn_pos;
     return true;
 }
 
@@ -2743,6 +2812,8 @@ qml_status_t conv_align(qml_engine * e, slot_t & s, req_t * q)
     if (!qml_exec_state_bytes(e->x) ||
         qml_exec_state_rewind(e->x, slot, QML_CAST(int32_t, std::min<uint32_t>(s.n_kv, R)), s.owner) == QML_OK)
         s.n_kv = std::min<uint32_t>(s.n_kv, R);                // rows from R are overwritten in place (a ring keeps its window)
+    else if (turn_states_load(e, s, slot, R))
+        ;                                                       // recurrent states kept before the last exchange
     else if (P && R >= P && pfx_states_ok(s, P) &&
              qml_exec_state_load(e->x, slot, s.st_pfx.data(), s.st_pfx.size(), QML_CAST(int32_t, P), s.owner) == QML_OK)
         s.n_kv = P;                                             // recurrent states cannot go back: from the prefix end
@@ -3049,6 +3120,7 @@ void think_align(qml_engine * e, slot_t & s, req_t * q)
         qml_persist_flush(e->per, s.owner);                     // captures planned on the old KV first
         if (qml_exec_state_bytes(e->x))
             qml_exec_state_rewind(e->x, slot, 0, s.owner);
+        s.st_turn_pos = 0;                                      // states of the other mode
         s.n_kv = 0;
         s.tail_rows = QML_CAST(uint32_t, s.rows.size());
         qml_kv_pool_set_used(e->pool, slot, 0);
@@ -3351,6 +3423,7 @@ qml_status_t turn_rows(qml_engine * e, slot_t & s, req_t * q, std::vector<qml_to
     return r;
 }
 
+const uint32_t k_turn_rows = 512;  // rows after which states are kept again for the next turn (turn_states_plan; as capture_min_delta)
 const double k_recall_ns = 2e9;    // measured prefill cost up to which rows are computed again for the place of recalled turns, and a repair is one pass
 
 //------------------------------------------------------------
@@ -3361,6 +3434,39 @@ const double k_recall_ns = 2e9;    // measured prefill cost up to which rows are
 bool row_asks(const qml_token_rec_t & r)
 {
     return (r.flags & QML_TOK_TURN_START) && r.role == QML_TURN_USER && !(r.flags & (QML_TOK_RECALLED | QML_TOK_SYSTEM_PFX));
+}
+
+//------------------------------------------------------------
+//Func : turn_states_plan
+//recurrent layers with RIG: states kept at (or a little before) the first row of this turn's question, so the next turn's
+//recalled exchanges, which go in front of this exchange (recall_first), need only the rows from there. Without them every
+//such turn computed the whole context again (H200 Qwen4-35B-A3B, 13K to 19K tokens: 0.8 s a question instead of 0.07 s)
+//and wrote it to the store again. Kept once the question is k_turn_rows or more rows past the last kept ones: where the
+//slot stands now when that is close to the question, else the turn's prefill stops there once. Only for a session
+//something can be recalled into: rows of it are in the archive, or RIG searches beyond the chat
+//  in: e — engine; s — slot, its rows with this turn's; si — slot index; q — request
+// out: none (states kept, or q->turn_stop set)
+//------------------------------------------------------------
+void turn_states_plan(qml_engine * e, slot_t & s, int si, req_t * q)
+{
+    if (!states_fixed(e) || !e->emb || e->p.rig_keep_blocks || q->ephemeral || q->raw_session || s.repair || !s.images.empty())
+        return;
+    const uint32_t P = prefix_rows(s.rows);
+    uint32_t x = QML_CAST(uint32_t, s.rows.size());
+    while (x > P && !row_asks(s.rows[x - 1]))
+        x--;
+    if (x <= P + 1 || s.n_kv >= x)
+        return;                                                // the first exchange, or no question to compute
+    x--;
+    const bool archived = s.rows[P].turn_no > 1;
+    if (!archived && e->rig.session_only && !e->rig.live_fact)
+        return;
+    if (x - std::max(turn_states_ok(s, x) ? s.st_turn_pos : 0, P) < k_turn_rows)
+        return;                                                // few rows since the last ones: a copy a turn (63 MB, 7 ms) is not worth it
+    if (x - s.n_kv >= k_turn_rows)
+        q->turn_stop = x;
+    else if (s.n_kv > P)
+        keep_turn_states(e, s, si, s.n_kv);
 }
 
 //------------------------------------------------------------
@@ -3393,9 +3499,14 @@ qml_status_t recall_first(qml_engine * e, slot_t & s, req_t * q, std::vector<qml
     {
         const uint32_t P = prefix_rows(s.rows), kv = s.repair ? s.repair_from : s.n_kv + (q->ahead ? s.ahead_done : 0);
         const bool states = qml_exec_state_bytes(e->x) != 0;
-        // states that do not go back to x: from the system part
-        const size_t from = states && !(e->model->hparams.n_swa && e->model->hparams.swa_ring) ? P : x;
-        const double ns = kv > from ? QML_CAST(double, kv - from) * rate_near(e->rate_pf, QML_CAST(uint32_t, kv - from)) : 0;
+        // states that do not go back to x: from where some were kept before it, or from the system part
+        const size_t from = !states || (e->model->hparams.n_swa && e->model->hparams.swa_ring) ? x
+                            : turn_states_ok(s, QML_CAST(uint32_t, std::min<size_t>(x, kv)))   ? s.st_turn_pos
+                                                                                               : P;
+        // rows whose KV would be computed again (none when it ends at or before x). Before the first measured prefill of a server many of
+        // them count as too long: DeepSeek-V4.1 on one B200 computed a restored session of 19,806 rows again, 19 s for its first question
+        const uint32_t again = kv > x ? QML_CAST(uint32_t, kv - std::min<size_t>(from, kv)) : 0, rate = again ? rate_near(e->rate_pf, again) : 0;
+        const bool slow = rate ? QML_CAST(double, again) * rate > k_recall_ns : again >= k_turn_rows;
         bool image = false;
         for (size_t i = x; i < n; i++)
             image |= (s.rows[i].flags & QML_TOK_IMAGE) != 0;
@@ -3404,7 +3515,7 @@ qml_status_t recall_first(qml_engine * e, slot_t & s, req_t * q, std::vector<qml
         const uint32_t W = window_of(e, q);
         const bool cut = e->p.tawt_repair_first && W && n + rows.size() + reserve_of(e, req_np(e, q->r), W) > W;
         const size_t anyway = n - std::min<size_t>(kv, n) + rows.size();
-        if (x < P || image || (ns > k_recall_ns && !cut && kv - from > anyway))
+        if (x < P || image || (slow && !cut && again > anyway))
             return QML_OK;
         if (s.ahead_done)
         {
@@ -3980,7 +4091,10 @@ bool capture_range(qml_engine * e, slot_t & s, uint32_t slot, const qml_qtf_view
         qml_qtf_digest(&v, QML_CAST(uint32_t, seg.pos0), seg.n_tokens, seg.qtf_digest);
         void * buf = nullptr;
         uint64_t bytes = 0;
-        if (qml_materialize_capture(e->mat, &s.id, slot, seg.pos0, seg.n_tokens, &v, &buf, &bytes) == QML_OK)
+        // a segment that ends where the slot keeps states before its last exchange takes those (capture_slot)
+        const uint32_t seg_end = QML_CAST(uint32_t, seg.pos0) + seg.n_tokens;
+        const bool kept = seg_end < n && seg_end == s.st_turn_pos && states_fixed(e) && turn_states_ok(s, seg_end);
+        if (qml_materialize_capture_states(e->mat, &s.id, slot, seg.pos0, seg.n_tokens, &v, kept ? s.st_turn.data() : nullptr, &buf, &bytes) == QML_OK)
         {
             if (qml_persist_capture(e->per, &seg, s.epoch, buf, bytes) == QML_OK)
             {
@@ -4053,9 +4167,10 @@ bool capture_slot(qml_engine * e, slot_t & s, uint32_t slot, uint32_t min_delta,
             while (x > 0 && !row_asks(s.rows[x - 1]))
                 x--;
             x = x ? x - 1 : 0;
-            // states that do not stand there (recurrent layers): one segment as before
+            // states that do not stand there (recurrent layers): up to the kept ones when a turn starts there, else one
+            // segment as before
             if (x && qml_exec_state_bytes(e->x) && !qml_exec_state_can(e->x, slot, QML_CAST(int32_t, x), s.owner))
-                x = 0;
+                x = states_fixed(e) && turn_states_ok(s, x) && (s.rows[s.st_turn_pos].flags & QML_TOK_TURN_START) ? s.st_turn_pos : 0;
         }
         if (x && x > std::max(ch.n_tokens, q_end))
         {
@@ -5111,6 +5226,13 @@ void grammar_on(qml_engine * e, req_t * q)
                 const int32_t k = qml_token_piece(e->tok, QML_CAST(int32_t, i), 0, buf, sizeof buf);   // control tokens: ""
                 if (k > 0)
                     e->pieces[i].assign(buf, QML_CAST(size_t, k));
+                else if (!k)
+                {
+                    // a control token: marked, read only by a grammar that names it
+                    const int32_t m = qml_token_piece(e->tok, QML_CAST(int32_t, i), 1, buf, sizeof buf);
+                    if (m > 0)
+                        e->pieces[i].assign(1, QML_GRAMMAR_TOKEN).append(buf, QML_CAST(size_t, m));
+                }
             }
         }
     }
@@ -5490,6 +5612,7 @@ int start(qml_engine * e, req_t * q)
                 keep_pfx_states(e, s, si, P);
         }
     }
+    turn_states_plan(e, s, si, q);
     for (size_t k = s.n_kv; k < s.rows.size(); k++)
         q->pending.push_back(s.rows[k].token_id);
     if (!q->own_rows)
@@ -6253,13 +6376,16 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
                 n = 1;
             if (!is_decode && q->full_attn && cut_by_budget)
                 continue;                                       // a full-attention prompt (OpenVLA-OFT) runs whole: a later pass
-            if (!is_decode && q->pfx_stop > s.n_kv)
-                n = std::min<uint32_t>(n, q->pfx_stop - s.n_kv);   // stop at the prefix end once: recurrent states are saved there, and a shared prefix is cut where its readers start
+            // stop at the prefix end once: recurrent states are saved there, and a shared prefix is cut where its readers
+            // start; then where the question starts, when states are kept there (turn_states_plan)
+            const uint32_t stop = q->pfx_stop > s.n_kv ? q->pfx_stop : q->turn_stop;
+            if (!is_decode && stop > s.n_kv)
+                n = std::min<uint32_t>(n, stop - s.n_kv);
             // a prefill cut by the budget ends on a multiple of k_prefill_align positions: where a session's prompt is cut
             // then depends on its own positions, not on how many other sessions decode in this pass, so chunked kernels
             // aligned to the same grid (qml_tensor_gdn_aligned) give the same bits under any load. Too little budget left to
             // reach the next boundary: the session waits for the next pass (unless nothing else is in this one).
-            if (!is_decode && cut_by_budget && !(q->pfx_stop > s.n_kv && s.n_kv + n == q->pfx_stop))
+            if (!is_decode && cut_by_budget && !(stop > s.n_kv && s.n_kv + n == stop))
             {
                 const uint32_t end = s.n_kv + n, aligned = end - end % k_prefill_align;
                 if (aligned > s.n_kv)
@@ -6499,6 +6625,12 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
             if (qml_exec_state_bytes(e->x))
                 keep_pfx_states(e, s, q->slot, q->pfx_stop);       // the states stand at the system prefix end now
             q->pfx_stop = 0;
+        }
+        if (q->turn_stop && s.n_kv >= q->turn_stop)
+        {
+            if (s.n_kv == q->turn_stop)
+                keep_turn_states(e, s, q->slot, q->turn_stop);
+            q->turn_stop = 0;
         }
         if (!seqs[k].want_logits)
             continue;
@@ -7248,6 +7380,7 @@ void qml_engine_params_default(qml_engine_params_t * p, const char * model_path,
     p->restore_cost = 1;
     p->restore_min_ms = 150;
     p->rig_scope = 1;                          // RIG per chat
+    p->rig_live_fact = 1;                      // the fact asked about, still in the context, goes in front of the question
     p->date_line = 1;
     p->knowledge_query = 1;                    // a follow-up that selects nothing tries the session's last question too
     p->file_inline_tokens = 4096;              // a short attached document goes into its message (kept in the KV, not in RIG)
