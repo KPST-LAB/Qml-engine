@@ -47,15 +47,16 @@ QML_API std::string acestep_forward(acestep_model * m, const float * x, const fl
 
 //------------------------------------------------------------
 //Func : acestep_condition
-//the condition rows of an instrumental piece: the official handler's text prompt (instruction, caption, metas with the
-//duration) through the text encoder and its projection, the lyric encoder on the tokens of "[Instrumental]", the timbre
+//the condition rows of a piece: the official handler's text prompt (instruction, caption, metas with the
+//duration) through the text encoder and its projection, the lyric encoder on the lyrics (none: "[Instrumental]"), the timbre
 //encoder on the silence latent; the rows in the reference's order [lyric | timbre | text]
-//  in: m; caption; seconds — the piece's length as the prompt names it; enc (out) — [rows][2048]; text_ids (out, or NULL) — the
+//  in: m; caption; lyrics — sung text with section tags ([Verse], [Chorus] ...), empty: an instrumental piece; language — of the
+//      singing ("ko", "en" ...; empty: unknown); seconds — the piece's length as the prompt names it; enc (out) — [rows][2048]; text_ids (out, or NULL) — the
 //      prompt's token ids; text_hidden (out, or NULL) — the text encoder's rows [n][1024]
 // out: empty, or what failed
 //------------------------------------------------------------
-QML_API std::string acestep_condition(acestep_model * m, const std::string & caption, uint32_t seconds, std::vector<float> & enc, std::vector<int32_t> * text_ids,
-                                      std::vector<float> * text_hidden);
+QML_API std::string acestep_condition(acestep_model * m, const std::string & caption, const std::string & lyrics, const std::string & language, uint32_t seconds,
+                                      std::vector<float> & enc, std::vector<int32_t> * text_ids, std::vector<float> * text_hidden);
 
 //------------------------------------------------------------
 //Func : acestep_null / acestep_silence

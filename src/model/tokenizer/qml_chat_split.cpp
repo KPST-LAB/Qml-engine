@@ -162,6 +162,78 @@ std::string clean_body(std::string body, uint8_t r)
     }
     return body;
 }
+
+//------------------------------------------------------------
+//Func : by_recipient_text
+//  in: t — rendered text with "<|start|>" heads
+// out: true for messages that name their recipient (Muse Glimmer: "<|start|>assistant to=user<|message|>...<|eot|>"), which
+//      share "<|start|>" and "<|message|>" with harmony but have no channels and end with <|eom|> / <|eot|>
+//------------------------------------------------------------
+bool by_recipient_text(const std::string & t)
+{
+    if (t.find("<|start|>") == std::string::npos || t.find("<|channel|>") != std::string::npos)
+        return false;
+    return t.find("<|eot|>") != std::string::npos || t.find("<|eom|>") != std::string::npos ||
+           t.find("<|start|>assistant to=") != std::string::npos;
+}
+
+//------------------------------------------------------------
+//Func : split_by_recipient
+//turns of a Muse Glimmer conversation. The assistant messages in a row are one turn: to=self (reasoning) is left out, the
+//others (to=commentary, a call to a tool, to=user) are its paragraphs. A result ("tool NAME") is a tool turn without its
+//<tool_output> wrapper; the system message (the template's own text around the instructions) is no turn, as harmony's
+//  in: t — text; fn, user
+// out: turns found
+//------------------------------------------------------------
+size_t split_by_recipient(const std::string & t, void (*fn)(void * user, uint8_t role, const char * s, size_t n), void * user)
+{
+    static const std::string start = "<|start|>", msg = "<|message|>";
+    size_t found = 0;
+    std::string answer;
+    auto put = [&](uint8_t r, const std::string & s) {
+        if (s.empty())
+            return;
+        fn(user, r, s.data(), s.size());
+        found++;
+    };
+    for (size_t s = t.find(start); s != std::string::npos;)
+    {
+        const size_t next = t.find(start, s + start.size());
+        const size_t m = t.find(msg, s);
+        if (m != std::string::npos && m < next)
+        {
+            const std::string head = trim(t.data() + s + start.size(), m - s - start.size());
+            const size_t cs = m + msg.size();
+            size_t ce = std::min(next, t.size());
+            for (const char * end : { "<|eom|>", "<|eot|>" })
+                ce = std::min(ce, t.find(end, cs));
+            std::string body = trim(t.data() + cs, ce - cs);
+            if (head.compare(0, 9, "assistant") == 0)
+            {
+                if (head != "assistant to=self" && !body.empty())
+                    answer += (answer.empty() ? "" : "\n\n") + body;
+            }
+            else
+            {
+                put(QML_TURN_ASSISTANT, answer);
+                answer.clear();
+                if (head.compare(0, 5, "tool ") == 0)
+                {
+                    const size_t nl = body.find('\n'), e = body.rfind("</tool_output>");
+                    if (body.compare(0, 12, "<tool_output") == 0 && nl != std::string::npos)
+                        body = trim(body.data() + nl, (e == std::string::npos || e < nl ? body.size() : e) - nl);
+                    fn(user, QML_TURN_TOOL, body.data(), body.size());
+                    found++;
+                }
+                else if (head == "user")
+                    put(QML_TURN_USER, body);
+            }
+        }
+        s = next;
+    }
+    put(QML_TURN_ASSISTANT, answer);
+    return found;
+}
 } // namespace
 
 //------------------------------------------------------------
@@ -171,6 +243,7 @@ std::string clean_body(std::string body, uint8_t r)
 //template opens with it. Gemma 4 ("<|turn>role ... <turn|>"): a model turn's thought channel is left out. Harmony: the template's own system message is dropped, the developer
 //message is the system turn ("# Instructions" removed), assistant messages outside the final
 //channel (analysis, commentary) are not turns.
+//Messages that name their recipient (Muse Glimmer) share harmony's markers: split_by_recipient.
 //Tool results are tool turns: a ChatML user turn made of <tool_response> blocks (one turn per block), the results that
 //continue a Gemma 4 model turn (a text that starts with them, without a turn opening; the rest of that turn follows as
 //an assistant turn).
@@ -183,6 +256,8 @@ size_t qml_chat_split_turns(const char * text, void (*fn)(void * user, uint8_t r
     const family_t * f = builtin_family(t);
     if (!f)
         return 0;
+    if (f == &k_families[3] && by_recipient_text(t))
+        return split_by_recipient(t, fn, user);
     const bool harmony = f == &k_families[3];
     const std::string open = f->open, role_end = f->role_end;
     size_t found = 0, at = 0;

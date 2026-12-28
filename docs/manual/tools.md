@@ -56,6 +56,7 @@ Python standard library.
 | `slide.py` | `create(markdown, template, format, title, html)` | A slide deck as PDF, editable PPTX, or one slide as PNG |
 | `image.py` | `create(prompt, width, height)` | A PNG from a text description by a diffusion model on the GPU |
 | `video.py` | `create(...)` | A short video with sound, made by another `qml_serve` that serves a text-to-video model |
+| `music.py` | `create(title, style, language, seconds, verse1, chorus, ...)` | A song with a singing voice or an instrumental piece (MP3), made by a `qml_serve` started with `--music-model`: `QML_MUSIC_REMOTE_URL`, `QML_MUSIC_REMOTE_KEY_FILE` |
 
 Network rules of every server that fetches (`qml_mcp_base.http_get`): https only (RSS feeds may use http); the host
 must resolve to public addresses only (no private, loopback or link-local addresses); redirects only to addresses
@@ -74,6 +75,7 @@ from the network or the server's files.
 | `slide` | The `weasyprint` package; poppler-utils (`pdftoppm`) for PNG and for the layout checks; `pandoc` for PPTX; Nanum fonts (NanumSquare, NanumGothic). Optional: Pillow (`PIL`) for the readability checks, skipped without it | none |
 | `image` | A GPU, `torch` and `diffusers`; a model folder in diffusers layout (first one used: Tongyi-MAI/Z-Image-Turbo) | `QML_IMAGE_MODEL` (model folder); `QML_IMAGE_CHARACTERS` (folder for characters, section 3; needs the `opencv-python-headless` package; unset: no characters). Remote mode instead: `QML_IMAGE_REMOTE_URL`, `QML_IMAGE_REMOTE_SECRET_FILE` (the remote server's gateway secret; that server needs `--auth gateway` and a tool policy of tenant `default` that allows `image`) |
 | `video` | Python standard library; a second `qml_serve` serving a video model (Videos API) | `QML_VIDEO_REMOTE_URL`, `QML_VIDEO_REMOTE_KEY_FILE` (one key of the video server's `--api-key-file`) |
+| `music` | Python standard library; `ffmpeg` for MP3 (without it the piece is a WAV); a `qml_serve` started with `--music-model` | `QML_MUSIC_REMOTE_URL`, `QML_MUSIC_REMOTE_KEY_FILE` (one key of the music server's `--api-key-file`) |
 
 Notes:
 

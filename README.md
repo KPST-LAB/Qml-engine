@@ -14,6 +14,7 @@ multi-tenant workloads** — LLM, VLM, VLA and generation models behind an OpenA
 
 | Date | Update |
 |---|---|
+| 2026-12-28 | **Release 0.1.7:** songs with lyrics and a singing voice (ACE-Step 1.5): `lyrics` in the music API, the music model beside a language model that writes the lyrics, songs from a chat with a player in the web UI ([generation.md](docs/manual/generation.md) section 8); stored Muse Glimmer conversations show their answers again ([release notes](CHANGELOG.md)) |
 | 2026-12-28 | **Release 0.1.6:** Mistral 5 Nano Preview 95B on one GPU (H200 185 tok/s, RTX A6000 90, RTX 4090 56-71); Qwen4-35B-A3B UD-Q2_K_XL on an RTX 3080 with 10 GB at 103-115 tok/s; faster memory (RIG) with recurrent models and PostgreSQL ([release notes](CHANGELOG.md)) |
 | 2026-12-27 | **Release 0.1.5:** long conversations with conversation memory (RIG): only the new part of the KV cache is saved after a turn. 20,000 turns, H200, Qwen3-30B-A3B: median time of a question 3.33 -> 0.074 s, the same answers, far less written to the SSD ([release notes](CHANGELOG.md)) |
 | 2026-12-27 | **Release 0.1.4:** `pip install qml-engine` and the set-up command `qml_setup`; nothing is compiled ([release notes](CHANGELOG.md)) |
@@ -199,7 +200,7 @@ with the measurements against the official implementations and samples: [`docs/m
 | MiniMax-H3 | Video with sound from text, frames or reference images | H200: 960 x 544, 5 s in 112 s |
 | Wan2.2 T2V-A14B | Video from text | 2 x RTX A6000: 832 x 480, 81 frames in 45 s (4-step LoRA) |
 | Qwen-Image-2512 | Pictures from text | H200: 1024 x 1024 in 20 s |
-| ACE-Step 1.5 | Instrumental music from text | H200: 30 s of music in 5.1 s |
+| ACE-Step 1.5 | Songs with lyrics and a singing voice, instrumental music | B200: a 3-minute song in 72-78 s; H200: 30 s of music in 5.1 s |
 
 ## 5. Security
 

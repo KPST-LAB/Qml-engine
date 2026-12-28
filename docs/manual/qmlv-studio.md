@@ -15,7 +15,7 @@ qml-engine acts as the director, and a qml-engine generation server makes the vi
 | Director: script, scenes, prompts, review of each scene | a chat server (for example Qwen4-35B-A3B on an RTX 4090) | `/v1/chat/completions` ([api.md](api.md)) |
 | Videos with sound (MiniMax-H3) | a video model server (for example one H200) | OpenAI Videos API ([generation.md](generation.md) section 3) |
 | Pictures of characters and places (Qwen-Image-2512) | the same server, `--image-model` | OpenAI Images API ([generation.md](generation.md) section 7) |
-| Music (ACE-Step 1.5) | the same server, `--music-model` | music jobs ([generation.md](generation.md) section 8) |
+| Background music and songs (ACE-Step 1.5) | the same server, or the director's own server, `--music-model` | music jobs ([generation.md](generation.md) section 8) |
 | State of the engines | both servers | `GET /v1/qml/monitor`, `GET /v1/models` |
 
 ## 2. Steps
@@ -26,6 +26,7 @@ qml-engine acts as the director, and a qml-engine generation server makes the vi
 | Script | The story settings (length, style, language) and the script, written or drafted by the director |
 | Scenes | The script split into scenes, each with a prompt the director writes |
 | Elements | Characters, places and props with fixed descriptions and reference pictures, so they look the same in every scene |
+| Music | Background music from a description, or a song: the director writes the title, the style and the lyrics, which can be edited before the song is made |
 | Videos | Each scene made as a video with sound; jobs show their stage and step and can be cancelled |
 | Review | The director checks each scene against its narration and its frames; a scene can be made again |
 | Edit and export | Scenes in order with the preview and the render queue; the finished video exported as MP4 |

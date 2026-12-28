@@ -425,7 +425,7 @@ paths:
   /v1/audio/music:
     post:
       tags: [generation]
-      summary: "a music job on a music model folder beside a video model's server (qml_serve --music-model DIR, ACE-Step 1.5: instrumental music from a caption); 404 without it"
+      summary: "a music job on a music model folder beside a video model's or a language model's server (qml_serve --music-model DIR, ACE-Step 1.5: an instrumental piece from a caption, a song with lyrics); 404 without it"
       requestBody:
         required: true
         content:
@@ -434,7 +434,9 @@ paths:
               type: object
               required: [prompt]
               properties:
-                prompt: {type: string, description: "instruments, tempo, dynamics"}
+                prompt: {type: string, description: "instruments, tempo, dynamics; for a song also the voice"}
+                lyrics: {type: string, description: "the sung text with section tags in brackets ([Verse], [Chorus], [Bridge] ...), at most 1,791 tokens; left out: an instrumental piece"}
+                vocal_language: {type: string, description: "the language of the lyrics: ko, en, ja ...; left out: unknown"}
                 model: {type: string, enum: [ace-step-1.5]}
                 seconds: {type: integer, minimum: 1, maximum: 600, default: 30}
                 seed: {type: integer, minimum: 0, description: "left out: random"}
@@ -470,6 +472,7 @@ paths:
       summary: "the WAV (audio/wav, 48 kHz stereo, 16-bit); 409 before the job is completed"
       responses:
         "200": {description: the file}
+        "206": {description: "the bytes asked for by a header Range: bytes=FIRST-LAST"}
         "409": {$ref: "#/components/responses/Error"}
         default: {$ref: "#/components/responses/Error"}
   /v1/qml/me:

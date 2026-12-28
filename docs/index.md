@@ -24,6 +24,7 @@ its own GPU kernels.
 
 | Date | Update |
 |---|---|
+| 2026-12-28 | **Release 0.1.7:** songs with lyrics and a singing voice (ACE-Step 1.5): `lyrics` in the music API, the music model beside a language model that writes the lyrics, songs from a chat with a player in the web UI ([generation.md](manual/generation.md) section 8); stored Muse Glimmer conversations show their answers again ([release notes](https://github.com/KPST-LAB/Qml-engine/blob/main/CHANGELOG.md)) |
 | 2026-12-28 | **Release 0.1.6:** Mistral 5 Nano Preview 95B on one GPU (H200 185 tok/s, RTX A6000 90, RTX 4090 56-71); Qwen4-35B-A3B UD-Q2_K_XL on an RTX 3080 with 10 GB at 103-115 tok/s; faster memory (RIG) with recurrent models and PostgreSQL ([release notes](https://github.com/KPST-LAB/Qml-engine/blob/main/CHANGELOG.md)) |
 | 2026-12-27 | **Release 0.1.5:** long conversations with conversation memory (RIG): only the new part of the KV cache is saved after a turn. 20,000 turns, H200, Qwen3-30B-A3B: median time of a question 3.33 -> 0.074 s, the same answers, far less written to the SSD ([release notes](https://github.com/KPST-LAB/Qml-engine/blob/main/CHANGELOG.md)) |
 | 2026-12-27 | **Release 0.1.4:** `pip install qml-engine` and the set-up command `qml_setup`; nothing is compiled ([release notes](https://github.com/KPST-LAB/Qml-engine/blob/main/CHANGELOG.md)) |

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 //
 // server/qml_server_music.inc — the music API (POST /v1/audio/music, GET / DELETE /v1/audio/music/{id},
-// GET /v1/audio/music/{id}/content) on a music model folder beside a video model's server (qml_serve --music-model DIR;
+// GET /v1/audio/music/{id}/content) on a music model folder beside a video model's or a language model's server (qml_serve --music-model DIR;
 // gen/qml_gen_music.h): jobs in memory in the shape of the video jobs, one worker that makes one piece at a time and never
 // while the video worker or the image worker computes (qml_server.gpu_mu). The folder is opened at the first job and stays open.
 // Included by qml_server.cpp.
@@ -24,6 +24,13 @@ std::string music_json(const mjob_t * j)
                     (j->completed_at ? std::to_string(j->completed_at) : std::string("null")) + ",\"seconds\":" + std::to_string(j->r.seconds) +
                     ",\"seed\":" + std::to_string(j->r.seed) + ",\"prompt\":";
     qml_json_escape(b, j->r.prompt.data(), j->r.prompt.size());
+    if (!j->r.lyrics.empty())
+    {
+        b += ",\"lyrics\":";
+        qml_json_escape(b, j->r.lyrics.data(), j->r.lyrics.size());
+        b += ",\"vocal_language\":";
+        qml_json_escape(b, j->r.language.data(), j->r.language.size());
+    }
     b += ",\"error\":";
     if (j->status == "failed")
     {
@@ -85,6 +92,22 @@ void music_create(qml_server * s, evhttp_request * req, const qml_principal_t & 
         bad = "model: ace-step-1.5";
     if (bad.empty() && rf && (rf->kind != qml_json_t::STR || rf->str != "wav"))
         bad = "response_format: wav";
+    // a song: the lyrics (section tags in brackets) and the language they are sung in, by the names of the model's own API
+    const qml_json_t * ly = jr.get("lyrics"), * vl = jr.get("vocal_language");
+    if (bad.empty() && ly && ly->kind != qml_json_t::NUL)
+    {
+        if (ly->kind != qml_json_t::STR)
+            bad = "lyrics: a text";
+        else
+            r.lyrics = ly->str;
+    }
+    if (bad.empty() && vl && vl->kind != qml_json_t::NUL)
+    {
+        if (vl->kind != qml_json_t::STR || vl->str.size() > 8 || vl->str.find_first_not_of("abcdefghijklmnopqrstuvwxyz") != std::string::npos)
+            bad = "vocal_language: a language code such as ko, en, ja";
+        else
+            r.language = vl->str;
+    }
     double v = 0;
     if (bad.empty() && num("seconds", 1, max_s, &v))
         r.seconds = QML_CAST(uint32_t, v);
@@ -150,7 +173,7 @@ void music_worker(qml_server * s)
             t0 = std::chrono::steady_clock::now();
             if (!s->music)
             {
-                why = music_open(s->p.music_dir, 0, &s->music);
+                why = music_open(s->p.music_dir, s->p.music_device, &s->music);
                 open_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 if (why.empty())
                     qml_log(QML_LOG_INFO, "music", "%s opened in %.1f s", s->p.music_dir, open_s);
@@ -250,6 +273,26 @@ void handle_music(qml_server * s, evhttp_request * req, const qml_principal_t & 
             const std::string st = j->status;
             g.unlock();
             return send_error(req, 409, "music " + id + " is " + st + ", not completed", "invalid_request_error");
+        }
+        const char * rg = evhttp_find_header(evhttp_request_get_input_headers(req), "Range");
+        unsigned long long lo = 0, hi = 0;
+        int end = 0;
+        const size_t n = j->wav.size();
+        if (rg && sscanf(rg, "bytes=%llu-%llu%n", &lo, &hi, &end) == 2 && !rg[end] && lo <= hi && lo < n)
+        {
+            // one part "bytes=FIRST-LAST" (a line that loses long replies reads the piece in parts); other forms get the whole file
+            hi = std::min<unsigned long long>(hi, n - 1);
+            const std::string part = j->wav.substr(lo, hi - lo + 1);
+            g.unlock();
+            const std::string cr = "bytes " + std::to_string(lo) + "-" + std::to_string(hi) + "/" + std::to_string(n);
+            evkeyvalq * out = evhttp_request_get_output_headers(req);
+            evhttp_add_header(out, "Content-Type", "audio/wav");
+            evhttp_add_header(out, "Content-Range", cr.c_str());
+            evbuffer * eb = evbuffer_new();
+            evbuffer_add(eb, part.data(), part.size());
+            evhttp_send_reply(req, 206, "Partial Content", eb);
+            evbuffer_free(eb);
+            return;
         }
         const std::string wav = j->wav;
         g.unlock();

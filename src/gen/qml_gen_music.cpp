@@ -8,6 +8,8 @@
 #include "gen/qml_gen_audio.h"
 #include "qml/qml_platform.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -99,6 +101,8 @@ void music_close(music_model * m)
 std::string music_open(const std::string & dir, int device, music_model ** out)
 {
     *out = nullptr;
+    if (int seen = 0; cudaGetDeviceCount(&seen) != cudaSuccess || device >= seen)
+        device = 0;
     std::string dit;
     for (const char * n : { "acestep-v15-base", "acestep-v15-turbo" })
         if (dit.empty() && std::ifstream(dir + "/" + n + "/config.json").good())
@@ -135,7 +139,7 @@ std::string music_generate(music_model * m, const music_req_t & r, std::string &
     const uint32_t T = r.seconds * k_rate;
     auto t0 = std::chrono::steady_clock::now();
     std::vector<float> enc;
-    std::string why = acestep_condition(m->dit, r.prompt, r.seconds, enc, nullptr, nullptr);
+    std::string why = acestep_condition(m->dit, r.prompt, r.lyrics, r.language, r.seconds, enc, nullptr, nullptr);
     if (!why.empty())
         return "condition: " + why;
     const uint32_t ne = QML_CAST(uint32_t, enc.size() / k_dim);

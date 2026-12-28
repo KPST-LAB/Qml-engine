@@ -858,7 +858,7 @@ Tool server configuration and tool policies: [tools.md](tools.md).
 |---|---|---|
 | `--n-predict N` | `0` | tokens per answer when the request names none; `0` or `-1` = until the end of the turn |
 | `--system TEXT` | none | system text of sessions whose requests bring none (up to 1023 bytes) |
-| `--image-model DIR`, `--music-model DIR` | none | on a video model's server: picture and music models beside it ([generation.md](generation.md)) |
+| `--image-model DIR`, `--music-model DIR` | none | on a video model's server: picture and music models beside it; the music model also beside a language model ([generation.md](generation.md)) |
 | `--date-line on\|off` | `on` | today's date in the system text of models whose template has none |
 | `--mtp-tokens N` | `0` | tokens the model's own multi-token prediction layer proposes per decode step (`0` or `1`; `1` works for Qwen4, and for Mistral 5 Flash with `--gpus 2`; `5`: DeepSeek-V4.1 DSpark drafts with `--expert-store` and `--gpus 2`, see [multi-gpu.md](multi-gpu.md) 4; `2` .. `15` with `--draft-model`) |
 | `--draft-model FILE` | none | a separate drafter GGUF beside the model (DFlash-2, arch `dflash`: Muse Glimmer 1.5's `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`); with `--mtp-tokens N` a temperature-0 request checks the drafter's N tokens in one step; with `--batch-invariant on` up to 4 such requests at once share a step of 16 rows, with more the engine decodes without the drafter. One GPU, no `--expert-store`. With `--batch-invariant on` (default) the tokens are those of decoding without the drafter; with `off` another token may be picked where two logits are nearly equal |

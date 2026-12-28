@@ -136,9 +136,11 @@ typedef struct
     // request; "" = none
     char     image_dir[512];
     // qml_serve --music-model DIR: a music model folder (ACE-Step 1.5: acestep-v15-base/,
-    // Qwen3-Embedding-0.6B/, vae/; gen/qml_gen_music.h) beside a video model's server: the music API (QML_API_QML_MUSIC),
-    // jobs like the videos'; the folder opened at the first job; "" = none
+    // Qwen3-Embedding-0.6B/, vae/; gen/qml_gen_music.h) beside a video model's or a language model's server: the music API
+    // (QML_API_QML_MUSIC), jobs like the videos'; the folder opened at the first job, beside a language model before the port
+    // opens; "" = none
     char     music_dir[512];
+    int32_t  music_device;                                // its visible GPU; GPU 0 when there are not as many
 } qml_server_params_t;
 
 QML_PACK_END

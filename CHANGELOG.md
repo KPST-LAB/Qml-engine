@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.7 — Songs with lyrics, stored Muse Glimmer conversations
+
+`pip install -U qml-engine`; stored conversations are used as they are.
+
+**New**
+
+- **Songs with lyrics** (ACE-Step 1.5): `lyrics` and `vocal_language` in `POST /v1/audio/music`. Without lyrics the piece is
+  instrumental, as before. A 3-minute song takes 72-78 s on one B200.
+- `--music-model` also beside a language model: one server writes the lyrics and sings them.
+- **Songs from a chat:** the tool server `tools/mcp/music.py`; the web UI plays sound files under the answer.
+- `GET /v1/audio/music/{id}/content` answers `Range` requests (206).
+
+**Fixed**
+
+- Muse Glimmer: `GET /v1/qml/sessions/{id}/messages` and exports give the answers, tool calls and tool results of stored
+  conversations.
+
 ## 0.1.6 — Mistral 5 Nano on one GPU, faster large models on small GPUs
 
 `pip install -U qml-engine`; stored conversations are used as they are.

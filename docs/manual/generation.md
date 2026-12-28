@@ -19,7 +19,7 @@ API paths: [api.md](api.md). Several GPUs: [multi-gpu.md](multi-gpu.md).
 | MiniMax-H3 (the diffusers release) | Video with sound: from text, from a first and / or last frame, or from reference images | `qml_serve --model DIR` (video model server) |
 | Wan2.2 T2V-A14B | Video from text (no sound) | `qml_serve --model DIR` (video model server) |
 | Qwen-Image, Qwen-Image-2512 (the diffusers release) | Pictures from text | `--image-model DIR` on a video model server (section 7) |
-| ACE-Step 1.5 base (or turbo) | Instrumental music from text, 48 kHz stereo | `--music-model DIR` on a video model server (section 8) |
+| ACE-Step 1.5 base (or turbo) | Music from text, songs with lyrics, 48 kHz stereo | `--music-model DIR` on a video or language model server (section 8) |
 | SenseNova U1.5 | Pictures, made on the model's own generation layers | `qml_serve --model HF_DIR --image-gen on` (chat server with the tool `image__create`) |
 
 Not supported: SenseNova U1 image generation (its per-token head is not implemented), video edits, extensions,
@@ -299,26 +299,56 @@ qml_serve --model /data/models/MiniMax-H3 --music-model /data/models/ace-step --
 
 - The folder holds `acestep-v15-base/` (or `acestep-v15-turbo/`), `Qwen3-Embedding-0.6B/` and `vae/` as the release names them.
   It is opened at the first job (about 3 s, 5 GB of GPU memory) and stays open.
-- Instrumental music from a caption (the release's text2music without its language-model planner; no lyrics).
+- `--model` may also be a language model: one server writes the lyrics and sings them. The music model is then opened before the
+  port opens, on the first GPU the language model's layers leave free (GPU 0 when there is none).
+- An instrumental piece from a caption, or a song with `lyrics` (the release's text2music without its language-model planner).
 - Jobs of the same form as the videos':
 
 | Method and path | Answer |
 |---|---|
 | `POST /v1/audio/music` | Creates a job: the Music object with `status: queued` |
 | `GET /v1/audio/music/{id}` | The Music object: `id` (`music_` + 32 hex digits), `object: "music"`, `model`, `status`, `progress`, `created_at`, `completed_at`, `seconds`, `seed`, `prompt`, `error` |
-| `GET /v1/audio/music/{id}/content` | The WAV (`audio/wav`, 48 kHz stereo, 16-bit). 409 before it is completed |
+| `GET /v1/audio/music/{id}/content` | The WAV (`audio/wav`, 48 kHz stereo, 16-bit). 409 before it is completed. With `Range: bytes=FIRST-LAST` only that part (206) |
 | `DELETE /v1/audio/music/{id}` | `{id, object: "music.deleted", deleted: true}`; a job being made stops at its next step |
 
 | Field | Value |
 |---|---|
-| `prompt` | Text, required: instruments, tempo, dynamics |
+| `prompt` | Text, required: instruments, tempo, dynamics; for a song also the voice |
+| `lyrics` | The sung text, with section tags in brackets (`[Verse 1]`, `[Chorus]`, `[Bridge]` ...); at most 1,791 tokens. Left out: an instrumental piece |
+| `vocal_language` | The language of the lyrics: `ko`, `en`, `ja` ... Left out: unknown |
 | `model` | `ace-step-1.5` (may be left out) |
 | `seconds` | 1 to 600, default 30 |
 | `seed` | Left out: random |
 | `num_inference_steps` | 1 to 200, default 50 |
 | `response_format` | `wav` only |
 
-- H200: 30 s of music at 50 steps about 5 s, 60 s about 12 s. Pieces longer than about 2 minutes were not timed.
+- H200: 30 s of music at 50 steps about 5 s, 60 s about 12 s. B200: a song of 180 s in 72-78 s.
+
+### 8.1 A song by the API
+
+```bash
+curl -s http://localhost:8080/v1/audio/music -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d '{
+  "prompt": "warm Korean ballad, clear female voice, piano and strings, 80 BPM",
+  "vocal_language": "ko", "seconds": 60,
+  "lyrics": "[Verse 1]\n하얀 눈이 내리는 거리에\n너의 손을 잡고 걸었지\n\n[Chorus]\n첫눈 오는 날 너에게\n내 마음을 전할게"}'
+curl -s http://localhost:8080/v1/audio/music/$ID -H "Authorization: Bearer $KEY"          # until "status": "completed"
+curl -s http://localhost:8080/v1/audio/music/$ID/content -H "Authorization: Bearer $KEY" -o song.wav
+```
+
+`$ID` is the `id` of the first answer. Write the prompt in English and the lyrics in the language they are sung in.
+
+### 8.2 Songs from a chat
+
+The tool server `tools/mcp/music.py` lets a chat model write the lyrics and order the song; the answer carries the MP3, and the
+web UI shows a player under it. The chat server and the music server may be one server or two on different machines:
+
+```json
+{"servers": [{"name": "music", "command": ["python3", "tools/mcp/music.py"], "timeout_s": 900,
+  "env": {"QML_MUSIC_REMOTE_URL": "http://MUSIC_SERVER:8080", "QML_MUSIC_REMOTE_KEY_FILE": "/path/to/music.key"}}]}
+```
+
+Start the chat server with `--mcp-config` on this file and allow the tool `music` in the tenant's tool policy
+([tools.md](tools.md)). QMLV-STUDIO uses the same API ([qmlv-studio.md](qmlv-studio.md)).
 
 ## 9. Measurements and samples
 
@@ -330,11 +360,11 @@ with the model's official implementation on the same inputs before the whole pip
 | MiniMax-H3 (video with sound from text, from a first / last frame, or from reference images) | 960 x 544, 5 s at 24 fps, 50 steps | transformer call: relative error 1.0% | H200: 112 s (1344 x 768: 320 s; up to 1344 x 768 at 10 s). 2 x RTX A6000: 353 s, 62 s with the 8-step LoRA |
 | Wan2.2 T2V-A14B (video from text) | 832 x 480, 81 frames | | 2 x RTX A6000: 1,258 s at 40 steps, 45 s with the 4-step LoRA |
 | Qwen-Image-2512 (picture from text) | 1024 x 1024, 50 steps | transformer call 0.4%; the picture from the same noise: PSNR 30.8 dB | H200: 20 s (sampling 19.5 s; official pipeline 17.7 s) |
-| ACE-Step 1.5 base (instrumental music from text) | 30 s, 48 kHz stereo, 50 steps | transformer call 1.0%; latent after the first step 0.2% | H200: 5.1 s (official 3.2 s) |
+| ACE-Step 1.5 base (songs with lyrics, instrumental music) | 30 s, 48 kHz stereo, 50 steps | transformer call 1.0%; latent after the first step 0.2% (instrumental) | H200: 5.1 s (official 3.2 s). B200: a song of 180 s in 72-78 s |
 
 Tested on one H200 with the three models open together (101 GB of GPU memory idle, 111 GB at most during a
 1344 x 768 video of 10 s): 27 API checks (keys, model list and limits, pictures, music jobs, video stage and cancel) and the
-engine's unit tests passed. Not there yet: picture editing, songs with lyrics.
+engine's unit tests passed. Not there yet: picture editing.
 
 Samples made by the engine on H200 (MiniMax-H3 video frames; Qwen-Image-2512 pictures):
 

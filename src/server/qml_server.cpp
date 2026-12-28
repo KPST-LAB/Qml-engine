@@ -3413,6 +3413,18 @@ qml_status_t qml_server_create(qml_engine_t * e, const qml_server_params_t * p, 
         if (s->p.music_dir[0])
             s->mj_th = std::thread(music_worker, s);
     }
+    else if (s->p.music_dir[0])
+    {
+        // beside a language model: opened now, so a GPU without room for it is known before the port opens
+        const std::string why = music_open(s->p.music_dir, s->p.music_device, &s->music);
+        if (!why.empty())
+        {
+            delete s;
+            return qml_error_set(QML_ERR_MAKE(QML_MOD_SERVER, QML_E_INVALID_ARG), "music model %s on GPU %d: %s", p->music_dir, p->music_device, why.c_str());
+        }
+        qml_log(QML_LOG_INFO, "music", "%s opened on GPU %d", s->p.music_dir, s->p.music_device);
+        s->mj_th = std::thread(music_worker, s);
+    }
     mon_start(s);
     if (!s->p.n_io_threads)
         s->p.n_io_threads = 1;

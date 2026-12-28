@@ -171,7 +171,7 @@ const opt_t k_opts[] = {
     {"--share-scope", "none|tenant|global", "none", OPER, "shared KV prefix (system text, with the first message's leading images or video) of tenants without a stored policy: sessions of the same tenant, or of any tenant (the tenant policy's share_scope)", "none"},
     {"--train-expert-dir", "DIR", "none", OPER, "work records for training data (sensing, actions, judgments; docs/manual/storage.md): their folder; none = off", "te"},
     {"--image-model", "DIR", "none", OPER, "a video model's server: an image model folder (Qwen-Image) beside it, POST /v1/images/generations; opened at the first request", "image"},
-    {"--music-model", "DIR", "none", OPER, "a video model's server: a music model folder (ACE-Step 1.5: acestep-v15-base, Qwen3-Embedding-0.6B, vae) beside it, POST /v1/audio/music (jobs); opened at the first job", "music"},
+    {"--music-model", "DIR", "none", OPER, "a music model folder (ACE-Step 1.5: acestep-v15-base, Qwen3-Embedding-0.6B, vae) beside a video model or a language model, POST /v1/audio/music (jobs); beside a language model on the first GPU its layers leave free", "music"},
     {"--vla", "DIR", "none", EXPER, "a VLA policy of its own next to the model: a lerobot SmolVLA checkpoint with tokenizer.qmlt", "vla"},
     {"--vision", "F", "none", OPER, "the model's vision file (mmproj GGUF; Qwen3.5, Qwen3-VL, Gemma 3), or the model folder of Mistral 5: image_url images go to the model as images, not as attachments with OCR", "mmproj.gguf"},
     {"--video-fps", "N", "2", OPER, "with --vision on a Qwen3-VL vision file: frames taken per second of a video_url video (evenly spaced over the video, at least 4; a decimal in 0.1..30)", "1"},
@@ -545,8 +545,8 @@ int main(int argc, char ** argv)
         return refuse("--interface db: a video model has the HTTP interface only");
     if (!image_dir.empty() && !video_model_dir(model))
         return refuse("--image-model: with a video model folder as --model");
-    if (!music_dir.empty() && !video_model_dir(model))
-        return refuse("--music-model: with a video model folder as --model");
+    if (!music_dir.empty() && !video_model_dir(model) && (!by_rest || backend != "cuda"))
+        return refuse("--music-model: with the HTTP interface and --backend cuda");
     if (expert_store.empty() != engram.empty())
         return refuse("--expert-store and --engram go together (DeepSeek-V4.1)");
     if (!expert_store.empty() && expert_host)
@@ -842,6 +842,12 @@ int main(int argc, char ** argv)
     }
     snprintf(sp.jwt_issuer, sizeof sp.jwt_issuer, "%s", jwt_iss.c_str());
     snprintf(sp.jwt_audience, sizeof sp.jwt_audience, "%s", jwt_aud.c_str());
+    if (music_dir.size() >= sizeof sp.music_dir)
+        return refuse("--music-model: the path is too long");
+    if (!music_dir.empty() && !std::ifstream(music_dir + "/vae/config.json").good())
+        return refuse("--music-model: no vae/config.json in the folder");
+    snprintf(sp.music_dir, sizeof sp.music_dir, "%s", music_dir.c_str());
+    sp.music_device = video_model_dir(model) ? 0 : gpus;      // beside a language model: the first GPU its layers leave free
     if (video_model_dir(model))
     {
         // a video model folder (Wan2.2 T2V-A14B's experts, MiniMax-H3): the server runs it for OpenAI's Videos API and no language
@@ -854,11 +860,6 @@ int main(int argc, char ** argv)
         if (!image_dir.empty() && !std::ifstream(image_dir + "/model_index.json").good())
             return refuse("--image-model: no model_index.json in the folder");
         snprintf(sp.image_dir, sizeof sp.image_dir, "%s", image_dir.c_str());
-        if (music_dir.size() >= sizeof sp.music_dir)
-            return refuse("--music-model: the path is too long");
-        if (!music_dir.empty() && !std::ifstream(music_dir + "/vae/config.json").good())
-            return refuse("--music-model: no vae/config.json in the folder");
-        snprintf(sp.music_dir, sizeof sp.music_dir, "%s", music_dir.c_str());
         qml_server_t * vs = nullptr;
         const qml_status_t vr = qml_server_create(nullptr, &sp, &vs);
         if (vr != QML_OK)

@@ -178,7 +178,7 @@ print(len(e.data[0].embedding))
 |---|---|---|
 | Video | OpenAI Videos API on a server started with a video model folder: `POST /v1/videos` (job), `GET /v1/videos`, `GET /v1/videos/{id}` (poll `status`), `GET /v1/videos/{id}/content` (MP4), `DELETE /v1/videos/{id}` | [generation.md](generation.md) |
 | Picture (image model folder) | `POST /v1/images/generations` on a video server started with `--image-model` (Qwen-Image): OpenAI's Images API form, PNG as `b64_json` | [generation.md](generation.md) section 7 |
-| Music | `POST /v1/audio/music` (job), `GET /v1/audio/music/{id}`, `GET .../content` (WAV), `DELETE` on a video server started with `--music-model` (ACE-Step 1.5) | [generation.md](generation.md) section 8 |
+| Music | `POST /v1/audio/music` (job), `GET /v1/audio/music/{id}`, `GET .../content` (WAV), `DELETE` on a video or language model server started with `--music-model` (ACE-Step 1.5; `lyrics` for a song) | [generation.md](generation.md) section 8 |
 | Image | The server tool `image__create` (tool server of `--mcp-config`), called in a chat or directly by `POST /v1/qml/tools/image__create/call` | [generation.md](generation.md), [tools.md](tools.md) |
 
 A video server answers only `/health`, `/v1/models`, the documentation, `/v1/videos` and, with their model folders,

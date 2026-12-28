@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Korea Platform Service Technology Co., Inc.
 //
 // gen/qml_gen_music.h — a text-to-music model folder on one GPU: ACE-Step 1.5 (the transformer and its condition side
-// gen/qml_gen_acestep, the AutoencoderOobleck decoder gen/qml_gen_audio kind oobleck), an instrumental piece from a
-// caption as the official handler's text2music without the language-model planner: Euler steps of the flow from noise, the
+// gen/qml_gen_acestep, the AutoencoderOobleck decoder gen/qml_gen_audio kind oobleck), a piece from a
+// caption and, for a song, lyrics as the official handler's text2music without the language-model planner: Euler steps of the flow from noise, the
 // conditional and the null-condition pass of each step joined by APG guidance, the latent decoded to 48 kHz stereo, the peak
 // set to -1 dB, a WAV file of 16-bit samples. Internal to the engine.
 #ifndef QML_GEN_MUSIC_H
@@ -25,6 +25,8 @@ struct music_model;   // opaque
 struct music_req_t
 {
     std::string   prompt;                 // the caption: instruments, tempo, dynamics
+    std::string   lyrics;                 // the sung text with section tags ([Verse], [Chorus] ...); empty: instrumental
+    std::string   language;               // of the singing: "ko", "en" ...; empty: unknown
     uint32_t      seconds = 30;           // 1 .. music_limits
     uint32_t      steps = 50;
     float         guidance = 7.0f;        // 1 or less: the conditional pass alone
@@ -35,7 +37,7 @@ struct music_req_t
 //------------------------------------------------------------
 //Func : music_open
 //  in: dir — a folder holding acestep-v15-base/ (or acestep-v15-turbo/), Qwen3-Embedding-0.6B/ (with tokenizer.json) and vae/;
-//      device; out (out)
+//      device (0 when fewer GPUs are visible); out (out)
 // out: empty, or what failed
 //------------------------------------------------------------
 QML_API std::string music_open(const std::string & dir, int device, music_model ** out);

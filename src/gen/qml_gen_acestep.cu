@@ -310,7 +310,7 @@ struct enc_layer_t
     bf16 * qkv = nullptr, * o = nullptr, * qn = nullptr, * kn = nullptr, * gu = nullptr, * dn = nullptr, * n1 = nullptr, * n2 = nullptr;
 };
 constexpr uint32_t k_te_layers = 28, k_te_dim = 1024, k_te_ffn = 3072, k_te_vocab = 151669, k_ly_layers = 8, k_tb_layers = 4, k_tb_frames = 750;
-constexpr uint32_t k_text_max = 256, k_silence = 15000;
+constexpr uint32_t k_text_max = 256, k_lyric_max = k_enc_max - k_text_max - 1, k_silence = 15000;
 constexpr int32_t  k_eot = 151643;                       // <|endoftext|>
 } // namespace
 
@@ -1046,11 +1046,11 @@ const float * acestep_silence(const acestep_model * m)
 
 //------------------------------------------------------------
 //Func : acestep_condition
-//  in: m; caption; seconds; enc (out); text_ids (out, or NULL); text_hidden (out, or NULL)
+//  in: m; caption; lyrics (or empty); language (or empty); seconds; enc (out); text_ids (out, or NULL); text_hidden (out, or NULL)
 // out: empty, or what failed
 //------------------------------------------------------------
-std::string acestep_condition(acestep_model * m, const std::string & caption, uint32_t seconds, std::vector<float> & enc, std::vector<int32_t> * text_ids,
-                              std::vector<float> * text_hidden)
+std::string acestep_condition(acestep_model * m, const std::string & caption, const std::string & lyrics, const std::string & language, uint32_t seconds,
+                              std::vector<float> & enc, std::vector<int32_t> * text_ids, std::vector<float> * text_hidden)
 {
     if (!m || !m->tok)
         return "the model was opened without its text encoder";
@@ -1073,9 +1073,11 @@ std::string acestep_condition(acestep_model * m, const std::string & caption, ui
     ti.push_back(k_eot);
     if (ti.size() > k_text_max)
         ti.resize(k_text_max);
-    if (!tokens(m, "# Languages\nunknown\n\n# Lyric\n[Instrumental]", li))
+    if (!tokens(m, "# Languages\n" + (language.empty() ? std::string("unknown") : language) + "\n\n# Lyric\n" + (lyrics.empty() ? std::string("[Instrumental]") : lyrics), li))
         return "tokenizer";
     li.push_back(k_eot), li.push_back(k_eot);
+    if (li.size() > k_lyric_max)
+        return "lyrics of " + std::to_string(li.size()) + " tokens, at most " + std::to_string(k_lyric_max);
     const uint32_t nt = QML_CAST(uint32_t, ti.size()), nl = QML_CAST(uint32_t, li.size());
     if (text_ids)
         *text_ids = ti;

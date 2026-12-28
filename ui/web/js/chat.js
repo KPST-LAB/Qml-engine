@@ -351,6 +351,14 @@ export async function chatView(engineId, sessionId, agent = '') {
     picUrl(o.id).then(u => { if (u) img.src = u; else row.remove(); });
     return row;
   }
+  // in: o — a made file. out: a player in a line of its own for a sound file, or null
+  function outSound(o) {
+    if (!o.mime || !o.mime.startsWith('audio/')) return null;
+    const au = h('audio', { class: 'outsound', controls: '' });
+    const row = h('div', { class: 'outpicrow' }, au);
+    picUrl(o.id).then(u => { if (u) au.src = u; else row.remove(); });
+    return row;
+  }
   // in: a made picture. out: none; asks the model for the same scene (or character) from another starting noise
   function redraw(o) {
     if (c.busy) return;
@@ -359,7 +367,7 @@ export async function chatView(engineId, sessionId, agent = '') {
     send();
   }
   function outCard(o) {
-    return h('div', { class: 'outcard' }, outPic(o), h('span', { class: 'ic' }, icon(fileIcon(o.name, o.mime), 20)),
+    return h('div', { class: 'outcard' }, outPic(o), outSound(o), h('span', { class: 'ic' }, icon(fileIcon(o.name, o.mime), 20)),
       h('div', { class: 'grow' }, h('div', { class: 'tt ell', style: 'font-weight:700' }, o.name || o.id),
         h('div', { class: 'muted small' }, t('만든 파일 · {0} · 내 자료에 보관됨', o.bytes != null ? fmtBytes(o.bytes) : o.size || ''))),
       h('button', { class: 'btn p s', onclick: () => fetchFile(c.engine, o.id, o.name, true).catch(e => toast(e.message, true)) }, t('열기')),

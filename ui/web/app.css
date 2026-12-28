@@ -161,6 +161,7 @@ button.filechip:hover{border-color:var(--b2);background:var(--soft2)}
 .think{border-left:2px solid var(--b2);padding:2px 0 2px 12px;color:var(--t3);font-size:13px;white-space:pre-wrap}
 .outcard{display:flex;align-items:center;gap:12px;padding:12px;border:1px solid var(--b1);border-radius:var(--r2);flex-wrap:wrap;box-shadow:var(--sh1)}
 .outcard .outpicrow{flex:0 0 100%;min-width:0}
+.outcard .outsound{display:block;width:100%;max-width:512px}
 .outcard .outpic{display:block;width:100%;max-width:512px;border-radius:6px;cursor:zoom-in;background:var(--soft)}
 .outcard .ic{width:36px;height:36px;border-radius:var(--r);background:var(--soft);border:1px solid var(--b3);color:var(--t2);display:flex;align-items:center;justify-content:center;flex-shrink:0}
 .gate{border:1px solid #f1e0b8;background:#fffcf4;border-radius:var(--r2);padding:14px;display:flex;flex-direction:column;gap:10px}
