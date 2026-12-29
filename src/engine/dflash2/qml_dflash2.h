@@ -91,11 +91,12 @@ int dflash2_inject(dflash2 * d, uint32_t slot, int32_t pos0, uint32_t T, const f
 //of the target's draw at that position (qml_tensor_sample: seed, position, token id), so the two agree more often than with
 //the drafter's likeliest token; the target's own draw decides either way
 //  in: d; S (1 .. 4); slot, anchor, pos — [S]; sampling — [S] the requests' (temperature, top_p, seed read); n (<= B - 1,
-//      S n <= B); out (out) — [S] places of n token ids; err (out)
+//      S n <= B); out (out) — [S] places of n token ids; err (out); conf (out, or NULL) — [S] places of n shares of the
+//      chosen candidate in the softmax of its position's candidates
 // out: 0, or -1
 //------------------------------------------------------------
 int dflash2_draft(dflash2 * d, uint32_t S, const uint32_t * slot, const int32_t * anchor, const int32_t * pos, const qml_sampling_params_t * const * sampling, uint32_t n,
-                  int32_t * const * out, std::string & err);
+                  int32_t * const * out, std::string & err, float * const * conf = nullptr);
 
 //------------------------------------------------------------
 //Func : dflash2_argmax

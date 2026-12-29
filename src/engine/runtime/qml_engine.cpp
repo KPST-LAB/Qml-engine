@@ -42,6 +42,7 @@
 #include "qml/qml_tenant.h"
 #include "qml/qml_telemetry.h"
 #include "engine/runtime/qml_cost.h"
+#include "engine/runtime/qml_draft_lookup.h"
 #include "model/backend/qml_backend.h"
 #include "engine/exec/qml_exec.h"
 #include "rig/qml_embed.h"
@@ -252,6 +253,7 @@ struct req_t
     int32_t                      mtp_draft = -1; // MTP: the token the MTP layer proposed for the next step (-1: none)
     uint32_t                     mtp_n = 0, mtp_ok = 0;   // MTP: proposals compared with the drawn token, those equal
     std::vector<int32_t>         mtp_drafts;     // MTP with --mtp-tokens above 1: the N tokens proposed for the next step (empty: none)
+    draft_lookup_t               lookup;         // --draft-lookup: the conversation's tokens and where they stood (made at the first decode step)
     bool                         cost_done = false; // cost: the request is in its session's record (cost_add)
     qml_identity_t               cost_id {};     // cost: a forked answer's request (its session takes the answer's usage)
     uint32_t                     own_rows = 0;   // rows its prefill computes in all its passes (qml_batch_seq_t.own_rows); a first turn that
@@ -477,6 +479,7 @@ int64_t sys_clock(void *)
 //Written by the engine thread, read by the commit thread
 //------------------------------------------------------------
 const int k_rate_b0 = 6;             // first length: 2^6 = 64 tokens
+const uint32_t k_lookup_tokens = 15;  // --draft-lookup: proposals of a step at most (with the token 16 rows, what the several-row matvec takes)
 const uint32_t k_kv_pad = 256;       // the executor's attended length multiple: a slot maps up to n_kv rounded up to it
 const int k_rate_nb = 12;            // 64 .. 131,072+
 struct rate_tab_t
@@ -714,6 +717,7 @@ struct qml_engine
     std::vector<slot_t>  slots;
     host_buf_t           logits;
     work_pool_t *        samplers = nullptr;           // sampling of a pass of many sequences
+    lookup_times_t       lookup_times;                 // --draft-lookup: a decode step without proposals, by its sequences
     bool                 gpu_sample = false;           // decode steps choose their tokens on the GPU (QML_DEC_GPU_SAMPLE)
     std::thread          th;
     int64_t (*clock_fn)(void *) = sys_clock;
@@ -6321,6 +6325,30 @@ bool gpu_draw_allowed(const qml_engine * e, const req_t * q)
 }
 
 //------------------------------------------------------------
+//Func : lookup_drafts
+//--draft-lookup: the proposals of a request's next decode step, from its conversation's tokens (the slot's token log, then
+//the answer so far; read again when the log changed under the answer)
+//  in: e; q; s — its slot; last — the token the step feeds; out (out) — [n] proposals, -1 past them; n
+// out: none
+//------------------------------------------------------------
+void lookup_drafts(const qml_engine * e, req_t * q, const slot_t & s, int32_t last, int32_t * out, uint32_t n)
+{
+    draft_lookup_t & l = q->lookup;
+    if (l.at.empty() || l.n_log != s.rows.size() || l.n_gen > q->gen_rows.size())
+    {
+        l.clear(s.rows.size());
+        for (const qml_token_rec_t & r : s.rows)
+            l.add(r.token_id);
+        l.n_log = s.rows.size();
+    }
+    for (; l.n_gen < q->gen_rows.size(); l.n_gen++)
+        l.add(q->gen_rows[l.n_gen].token_id);
+    std::fill(out, out + n, -1);
+    if (!l.tok.empty() && l.tok.back() == last)
+        l.find(out, n, [e](int32_t t) { return t < 0 || QML_CAST(uint32_t, t) >= e->n_vocab || is_eog(e, t); });
+}
+
+//------------------------------------------------------------
 //Func : step
 //one continuous-batching forward pass over the running requests
 //  in: e — engine; running — requests on the engine thread
@@ -6500,7 +6528,41 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
                 bool all = true;
                 for (size_t k = 0; k < seqs.size() && all; k++)
                     all = seqs[k].n_tokens == 1 && !seqs[k].is_prefill && seqs[k].want_logits == 1;
-                if (all)
+                // --draft-lookup: the tokens that followed the last ones where they stood before
+                size_t look = 0;                               // proposals of the conversation's each request has
+                if (all && e->p.draft_lookup)
+                {
+                    const size_t nl = k_lookup_tokens;
+                    std::vector<int32_t> lk(seqs.size() * nl);
+                    // every request of the step waits for all its rows: proposals only when each request has some, the same
+                    // number for each (none pays for another's), and when the time of the step without them is known
+                    look = e->lookup_times.of(seqs.size()) > 0.0 ? nl : 0;
+                    for (size_t k = 0; k < seqs.size(); k++)
+                    {
+                        int32_t * o = lk.data() + k * nl;
+                        lookup_drafts(e, in_batch[k], e->slots[QML_CAST(size_t, seqs[k].slot)], toks[seqs[k].tok_offset], o, k_lookup_tokens);
+                        // with an MTP layer (nd 1): a copy it agrees with, longer than its own one proposal
+                        const int32_t own = nd == 1 ? in_batch[k]->mtp_draft : -1;
+                        const size_t n = own >= 0 && o[0] != own ? 0 : QML_CAST(size_t, std::find(o, o + nl, -1) - o);
+                        look = std::min(look, nd == 1 && n < 2 ? 0 : n);
+                    }
+                    if (nd == 1)
+                    {
+                        // the requests share the step's rows evenly; ignore_eos and few rows a request: the MTP layer's check
+                        look = std::min(look, (k_lookup_tokens + 1) / seqs.size() - ((k_lookup_tokens + 1) >= seqs.size() ? 1 : 0));
+                        if (look < 2 || std::any_of(gsp.begin(), gsp.end(), [](const qml_sampling_params_t * p) { return !p || p->ignore_eos; }))
+                            look = 0;
+                    }
+                    if (look || nd > 1)
+                    {
+                        gdi.assign(seqs.size() * nl, -1), gac.assign(seqs.size() * nl, -1), gdr.assign(seqs.size() * nl, -1);
+                        for (size_t k = 0; k < seqs.size(); k++)
+                            std::copy_n(lk.data() + k * nl, look, gdi.data() + k * nl);
+                        b.n_drafts = k_lookup_tokens, b.drafts_out = gdr.data();
+                        b.drafts_in = gdi.data(), b.accepted_out = gac.data();
+                    }
+                }
+                if (all && gdi.empty())
                 {
                     gdi.resize(seqs.size() * nd), gac.assign(seqs.size() * nd, -1);
                     for (size_t k = 0; k < seqs.size(); k++)
@@ -6549,6 +6611,25 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
     auto any_gpu = [&]() { return b.tokens_out && std::any_of(gtok.begin(), gtok.end(), [](int32_t t) { return t != -2; }); };
     const bool gpu_drawn = any_gpu();
     const int64_t dt = now_us() - t0;
+    if (e->p.draft_lookup && r == QML_OK && gpu_drawn && !gac.empty())
+    {
+        // the requests' accounts (qml_draft_lookup.h): a decode step of them alone, with the conversation's proposals or without
+        const size_t nd = b.n_drafts;
+        const bool with = e->p.mtp_tokens == 1 ? nd > 1 : std::any_of(gdr.begin(), gdr.end(), [](int32_t t) { return t >= 0; });
+        if (!with)
+            e->lookup_times.add(seqs.size(), QML_CAST(double, dt));
+        const double one = e->lookup_times.of(seqs.size());
+        for (size_t k = 0; k < seqs.size(); k++)
+        {
+            draft_lookup_t & l = in_batch[k]->lookup;
+            l.decode_us += one > 0.0 ? one : QML_CAST(double, dt);
+            const int64_t got = 1 + std::count_if(gac.begin() + QML_CAST(long, k * nd), gac.begin() + QML_CAST(long, (k + 1) * nd), [](int32_t t) { return t >= 0; });
+            if (with)
+                l.saved_us += one * QML_CAST(double, got) / l.per() - QML_CAST(double, dt);
+            else
+                l.n_other++, l.tok_other += QML_CAST(uint64_t, got);
+        }
+    }
     {
         // prefill cost: passes that are mostly prefill, by the longest context a prefill in them ends at
         uint32_t n_pf = 0, end = 0;
@@ -6704,7 +6785,7 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
                 logprob_cb(e, q, d.tok);                       // the end of the turn is no answer token (OpenAI)
             if (!d.fork_lg.empty())
                 fork_choices(e, q, s, d.fork_lg, running);
-            const size_t nd = !gdr.empty() && e->p.mtp_tokens > 1 ? e->p.mtp_tokens : 1;
+            const size_t nd = !gdr.empty() && b.n_drafts > 1 ? b.n_drafts : 1;
             bool ended = false;
             if (nd > 1)
             {
@@ -6712,6 +6793,18 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
                 // [k][j]: the id drawn after draft j); each kept row is in the executor's state, the id drawn after it the next
                 // token. A turn that closes at a kept token stops there (the executor takes back the rows after it at the next pass)
                 const bool chk = !gac.empty() && gpu_drawn && on_gpu(k);
+                if (e->p.draft_lookup)                 // the proposals this step checked (the executor gives them back)
+                {
+                    // (with an MTP layer it gives that layer's proposal for the next step)
+                    const std::vector<int32_t> & ck = e->p.mtp_tokens == 1 ? gdi : gdr;
+                    q->mtp_drafts.assign(ck.begin() + QML_CAST(long, k * nd), ck.begin() + QML_CAST(long, (k + 1) * nd));
+                    if (e->p.mtp_tokens == 1)
+                        q->mtp_draft = gdr[k * nd];
+                    uint32_t nc = 0, na = 0;
+                    for (size_t j = 0; chk && j < nd; j++)
+                        nc += q->mtp_drafts[j] >= 0 ? 1u : 0u, na += gac[k * nd + j] >= 0 ? 1u : 0u;
+                    q->lookup.result(nc, na, QML_CAST(uint32_t, nd));
+                }
                 if (chk && q->mtp_drafts.size() == nd)
                 {
                     // (--draft-model with several requests: fewer than nd proposals, the rest -1)
@@ -6720,16 +6813,20 @@ bool step(qml_engine * e, std::vector<req_t *> & running)
                         q->res.n_accepted++;
                 }
                 q->mtp_drafts.assign(gdr.begin() + QML_CAST(long, k * nd), gdr.begin() + QML_CAST(long, (k + 1) * nd));
-                if (q->mtp_drafts[0] < 0)
+                if (q->mtp_drafts[0] < 0 || e->p.draft_lookup)
                     q->mtp_drafts.clear();
                 on_sampled(e, q, s, d.tok);
                 for (size_t j = 0; chk && j < nd && gac[k * nd + j] >= 0; j++)
                 {
                     s.n_kv += 1;                       // draft j's row kept: the token drawn before it is fed
                     q->n_fed = 1;
-                    q->mtp_n++, q->mtp_ok++;
+                    if (!e->p.draft_lookup)
+                        q->mtp_n++, q->mtp_ok++;
                     if (q->closing)
                     {
+                        // recurrent states of rows past this one: back to its row
+                        if (qml_exec_state_bytes(e->x) && qml_exec_state_at(e->x, QML_CAST(uint32_t, q->slot), s.owner) > QML_CAST(int32_t, s.n_kv))
+                            qml_exec_state_rewind(e->x, QML_CAST(uint32_t, q->slot), QML_CAST(int32_t, s.n_kv), s.owner);
                         if (q->n_fed == q->pending.size())
                         {
                             running.erase(std::find(running.begin(), running.end(), q));   // nothing left to feed
@@ -7502,27 +7599,32 @@ uint64_t expert_bytes_of(const qml_model_base_t * m)
 //qml_serve --gpus: an upper bound of the weight bytes one GPU holds when the layers are split over n_gpus (exec split_layers
 //gives each GPU about the same bytes of its layers, cutting between layers): the layers' bytes / n_gpus, one layer more (the
 //cut lands within a layer of the even share), and every model-level tensor (the token table on GPU 0, the output layer on
-//the last: either may be the GPU)
-//  in: m — model; n_gpus; expert_host — the experts stay in host memory (not counted)
+//the last: either may be the GPU). A cut lies within half a layer of the even share, so with two GPUs (one cut) a layer that
+//is large by its n-gram table (Qwen4: 22 GB in one layer) counts by half
+//  in: m — model; n_gpus; expert_host — the experts stay in host memory (not counted); ple_host — the n-gram tables too
 // out: bytes
 //------------------------------------------------------------
-uint64_t share_bytes_of(const qml_model_base_t * m, uint32_t n_gpus, bool expert_host)
+uint64_t share_bytes_of(const qml_model_base_t * m, uint32_t n_gpus, bool expert_host, bool ple_host)
 {
     const uint32_t nl = m->hparams.n_layer;
     std::vector<uint64_t> lb(nl, 0);
+    std::vector<uint64_t> tb(nl, 0);                      // of them the n-gram table's
     uint64_t model = 0, layers = 0;
     for (uint32_t i = 0; i < m->n_tensors; i++)
     {
         const qml_tensor_desc_t & d = m->tensors[i];
-        if (expert_host && expert_role(d.role))
+        if ((expert_host && expert_role(d.role)) || (ple_host && d.role == QML_ROLE_PLE_TABLE))
             continue;
         const uint64_t b = (d.n_bytes + 255) / 256 * 256;
         if (d.layer >= 0 && QML_CAST(uint32_t, d.layer) < nl)
-            lb[QML_CAST(size_t, d.layer)] += b, layers += b;
+            lb[QML_CAST(size_t, d.layer)] += b, layers += b, tb[QML_CAST(size_t, d.layer)] += d.role == QML_ROLE_PLE_TABLE ? b : 0;
         else
             model += b;
     }
-    return layers / std::max<uint32_t>(n_gpus, 1) + (nl ? *std::max_element(lb.begin(), lb.end()) : 0) + model;
+    uint64_t more = 0;
+    for (uint32_t l = 0; l < nl; l++)
+        more = std::max(more, n_gpus == 2 ? std::max(lb[l] - tb[l], (lb[l] + 1) / 2) : lb[l]);
+    return layers / std::max<uint32_t>(n_gpus, 1) + more + model;
 }
 
 }   // namespace
@@ -7572,13 +7674,15 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
     if (!e)
         return QML_ERR_NO_MEMORY;
     e->p = *p;
+    if (p->draft_lookup && !p->mtp_tokens)
+        e->p.mtp_tokens = k_lookup_tokens;              // proposals of a step at most (step)
     memset(&e->tms_dummy, 0, sizeof e->tms_dummy);
     if (qml_bus_create(&e->bus) != QML_OK)
     {
         delete e;
         return QML_ERR_NO_MEMORY;
     }
-    e->p.model.mtp = p->mtp_tokens ? 1 : 0;
+    e->p.model.mtp = p->mtp_tokens && !(p->draft_model && *p->draft_model) ? 1 : 0;   // a drafter in its own file: not the model's MTP layer
     qml_status_t r = qml_model_open(p->model_path, &e->p.model, &e->model);
     if (r == QML_OK && p->chat_template_path && *p->chat_template_path)
         r = use_template(e->model, p->chat_template_path);
@@ -7815,6 +7919,7 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
     uint64_t budget = p->kv_budget_bytes;
     uint64_t ring_budget = 0;                                      // exec ring_bytes: 0 = every slot's whole ring
     double gib_free = -1.0, gib_pass = 0.0, gib_ring = 0.0;       // what the budget came from, for the message below
+    uint64_t budget_low = 0;                                      // the budget with a quarter of the reserve (a pool without a chunk)
     if (!budget)
     {
         // free device memory (CPU backend: available host memory), less the weights and a reserve
@@ -7840,7 +7945,7 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
             // --gpus: each GPU holds its share of the weights (share_bytes_of, an upper bound) and the same pass buffers, ring and
             // KV budget (the pool's and the ring pool's mirrors take the same memory on every GPU): the budget comes from the GPU
             // with the least memory past its share, taken as device 0 with that much free past all the weights (the formula below)
-            const uint64_t share = share_bytes_of(e->model, p->n_gpus, p->expert_host != 0);
+            const uint64_t share = share_bytes_of(e->model, p->n_gpus, p->expert_host != 0, p->ple_host || p->expert_host == 3);
             uint64_t least = UINT64_MAX;
             for (uint32_t g = 0; g < p->n_gpus; g++)
             {
@@ -7884,7 +7989,9 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
         budget = fr > need ? QML_CAST(uint64_t, QML_CAST(double, fr - need) * 0.85) : 0;
         qml_log(QML_LOG_INFO, "engine", "KV budget: %.2f GiB free, %.2f GiB weights, %.2f GiB prefill pass buffers, %.2f GiB sliding-window ring",
                 QML_CAST(double, fr) / 1073741824.0, QML_CAST(double, wdev) / 1073741824.0, QML_CAST(double, pass) / 1073741824.0, QML_CAST(double, ring) / 1073741824.0);
-        budget = std::min<uint64_t>(budget, QML_CAST(uint64_t, p->n_slots) * (e->max_ctx + 256) * e->run.geom.bytes_per_token);
+        const uint64_t need_low = need - (768ull << 20), slots_kv = QML_CAST(uint64_t, p->n_slots) * (e->max_ctx + 256) * e->run.geom.bytes_per_token;
+        budget_low = fr > need_low ? std::min<uint64_t>(QML_CAST(uint64_t, QML_CAST(double, fr - need_low) * 0.85), slots_kv + (128ull << 20)) : 0;
+        budget = std::min<uint64_t>(budget, slots_kv);
         gib_free = QML_CAST(double, fr) / 1073741824.0, gib_pass = QML_CAST(double, pass) / 1073741824.0, gib_ring = QML_CAST(double, ring) / 1073741824.0;
     }
     qml_kv_pool_params_t pp;
@@ -7908,7 +8015,21 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
         // 17 GiB free beside another engine), so the start says what is missing
         qml_kv_pool_stats_t ps;
         qml_kv_pool_stats(e->pool, &ps);
-        if (!ps.chunks_total && gib_free >= 0.0)
+        if (!ps.chunks_total && budget_low > budget)
+        {
+            // weights that nearly fill the device (RTX 3080, a 30B model in 2 bits): the pool from three quarters of the reserve
+            qml_kv_pool_destroy(e->pool), e->pool = nullptr;
+            pp.budget_bytes = budget_low;
+            if ((r = qml_kv_pool_create(&e->run.geom, &pp, &e->pool)) == QML_OK)
+            {
+                qml_kv_pool_stats(e->pool, &ps);
+                if (ps.chunks_total)
+                    qml_log(QML_LOG_WARN, "engine", "little device memory is left past the weights: 256 MiB kept free instead of 1 GiB");
+            }
+        }
+        if (r != QML_OK)
+            ;
+        else if (!ps.chunks_total && gib_free >= 0.0)
             r = qml_error_set(QML_ERR_MAKE(QML_MOD_SCHED, QML_E_NO_MEMORY), "no device memory is left for the KV pool: %.2f GiB free, %.2f GiB "
                               "weights, %.2f GiB prefill pass buffers, %.2f GiB sliding-window ring, 1 GiB reserve (free device memory, or "
                               "fewer slots / a smaller batch)", gib_free, QML_CAST(double, e->model->n_bytes) / 1073741824.0, gib_pass, gib_ring);
@@ -7960,6 +8081,11 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
             // storage buffers, router plans): Qwen4-35B-A3B Q8_0 grew by 565 MiB over passes of 75 to 4,035 rows after the cache
             (void)stage;
             xkeep = (QML_CAST(uint64_t, p->weight_cache_mb) << 20) + (QML_CAST(uint64_t, 1024) << 20);
+            // the drafter is opened after the runner too: its weights as its file holds them, the layer inputs of a pass and 64 MiB
+            // of context rows and buffers (without it a pass of 87 rows ran out of memory on an RTX 3080)
+            struct stat ds;
+            if (p->draft_model && *p->draft_model && stat(p->draft_model, &ds) == 0)
+                xkeep += QML_CAST(uint64_t, ds.st_size) + QML_CAST(uint64_t, rows) * 8 * e->model->hparams.n_embd * 4 + (QML_CAST(uint64_t, 64) << 20);
             // the vision encoder is made after the runner (its weights, as the file holds them, and its plans and image rows):
             // without room left for it the open failed after the cache took the memory (Qwen4-35B-A3B Q8_0 with its mmproj,
             // RTX 4090). That room is the cache's too: its last slots of so many bytes are lent to the encoder
@@ -7972,13 +8098,17 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
         }
         std::vector<int32_t> ban = e->han_ids;
         ban.insert(ban.end(), e->other_ids.begin(), e->other_ids.end());
-        r = qml_exec_create(e->model, e->be, e->pool, &e->x, p->batch_invariant, p->graph_cache, p->weight_cache_mb, p->kv_dtype_k, p->mtp_tokens,
+        r = qml_exec_create(e->model, e->be, e->pool, &e->x, p->batch_invariant, p->graph_cache, p->weight_cache_mb, p->kv_dtype_k, e->p.mtp_tokens,
                             ban.empty() ? nullptr : ban.data(), QML_CAST(uint32_t, ban.size()), p->ple_host, p->expert_host, xkeep,
                             xkeep ? std::max(e->p.n_batch, e->p.n_batch_prefill) : 0u, xlend, e->n_kana, ring_budget, e->n_simp,
                             QML_CAST(uint32_t, e->other_ids.size()), p->expert_store && *p->expert_store ? p->expert_store_cpu : p->expert_cpu,
                             p->expert_store, p->engram_path, p->n_gpus,
-                            p->expert_peer);
+                            p->expert_peer, p->draft_lookup ? k_lookup_tokens : 0u);
     }
+    if (r == QML_OK && p->draft_lookup && (p->mtp_tokens > 1 || (p->draft_model && *p->draft_model) || !p->batch_invariant || p->n_gpus > 1 ||
+                                           (p->expert_store && *p->expert_store)))
+        r = qml_error_set(QML_ERR_MAKE(QML_MOD_SCHED, QML_E_UNSUPPORTED), "--draft-lookup: one GPU, "
+                          "--batch-invariant on, --mtp-tokens 0 or 1, no --draft-model or --expert-store");
     if (r == QML_OK && p->draft_model && *p->draft_model)
         r = qml_exec_set_draft(e->x, p->draft_model, p->mtp_tokens, std::max(e->p.n_batch, e->p.n_batch_prefill));
     if (r == QML_OK && p->image_gen)

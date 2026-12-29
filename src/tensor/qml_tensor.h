@@ -107,6 +107,10 @@ typedef struct
     // number of sequences, the tokens before the first boundary always token by token in the fp32 pool's order): a sequence's
     // bits depend on its own tokens and where it was cut (batch_invariant 1: always a multiple of 64 or its end)
     uint32_t      fixed_order;
+    // 1 (with slot_dev and slot_out_dev, a decode step's rows of one sequence: a drafter's check): the device tables have one
+    // entry per token row of the call; a sequence reads at its first row's slot_dev and the state after each token goes to that
+    // token's slot_out_dev (every one another row of the pool than the row read)
+    uint32_t      chain;
 } qml_tensor_gdn_t;
 
 //------------------------------------------------------------
@@ -144,6 +148,7 @@ typedef struct
     // group of sequences has more than 64 rows and a sequence of more than one token, K 4, dilation 1 or 3, l2_heads, 16-byte
     // aligned rows; else QML_TENSOR_E_ARG before any launch)
     int           out_type;
+    uint32_t      chain;                 // as qml_tensor_gdn_t.chain: the history after each token at its row's slot_out_dev
 } qml_tensor_conv_t;
 
 //------------------------------------------------------------
@@ -713,6 +718,7 @@ typedef struct
     // lookup: the tables in host memory the GPU does not read (a file mapping): the rows' table rows
     // gathered by the host into a staging buffer (qml_tensor_ple_host_t; table unused), or NULL
     struct qml_tensor_ple_host * host;
+    uint32_t         chain;        // lookup: as qml_tensor_gdn_t.chain, the id history after each token at its row's slot_out_dev
 } qml_tensor_ple_t;
 
 //------------------------------------------------------------
@@ -843,6 +849,7 @@ enum
 //------------------------------------------------------------
 enum
 {
+    QML_TENSOR_T_IQ2_XXS = 16,   // 256 values in 66 bytes: d f16, per 32 values four 8-bit grid indices (8 magnitudes each), signs and a 4-bit scale
     QML_TENSOR_T_IQ3_XXS = 18,   // 256 values in 98 bytes: d f16, 8-bit grid indices (4 magnitudes each), per 32 values signs and a 4-bit scale
     QML_TENSOR_T_IQ3_S = 21,     // 256 values in 110 bytes: d f16, 9-bit grid indices (4 magnitudes each), a sign bit per value, a 4-bit scale per 32 values
     QML_TENSOR_T_IQ4_XS = 23,    // 256 values in 136 bytes: d f16, 6-bit scales per 32 values, 4-bit indices into 16 non-uniform levels
@@ -882,7 +889,7 @@ QML_API int qml_tensor_dequant_block(int type, uint32_t * bytes, uint32_t * valu
 //------------------------------------------------------------
 //Func : qml_tensor_dequant_experts_block
 //  in: type — QML_TENSOR_T_*; bytes, values (out, may be NULL)
-// out: 1 when qml_tensor_dequant_bf16_experts / _at take the type: qml_tensor_dequant_block's types and IQ3_XXS, IQ3_S, IQ4_XS
+// out: 1 when qml_tensor_dequant_bf16_experts / _at take the type: qml_tensor_dequant_block's types and IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_XS
 //------------------------------------------------------------
 QML_API int qml_tensor_dequant_experts_block(int type, uint32_t * bytes, uint32_t * values);
 

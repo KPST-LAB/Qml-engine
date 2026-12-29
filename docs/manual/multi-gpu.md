@@ -28,7 +28,7 @@ The basic start-up options (`--model`, `--store`, `--slots`, `--ctx`, `--batch`,
 
 | Option | Value | Default | Meaning |
 |---|---|---|---|
-| `--gpus` | `N` (1..16) | `1` | Split the model's layers over GPUs 0 .. N - 1. Each GPU holds the weights, the KV and the buffers of its own layers. At a boundary the hidden state is handed on to the next GPU over NVLink. `1` = one GPU |
+| `--gpus` | `N` (1..16) | `1` | Split the model's layers over GPUs 0 .. N - 1. Each GPU holds the weights, the KV and the buffers of its own layers. At a boundary the hidden state is handed on to the next GPU (over NVLink, or PCIe where the GPUs have no NVLink). `1` = one GPU |
 
 How the layers are split:
 
@@ -50,13 +50,35 @@ The model cannot be split, and the engine reports why, when:
 
 | Reason in the log | Meaning |
 |---|---|
-| `--gpus: weights read in another type (converted copies)` | the model needs weight copies in another type at load; these are not supported with `--gpus` |
 | `--gpus: an output layer tied to the token table …` | the output layer shares the token table; the table is on GPU 0 and the logits on the last GPU |
-| `--gpus: a model-level tensor other than token_embd, output_norm and output …` | the model has other model-level tensors (RoPE factors, per-layer embedding, multi-stream residual) |
+| `--gpus: a model-level tensor other than token_embd, output_norm and output …` | the model has other model-level tensors (RoPE factors, a per-layer embedding at model level) |
 | `layers whose KV comes from a layer of another GPU at every cut` | no legal cut exists |
 
 For one request the GPUs work one after another, layer by layer. `--gpus` gives memory for larger models; it is not
 tensor parallelism.
+
+Qwen4-35B-A3B runs with `--gpus 2` too: its recurrent states and n-gram states are on the GPU of their layer, and all four
+residual streams of a row are handed on. `--ple-host on` keeps the n-gram tables (22 GB) in host memory, `--mtp-tokens 1`
+works as on one GPU, and `--expert-host on` gives each GPU an expert cache for its own layers. Two RTX A6000, Q8_0, 1 user,
+greedy, 2026-12-29 (the 24 GB and 12 GB rows: the same GPUs with the rest of their memory taken):
+
+| GPUs | Options | Decode |
+|---|---|---|
+| 1 x 48 GB | `--ple-host on` | 120 tok/s |
+| 2 x 48 GB | `--gpus 2` | 120 tok/s |
+| 2 x 48 GB | `--gpus 2 --ple-host on --mtp-tokens 1` | 132–168 tok/s |
+| 1 x 24 GB | `--ple-host on --expert-host on --slots 2` | 77–93 tok/s |
+| 2 x 24 GB | `--gpus 2 --ple-host on --slots 2` | 118–121 tok/s |
+| 1 x 12 GB | `--ple-host on --expert-host on --slots 1` | 30–40 tok/s |
+| 2 x 12 GB | `--gpus 2 --ple-host on --expert-host on --slots 1` | 53–69 tok/s |
+
+The BF16 checkpoint with `--ple-host on` on large GPUs, 1 user, the same requests: 2 x B200 293–302 tok/s (one B200 293–311),
+2 x H200 218–226 tok/s (one H200 217–221). Two GPUs do not make a model faster that already fits one.
+
+```
+qml_serve --model Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf --store /data/qml/store --gpus 2 --ple-host on \
+          --slots 2 --ctx 16384 --embed-model none
+```
 
 Example (two GPUs, a dense model too large for one):
 

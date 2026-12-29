@@ -321,6 +321,8 @@ qml_serve --model /data/models/MiniMax-H3 --music-model /data/models/ace-step --
 | `seed` | Left out: random |
 | `num_inference_steps` | 1 to 200, default 50 |
 | `response_format` | `wav` only |
+| `task_type` | `text2music` (default), or `repaint`: a part of an earlier piece made new, or the piece made longer (section 8.3) |
+| `src_audio`, `repainting_start`, `repainting_end` | With `repaint` only (section 8.3) |
 
 - H200: 30 s of music at 50 steps about 5 s, 60 s about 12 s. B200: a song of 180 s in 72-78 s.
 
@@ -349,6 +351,30 @@ web UI shows a player under it. The chat server and the music server may be one 
 
 Start the chat server with `--mcp-config` on this file and allow the tool `music` in the tenant's tool policy
 ([tools.md](tools.md)). QMLV-STUDIO uses the same API ([qmlv-studio.md](qmlv-studio.md)).
+
+### 8.3 Continue a song, or make a part of it new
+
+`task_type: "repaint"` makes the seconds `repainting_start` to `repainting_end` of an earlier piece new. The others are kept.
+
+| Field | Value |
+|---|---|
+| `src_audio` | The WAV of an earlier job, as base64 or a `data:audio/wav;base64,` URL (start the server with a `--max-body-mb` that lets it in: 180 s of WAV are 46 MB as base64) |
+| `repainting_start` | Seconds, default 0, at most the length of the earlier piece |
+| `repainting_end` | Seconds, default the end of the earlier piece; past it the piece gets longer, up to 600 s |
+| `prompt`, `lyrics`, `vocal_language` | Left out: those of the earlier piece. `lyrics` are the words of the whole new piece, not of the part alone |
+| `seconds` | Not accepted: the length follows from the earlier piece and `repainting_end` |
+
+- The WAV of every job carries what the model goes on from in a chunk of its own (`qmlM`) behind the samples: the piece's final
+  latent, its seed, `prompt` and `lyrics`. Players skip it, but whoever gets the file can read the prompt and the words. A file
+  without it (made before this version, elsewhere, or converted by another program) is refused with 400.
+- The kept seconds stay the same except about half a second on each side of the new part, where both are mixed.
+- To make a piece longer, start some seconds before its end: a song made to a fixed length ends there, and the new part then
+  leads on from before that ending.
+- 3 to 90 seconds at a time is what the model's documentation advises. The time is that of a new piece of the whole length.
+- The words are not tied to seconds: when the part begins or ends inside a line, that line can be cut or run into the next.
+
+In a chat the tool `music__edit` does this with the MP3 of an earlier answer, which carries the same data; the web UI has the
+buttons "Make longer" and "Change a part" under each song.
 
 ## 9. Measurements and samples
 

@@ -57,6 +57,7 @@ Python standard library.
 | `image.py` | `create(prompt, width, height)` | A PNG from a text description by a diffusion model on the GPU |
 | `video.py` | `create(...)` | A short video with sound, made by another `qml_serve` that serves a text-to-video model |
 | `music.py` | `create(title, style, language, seconds, verse1, chorus, ...)` | A song with a singing voice or an instrumental piece (MP3), made by a `qml_serve` started with `--music-model`: `QML_MUSIC_REMOTE_URL`, `QML_MUSIC_REMOTE_KEY_FILE` |
+| | `edit(song, title, repainting_start, repainting_end, style, verse1, chorus, ...)` | A song made with `create`, longer or with some of its seconds new; the rest is kept ([generation.md](generation.md) section 8.3) |
 
 Network rules of every server that fetches (`qml_mcp_base.http_get`): https only (RSS feeds may use http); the host
 must resolve to public addresses only (no private, loopback or link-local addresses); redirects only to addresses
@@ -86,7 +87,8 @@ Notes:
   FILE-n of an attached picture, or the id of a picture `image__create` made). Before calling a tool server of
   the server's own configuration, `qml_serve` puts each such picture the caller may read (PNG, JPEG, WebP or GIF,
   at most 8 MB, 16 MB in one call) into the arguments as a `data:` URL; `document` and `slide` accept only these
-  `data:` pictures and still fetch nothing else. A tenant's remote MCP connection never gets the pictures.
+  `data:` pictures and still fetch nothing else. An MP3 or WAV file of the caller goes the same way when its link is the
+  whole value of an argument (16 MB in one call), for `music`. A tenant's remote MCP connection never gets the pictures.
 - `pip install --target` into a separate folder and `PYTHONPATH` in the server's `env` (section 3) keeps tool
   packages apart from the system Python.
 

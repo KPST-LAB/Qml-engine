@@ -75,7 +75,7 @@ __device__ __forceinline__ float row_value(const uint8_t * tr, int type, uint32_
 __global__ void lookup_k(const qml_tensor_ple_t p, const ptab_t tab, int64_t * hid)
 {
     const uint32_t s = blockIdx.x, j = blockIdx.y, o = j / p.heads + 2, nj = gridDim.y, H = p.ngram - 1;
-    const uint32_t slot = p.slot_dev ? p.slot_dev[QML_CAST(size_t, tab.seq0) + s * p.slot_dev_stride] : tab.slot[s];
+    const uint32_t slot = p.slot_dev ? p.slot_dev[p.chain ? QML_CAST(size_t, tab.tok[s]) * p.slot_dev_stride : QML_CAST(size_t, tab.seq0) + s * p.slot_dev_stride] : tab.slot[s];
     const int32_t * ids = p.ids + tab.tok[s];
     const int32_t * hs = p.hist + QML_CAST(size_t, slot) * H;
     const uint32_t t1 = min(tab.len[s], (blockIdx.z + 1) * k_rows);
@@ -410,6 +410,21 @@ __global__ void hist_k(const qml_tensor_ple_t p, const ptab_t tab, uint32_t n)
     if (s >= n)
         return;
     const uint32_t H = p.ngram - 1, len = tab.len[s];
+    if (p.chain)
+    {
+        // the history after each token, at its row's slot (none of them the row read)
+        const int32_t * hr = p.hist + QML_CAST(size_t, p.slot_dev[QML_CAST(size_t, tab.tok[s]) * p.slot_dev_stride]) * H;
+        for (uint32_t t = 0; t < len; t++)
+        {
+            int32_t * hw = p.hist + QML_CAST(size_t, p.slot_out_dev[QML_CAST(size_t, tab.tok[s] + t) * p.slot_dev_stride]) * H;
+            for (uint32_t m = 0; m < H; m++)
+            {
+                const uint32_t idx = t + 1 + m;
+                hw[m] = idx < H ? hr[idx] : p.ids[tab.tok[s] + idx - H];
+            }
+        }
+        return;
+    }
     const uint32_t slot = p.slot_dev ? p.slot_dev[QML_CAST(size_t, tab.seq0) + s * p.slot_dev_stride] : tab.slot[s];
     const int32_t * hs = p.hist + QML_CAST(size_t, slot) * H;
     int32_t nv[k_max_ngram];
@@ -466,7 +481,7 @@ qml_tensor_status_t qml_tensor_ple_lookup(const qml_tensor_ple_t * p, const qml_
         p->table_nb1 < (p->table_type == QML_TENSOR_T_Q8_0 ? QML_CAST(uint64_t, p->head_dim) / 32 * 34 :
                         p->table_type == QML_TENSOR_T_IQ4_NL ? QML_CAST(uint64_t, p->head_dim) / 32 * 18 :
                         QML_CAST(uint64_t, p->head_dim) * (p->table_type == QML_TENSOR_T_F32 ? 4 : 2)) ||
-        !seqs || !n_seqs || n_seqs > p->n_slots)
+        !seqs || !n_seqs || n_seqs > p->n_slots || (p->chain && (!p->slot_dev || !p->slot_out_dev)))
         return QML_TENSOR_E_ARG;
     for (uint32_t s = 0; s < n_seqs; s++)
         if (!seqs[s].n_tokens || QML_CAST(uint64_t, seqs[s].tok_offset) + seqs[s].n_tokens > p->n_all || seqs[s].slot >= p->n_slots)

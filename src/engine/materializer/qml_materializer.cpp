@@ -1119,6 +1119,30 @@ static qml_status_t capture_raw(qml_materializer * m, uint32_t slot, uint32_t po
         }
         return r;
     }
+    if (!m->host && m->caps && m->caps->n > 0 && stride <= k_cap_bytes)
+    {
+        // a pool split over GPUs: the same pieces through the page-locked buffer (a copy straight to pageable memory took 197 ms
+        // for 9,750 tokens of Qwen4 on 2 x RTX A6000, 24 ms on one GPU, and the next request waited for it)
+        cap_hold_t c(m->caps);
+        const uint32_t per = QML_CAST(uint32_t, std::max<uint64_t>(1, k_cap_bytes / stride));
+        for (uint32_t t = 0; t < n; t += per)
+        {
+            const uint32_t k = std::min(per, n - t);
+            const qml_status_t r = qml_kv_pool_copy_out(m->pool, slot, pos0 + t, k, c.c.h, c.c.s);
+            if (r != QML_OK)
+                return r;
+            const uint8_t * h = QML_PTR_CAST(const uint8_t *, c.c.h);
+            uint8_t * d = dst + QML_CAST(uint64_t, t) * bpt;
+            if (cudaStreamSynchronize(c.c.s) != cudaSuccess)
+                return qml_error_set(QML_ERR_MAKE(QML_MOD_MATERIALIZER, QML_E_IO), "kv capture: %s", cudaGetErrorString(cudaGetLastError()));
+            if (stride == bpt)
+                par_copy(m, d, h, QML_CAST(uint64_t, k) * bpt, nullptr);
+            else
+                for (uint32_t i = 0; i < k; i++)
+                    memcpy(d + QML_CAST(uint64_t, i) * bpt, h + QML_CAST(uint64_t, i) * stride, bpt);
+        }
+        return QML_OK;
+    }
     if (stride == bpt)
         return qml_kv_pool_copy_out(m->pool, slot, pos0, n, dst, nullptr);
     std::vector<uint8_t> tmp(QML_CAST(size_t, n) * stride);

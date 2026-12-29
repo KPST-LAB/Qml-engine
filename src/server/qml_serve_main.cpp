@@ -137,6 +137,7 @@ const opt_t k_opts[] = {
     {"--rig-cache-mb", "N", "1024", OPER, "RIG vectors kept in memory", "1024"},
     {"--mtp-tokens", "N", "0", OPER, "tokens the model's own MTP layer proposes per decode step (0 = off; 1: Qwen4; 5: DeepSeek-V4.1 DSpark drafts, with --expert-store and --gpus 2, one greedy request at a time); with --draft-model: the drafter's proposals a step (2 .. 15)", "0"},
     {"--draft-model", "FILE", "", OPER, "a DFlash-2 drafter GGUF (arch dflash) beside the model (Muse Glimmer 1.5 GGUF: dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf); with --mtp-tokens N a request checks N proposed tokens a step in one pass (--batch-invariant on: with any temperature, top-k, top-p, min-p and --block-char-*, the token and the proposals as rows of one decode step, each with its decode bits: the tokens of decoding without the drafter; off: temperature 0 without --block-char-* only, the greedy ids of one prefill pass, which can differ where two logits nearly tie, 0.03 on RTX 4090 Muse Glimmer)", ""},
+    {"--draft-lookup", "on|off", "off", OPER, "an answer that repeats text of its conversation (a file with one name changed, a corrected letter): the tokens that followed there are checked, up to 15 in one decode step; the answer is the one without it, text that repeats nothing gains nothing. With --mtp-tokens 1 the model's MTP layer proposes the rest. One GPU, --batch-invariant on; not Mistral 5 or Nemotron", "on"},
     {"--warm-up", "on|off", "off", OPER, "on: before the server takes requests, two requests that store nothing (about 1,200 and 40 tokens, two tokens generated each) load the GPU kernels and make the plans the first requests would otherwise wait for (RTX 4090 Qwen3.5-35B-A3B: first request after start 496 -> about 100 ms; the start takes that much longer)", "off"},
     {"--expert-host", "on|off|lend|hybrid", "off", OPER, "the experts of the MoE layers in pinned host memory and a GPU cache of the experts used last in the device memory left after the KV pool: a MoE model larger than the GPU runs (same answers; decode speed then follows the cache hits and PCIe); lend: the same, and the prefill buffers (of --prefill-batch rows) live in that cache's memory, which a prefill pass borrows and the next decode step takes back; hybrid: as on within one host memory budget (the smaller of the container's limit and the memory available at the start, less min(48 GiB, a quarter of the machine's)): the n-gram tables (Qwen4) in pinned host memory when they and the experts fit it, else their rows read from the model file into a 1 GiB row cache, the file's pages let go after each read, the experts in pinned host memory while they fit the rest, else GPU / RAM tiers (same answers; not with --ple-host)", "off"},
     {"--expert-host-cpu", "N", "0", OPER, "with --expert-host: N CPU threads (on the GPU's NUMA node) compute the experts the GPU cache lacks where they are in host memory, and a decode step copies at most two of them a layer into the cache (only activations cross PCIe; answers nearly the same: the CPU's sums follow the GPU's order, its exp / tanh may differ in the last bit); 0 = off", "22"},
@@ -315,6 +316,7 @@ int main(int argc, char ** argv)
     int expert_peer = 0;                                      // --expert-peer on|off
     std::string expert_store, engram;                         // --expert-store PATH, --engram PATH (DeepSeek-V4.1)
     std::string draft_model;                                  // --draft-model FILE (DFlash-2 drafter)
+    int draft_lookup = 0;                                     // --draft-lookup on|off
     bool warm_up = false;                                     // --warm-up
     int kv_wait_ms = 30000;
     int weight_cache_mb = 0;
@@ -454,6 +456,12 @@ int main(int argc, char ** argv)
         }
         else if (a == "--expert-store") expert_store = v;
         else if (a == "--draft-model") draft_model = v;
+        else if (a == "--draft-lookup")
+        {
+            if (strcmp(v, "on") && strcmp(v, "off"))
+                return refuse(std::string("--draft-lookup: on or off, not ") + v);
+            draft_lookup = !strcmp(v, "on");
+        }
         else if (a == "--engram") engram = v;
         else if (a == "--expert-peer")
         {
@@ -536,6 +544,8 @@ int main(int argc, char ** argv)
         return refuse("--mtp-tokens above 1: DeepSeek-V4.1 DSpark (5) with --expert-store and --gpus 2, or a --draft-model");
     if (!draft_model.empty() && (mtp_tokens < 2 || gpus > 1 || !expert_store.empty()))
         return refuse("--draft-model: with --mtp-tokens 2 .. 15, one GPU, no --expert-store");
+    if (draft_lookup && (mtp_tokens > 1 || !draft_model.empty() || gpus > 1 || !expert_store.empty() || batch_invariant == "off"))
+        return refuse("--draft-lookup: one GPU, --batch-invariant on, --mtp-tokens 0 or 1, no --draft-model or --expert-store");
     if (gpus > 1 && expert_store_cpu)
         return refuse("--expert-store-cpu: not with --gpus 2 (every expert is on the GPUs)");
     const bool by_rest = interface != "db", by_db = interface != "rest";
@@ -656,6 +666,7 @@ int main(int argc, char ** argv)
     ep.expert_peer = QML_CAST(uint8_t, expert_peer);
     ep.expert_store = expert_store.empty() ? nullptr : expert_store.c_str();
     ep.draft_model = draft_model.empty() ? nullptr : draft_model.c_str();
+    ep.draft_lookup = QML_CAST(uint8_t, draft_lookup);
     ep.engram_path = engram.empty() ? nullptr : engram.c_str();
     ep.kv_wait_ms = QML_CAST(uint32_t, kv_wait_ms);
     ep.weight_cache_mb = QML_CAST(uint32_t, weight_cache_mb);

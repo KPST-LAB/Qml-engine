@@ -11,9 +11,29 @@ In the source on `main`, not yet in the pip package.
   without them. The answers are those without the drafter. Chat questions, one user: H200 94 -> 148 tokens/s, RTX 4090
   52 -> 98 tokens/s.
 
+**New**
+
+- **`qml_serve --draft-lookup on`** (default `off`): answers that repeat text of their conversation, such as a file with one
+  name changed or a corrected letter, come 2.0-2.3 times as fast (H200, Qwen3-30B-A3B, one user, thinking off), and they are
+  the answers without the option. It needs no second model. One GPU. Qwen4-35B-A3B: 2.0-2.4 times, with about 0.5 GB more
+  GPU memory a slot; together with `--mtp-tokens 1` 2.2-2.5 times
+  (the original BF16 model on the B200: 3.8-5.1 times), and its other answers as fast as with `--mtp-tokens 1`.
+- **Qwen4-35B-A3B over several GPUs** (`--gpus N`), also with `--ple-host`, `--mtp-tokens 1` and `--expert-host`, for GPUs
+  too small to hold it alone. Q8_0, one user, two RTX A6000 limited to 24 GB each: 118-121 tokens/s; one of them with its
+  experts in host memory: 77-93. A GPU that holds the whole model is as fast alone.
+- **Qwen4-35B-A3B with its DFlash-2 drafter** (`--draft-model Qwen4-35B-A3B-DFlash2-Q8_0.gguf`, one GPU): the same answers;
+  RTX A6000, code 120 -> 187-200 tokens/s. For other answers `--mtp-tokens 1` is the faster choice.
+- **Muse Glimmer 1.5 30B as IQ2_XXS GGUF** (8.63 GB): all layers on an RTX 3080 with 10 GB, 43-44 tokens/s with `--ctx 8192`.
+- **NVIDIA A100** (`QML_SM=80`) can be built from source; support is in progress.
+- **Songs can be continued and corrected:** `task_type: "repaint"` in `POST /v1/audio/music` makes some seconds of an earlier
+  piece new or the piece longer and keeps the rest; in a chat the tool `music__edit`, in the web UI two buttons under each song.
+  Songs made before this version cannot be changed.
+
 **Fixed**
 
 - With `--draft-model`, a prompt pass of more than 2,048 tokens ended with an error.
+- `--mtp-tokens 1` works with Qwen4-35B-A3B-NVFP4: B200, one user, 224 -> 289-356 tokens/s, the same answers.
+- `--gpus N`: storing the KV cache of a long conversation holds up the next request less.
 
 ## 0.1.7 — Songs with lyrics, stored Muse Glimmer conversations
 

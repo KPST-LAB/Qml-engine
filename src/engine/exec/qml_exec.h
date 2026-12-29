@@ -87,6 +87,9 @@ typedef struct
     // N > 1 (DeepSeek-V4.1 DSpark, --mtp-tokens 5): drafts_out [n_seqs][N] the next step's proposals (-1: none), drafts_in
     // [n_seqs][N] the proposals the step checks after the sequence's token (-1: none; the step proposes anew), accepted_out
     // [n_seqs][N] the id drawn after proposal j while proposals 0 .. j equal the ids drawn before them, else -1
+    // --draft-lookup (N > 1 on an executor without a drafter or MTP layers): drafts_in from the caller; drafts_out gives back
+    // the proposals the step checked (fewer when the step's rows do not suffice; -1: none), nothing is proposed. With
+    // mtp_tokens 1: drafts_out[s N] the MTP layer's proposal after the last row kept (for a pass of n_drafts 1), the rest -1
     uint32_t                   n_drafts;
     // called on the calling thread while the GPU works on a prefill pass of the batch, before the wait for its results: host
     // work of the caller that would otherwise run with the GPU idle. May be called more than once (a batch run in parts) or not at all.
@@ -151,6 +154,8 @@ typedef struct qml_batch_rows
 //      each GPU's layers in its own arena, the pool's and the ring pool's mirrors on the GPUs past 0); 0 or 1: one GPU
 //  in: expert_peer — qml_engine_params_t.expert_peer: with expert_host and n_gpus above 1, GPU g + 1 (mod n_gpus) copies half of
 //      GPU g's expert cache copies over its own PCIe (qml_runner_model_t.expert_peer)
+//  in: n_lookup — qml_engine_params_t.draft_lookup: proposals of the caller's a sequence may have checked in a decode step
+//      (n_drafts of a pass above 1), beside the MTP layer's one with mtp_tokens 1; 0: none
 // out: QML_OK, QML_ERR_UNSUPPORTED (architecture, a backend other than CUDA, or a model the runner does not take)
 //------------------------------------------------------------
 qml_status_t qml_exec_create(const qml_model_base_t * m, qml_backend_t * be,
@@ -160,7 +165,7 @@ qml_status_t qml_exec_create(const qml_model_base_t * m, qml_backend_t * be,
                              uint64_t expert_keep_bytes = 0, uint32_t expert_keep_rows = 0, uint64_t expert_lend_bytes = 0,
                              uint32_t n_ban_first = 0, uint64_t ring_bytes = 0, uint32_t n_ban_simplified = 0,
                              uint32_t n_ban_other = 0, uint32_t expert_cpu = 0, const char * expert_store = nullptr,
-                             const char * engram_path = nullptr, uint32_t n_gpus = 1, uint32_t expert_peer = 0);
+                             const char * engram_path = nullptr, uint32_t n_gpus = 1, uint32_t expert_peer = 0, uint32_t n_lookup = 0);
 //------------------------------------------------------------
 //Func : qml_exec_destroy
 //frees the runner, the weights and the state buffers

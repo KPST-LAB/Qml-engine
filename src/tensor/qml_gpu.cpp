@@ -24,9 +24,9 @@ const qml_gpu_tune_t * qml_gpu_tune_cc(int major, int minor)
         return &k_qml_gpu_sm100;                              // sm_100, sm_103; sm_110 (Jetson AGX Thor)
     if (major == 9)
         return &k_qml_gpu_sm90;
-    if (major == 8 && (minor == 9 || minor == 6 || minor == 7))
+    if (major == 8 && (minor == 9 || minor == 6 || minor == 7 || minor == 0))
         return &k_qml_gpu_sm89;                               // sm_89; sm_86 (RTX A6000, RTX 3090) and sm_87 (Jetson AGX
-                                                              // Orin) run the same module
+                                                              // Orin), sm_80 (A100) run the same module
     return &k_qml_gpu_other;
 }
 

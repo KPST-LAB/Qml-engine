@@ -730,7 +730,7 @@ __device__ __forceinline__ float ldf(__nv_bfloat16 x)
 //waits first for the previous kernel (qml_tensor_griddep_wait; launched by qml_tensor_launch, PDL)
 //  in: inputs and strides; Hk, Hv, head_map, scale; tab; state_in, state_out; out (out); slot_dev, slot_ds, slot_out_dev
 //      (the slots read and written, or NULL); seq0; g_ch, v_scale; state_mid, tok_next (an MTP check); sbf; slot_mid_dev (the
-//      slots state_mid is written at, or NULL: the slots read)
+//      slots state_mid is written at, or NULL: the slots read); chain (qml_tensor_gdn_t.chain)
 // out: none
 //------------------------------------------------------------
 template <int S, typename TI = float>
@@ -739,13 +739,13 @@ __global__ void __launch_bounds__(128) gdn_recur(const TI * q, const TI * k, con
                                                 uint32_t head_map, float scale, const seqtab_t tab, const float * state_in,
                                                 float * state_out, float * out, const uint32_t * slot_dev, uint32_t slot_ds,
                                                 const uint32_t * slot_out_dev, uint32_t seq0, uint32_t g_ch, const float * v_scale,
-                                                float * state_mid, uint32_t tok_next, uint32_t sbf, const uint32_t * slot_mid_dev, uint32_t Sv)
+                                                float * state_mid, uint32_t tok_next, uint32_t sbf, const uint32_t * slot_mid_dev, uint32_t Sv, uint32_t chain)
 {
     qml_tensor_griddep_wait();
     constexpr int R = S / 32, CW = k_recur_cols;
     const uint32_t sq = blockIdx.x, h = blockIdx.y, lane = threadIdx.x, col0 = (blockIdx.z * 4 + threadIdx.y) * CW;
     const uint32_t kh = head_map ? h / (Hv / Hk) : h % Hk;
-    const uint32_t slot = slot_dev ? slot_dev[QML_CAST(size_t, seq0 + sq) * slot_ds] : tab.slot[sq];
+    const uint32_t slot = slot_dev ? slot_dev[QML_CAST(size_t, chain ? tab.tok[sq] : seq0 + sq) * slot_ds] : tab.slot[sq];
     // a value head's state: Sv columns (value channels) of S rows (key channels); column c at + c S
     const size_t sbase = (QML_CAST(size_t, slot) * Hv + h) * S * Sv + QML_CAST(size_t, col0) * S;
     float s[CW][R];
@@ -758,16 +758,18 @@ __global__ void __launch_bounds__(128) gdn_recur(const TI * q, const TI * k, con
     for (uint32_t t = 0; t < n; t++)
     {
         const size_t tok = QML_CAST(size_t, t0) + (tok_next ? t * tok_next : t);
-        if (tok_next && t == 1)
+        if (t && (chain || (tok_next && t == 1)))
         {
-            // the state after the first token (an MTP check), at slot_mid_dev's slot or the slot read
-            const uint32_t ms = slot_mid_dev ? slot_mid_dev[QML_CAST(size_t, seq0 + sq) * slot_ds] : slot;
+            // the state after the first token (an MTP check), at slot_mid_dev's slot or the slot read; chain: after each token, at
+            // its row's slot_out_dev
+            const uint32_t ms = chain ? slot_out_dev[(tok - 1) * slot_ds] : slot_mid_dev ? slot_mid_dev[QML_CAST(size_t, seq0 + sq) * slot_ds] : slot;
+            float * const mid = chain ? state_out : state_mid;
             const size_t mbase = (QML_CAST(size_t, ms) * Hv + h) * S * Sv + QML_CAST(size_t, col0) * S;
 #pragma unroll
             for (int c = 0; c < CW; c++)
 #pragma unroll
                 for (int r = 0; r < R; r++)
-                    write_state(state_mid, mbase + QML_CAST(size_t, c) * S + lane + 32 * r, s[c][r], sbf);
+                    write_state(mid, mbase + QML_CAST(size_t, c) * S + lane + 32 * r, s[c][r], sbf);
         }
         const TI * kp = k + tok * k_ts + QML_CAST(size_t, kh) * S;
         const TI * qp = q + tok * q_ts + QML_CAST(size_t, kh) * S;
@@ -828,7 +830,7 @@ __global__ void __launch_bounds__(128) gdn_recur(const TI * q, const TI * k, con
                 s[c][r] = round_state(s[c][r], sbf);
         }
     }
-    const uint32_t os = slot_out_dev ? slot_out_dev[QML_CAST(size_t, seq0 + sq) * slot_ds] : slot;
+    const uint32_t os = slot_out_dev ? slot_out_dev[QML_CAST(size_t, chain ? t0 + n - 1 : seq0 + sq) * slot_ds] : slot;
     const size_t obase = (QML_CAST(size_t, os) * Hv + h) * S * Sv + QML_CAST(size_t, col0) * S;
 #pragma unroll
     for (int c = 0; c < CW; c++)
@@ -853,12 +855,12 @@ __global__ void __launch_bounds__(128) gdn_recur_w(const TI * q, const TI * k, c
                                                   uint32_t head_map, float scale, const seqtab_t tab, const float * state_in,
                                                   float * state_out, float * out, const uint32_t * slot_dev, uint32_t slot_ds,
                                                   const uint32_t * slot_out_dev, uint32_t seq0, uint32_t g_ch, const float * v_scale,
-                                                  float * state_mid, uint32_t tok_next, const uint32_t * slot_mid_dev)
+                                                  float * state_mid, uint32_t tok_next, const uint32_t * slot_mid_dev, uint32_t chain)
 {
     constexpr int R = S / 32, CW = 8;
     const uint32_t sq = blockIdx.x, h = blockIdx.y, lane = threadIdx.x, col0 = (blockIdx.z * 4 + threadIdx.y) * CW;
     const uint32_t kh = head_map ? h / (Hv / Hk) : h % Hk;
-    const uint32_t slot = slot_dev ? slot_dev[QML_CAST(size_t, seq0 + sq) * slot_ds] : tab.slot[sq];
+    const uint32_t slot = slot_dev ? slot_dev[QML_CAST(size_t, chain ? tab.tok[sq] : seq0 + sq) * slot_ds] : tab.slot[sq];
     const size_t sbase = (QML_CAST(size_t, slot) * Hv + h) * S * S + QML_CAST(size_t, col0) * S + QML_CAST(size_t, R) * lane;   // column c: + c S
     // a lane's R rows of a column as one value (8 bytes for 4 rows, 4 for 2)
     const auto rd = [](const __nv_bfloat16 * at, float * o)
@@ -888,14 +890,16 @@ __global__ void __launch_bounds__(128) gdn_recur_w(const TI * q, const TI * k, c
     for (uint32_t t = 0; t < n; t++)
     {
         const size_t tok = QML_CAST(size_t, t0) + (tok_next ? t * tok_next : t);
-        if (tok_next && t == 1)
+        if (t && (chain || (tok_next && t == 1)))
         {
-            // the state after the first token (an MTP check), at slot_mid_dev's slot or the slot read
-            const uint32_t ms = slot_mid_dev ? slot_mid_dev[QML_CAST(size_t, seq0 + sq) * slot_ds] : slot;
+            // the state after the first token (an MTP check), at slot_mid_dev's slot or the slot read; chain: after each token, at
+            // its row's slot_out_dev
+            const uint32_t ms = chain ? slot_out_dev[(tok - 1) * slot_ds] : slot_mid_dev ? slot_mid_dev[QML_CAST(size_t, seq0 + sq) * slot_ds] : slot;
+            float * const mid = chain ? state_out : state_mid;
             const size_t mbase = (QML_CAST(size_t, ms) * Hv + h) * S * S + QML_CAST(size_t, col0) * S + QML_CAST(size_t, R) * lane;
 #pragma unroll
             for (int c = 0; c < CW; c++)
-                wr(QML_PTR_CAST(__nv_bfloat16 *, state_mid) + mbase + QML_CAST(size_t, c) * S, s[c]);
+                wr(QML_PTR_CAST(__nv_bfloat16 *, mid) + mbase + QML_CAST(size_t, c) * S, s[c]);
         }
         const TI * kp = k + tok * k_ts + QML_CAST(size_t, kh) * S + QML_CAST(size_t, R) * lane;
         const TI * qp = q + tok * q_ts + QML_CAST(size_t, kh) * S + QML_CAST(size_t, R) * lane;
@@ -937,7 +941,7 @@ __global__ void __launch_bounds__(128) gdn_recur_w(const TI * q, const TI * k, c
                 s[c][r] = round_state(s[c][r], 1);
         }
     }
-    const uint32_t os = slot_out_dev ? slot_out_dev[QML_CAST(size_t, seq0 + sq) * slot_ds] : slot;
+    const uint32_t os = slot_out_dev ? slot_out_dev[QML_CAST(size_t, chain ? t0 + n - 1 : seq0 + sq) * slot_ds] : slot;
     const size_t obase = (QML_CAST(size_t, os) * Hv + h) * S * S + QML_CAST(size_t, col0) * S + QML_CAST(size_t, R) * lane;
 #pragma unroll
     for (int c = 0; c < CW; c++)
@@ -1291,6 +1295,8 @@ qml_tensor_status_t qml_tensor_gdn_recurrent(const qml_tensor_gdn_t * p, const q
     for (uint32_t s = 0; s < n_seqs && p->tok_next; s++)
         if (!p->state_mid || seqs[s].n_tokens != 1 || QML_CAST(uint64_t, seqs[s].tok_offset) + p->tok_next >= p->n_all)
             return QML_TENSOR_E_ARG;
+    if (p->chain && (p->tok_next || !p->slot_dev || !p->slot_out_dev))
+        return QML_TENSOR_E_ARG;
     const float scale = 1.0f / sqrtf(QML_CAST(float, p->Sk));
     for (uint32_t s0 = 0; s0 < n_seqs; s0 += MAXS)
     {
@@ -1301,7 +1307,7 @@ qml_tensor_status_t qml_tensor_gdn_recurrent(const qml_tensor_gdn_t * p, const q
         // tokens its 8 columns a warp are slower: 16 x 448 tokens 1.027 against 0.809 ms)
         bool wide = p->any_order && p->state_type == QML_TENSOR_T_BF16 && p->Sk == p->Sv;
         for (uint32_t s = s0; s < s0 + n && wide; s++)
-            wide = seqs[s].n_tokens == 1;
+            wide = seqs[s].n_tokens == 1 || p->chain;
         const dim3 gw(n, p->Hv, p->Sk / 32);
         // fp32 or bf16 inputs (qml_tensor_gdn_t.in_type)
         auto run = [&](auto tag) {
@@ -1310,21 +1316,21 @@ qml_tensor_status_t qml_tensor_gdn_recurrent(const qml_tensor_gdn_t * p, const q
             if (wide && p->Sk == 128)
                 qml_tensor_launch(gdn_recur_w<128, TI>, gw, blk, 0, st, q, k, v, p->g, p->beta, p->q_ts, p->k_ts, p->v_ts, p->Hk, p->Hv,
                                                      p->head_map, scale, tab, p->state_in, p->state_out, p->out, p->slot_dev,
-                                                     p->slot_dev_stride, p->slot_dev ? p->slot_out_dev : nullptr, s0, p->g_ch, p->v_scale, p->state_mid, p->tok_next, p->slot_dev ? p->slot_mid_dev : nullptr);
+                                                     p->slot_dev_stride, p->slot_dev ? p->slot_out_dev : nullptr, s0, p->g_ch, p->v_scale, p->state_mid, p->tok_next, p->slot_dev ? p->slot_mid_dev : nullptr, p->chain);
             else if (wide)
                 qml_tensor_launch(gdn_recur_w<64, TI>, gw, blk, 0, st, q, k, v, p->g, p->beta, p->q_ts, p->k_ts, p->v_ts, p->Hk, p->Hv,
                                                      p->head_map, scale, tab, p->state_in, p->state_out, p->out, p->slot_dev,
-                                                     p->slot_dev_stride, p->slot_dev ? p->slot_out_dev : nullptr, s0, p->g_ch, p->v_scale, p->state_mid, p->tok_next, p->slot_dev ? p->slot_mid_dev : nullptr);
+                                                     p->slot_dev_stride, p->slot_dev ? p->slot_out_dev : nullptr, s0, p->g_ch, p->v_scale, p->state_mid, p->tok_next, p->slot_dev ? p->slot_mid_dev : nullptr, p->chain);
             else if (p->Sk == 128)
                 qml_tensor_launch(gdn_recur<128, TI>, grid, blk, 0, st, q, k, v, p->g, p->beta, p->q_ts, p->k_ts, p->v_ts, p->Hk, p->Hv,
                                                      p->head_map, scale, tab, p->state_in, p->state_out, p->out, p->slot_dev,
                                                      p->slot_dev_stride, p->slot_dev ? p->slot_out_dev : nullptr, s0, p->g_ch, p->v_scale, p->state_mid, p->tok_next, p->state_type == QML_TENSOR_T_BF16 ? 1u : 0u,
-                                                    p->slot_dev ? p->slot_mid_dev : nullptr, p->Sv);
+                                                    p->slot_dev ? p->slot_mid_dev : nullptr, p->Sv, p->chain);
             else
                 qml_tensor_launch(gdn_recur<64, TI>, grid, blk, 0, st, q, k, v, p->g, p->beta, p->q_ts, p->k_ts, p->v_ts, p->Hk, p->Hv,
                                                     p->head_map, scale, tab, p->state_in, p->state_out, p->out, p->slot_dev,
                                                     p->slot_dev_stride, p->slot_dev ? p->slot_out_dev : nullptr, s0, p->g_ch, p->v_scale, p->state_mid, p->tok_next, p->state_type == QML_TENSOR_T_BF16 ? 1u : 0u,
-                                                    p->slot_dev ? p->slot_mid_dev : nullptr, p->Sv);
+                                                    p->slot_dev ? p->slot_mid_dev : nullptr, p->Sv, p->chain);
         };
         if (p->in_type == QML_TENSOR_T_BF16)
             run(__nv_bfloat16{});

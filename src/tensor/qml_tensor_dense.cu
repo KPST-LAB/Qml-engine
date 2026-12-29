@@ -117,7 +117,7 @@ qml_tensor_status_t qml_tensor_dense_matmul(qml_tensor_dense_t * d, const qml_te
     const size_t ob = out_bf ? 2 : 4;
     if (!d || !c || !c->w || !c->in || !c->out || !c->n || !c->k || c->k % 8 || !c->n_tokens || c->n_tokens > d->max_tokens ||
         c->out_nb1 % ob || c->out_nb1 / ob < c->n || (!out_bf && c->out_type != QML_TENSOR_T_F32) || (out_bf && c->op != QML_TENSOR_MV_STORE) ||
-        !qml_tensor_dequant_block(c->w_type, nullptr, nullptr) ||
+        !qml_tensor_dequant_experts_block(c->w_type, nullptr, nullptr) ||
         (in_bf ? c->in_nb1 < QML_CAST(size_t, c->k) * 2 || c->in_nb1 % 16 : c->in_type != QML_TENSOR_T_F32) || c->op > QML_TENSOR_MV_ADD)
         return QML_TENSOR_E_ARG;
     // the plan of the pass's rows range: powers of two from 256 up to max_tokens (an algorithm chosen for 1,024 rows ran 257

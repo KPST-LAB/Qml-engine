@@ -295,6 +295,63 @@ __global__ void conv_step_k(const float * x, uint64_t x_ts, const float * w, con
 }
 
 //------------------------------------------------------------
+//Func : conv_chain_k
+//conv_step_k for sequences of several tokens in a decode step (qml_tensor_conv_t.chain): token by token with conv_step_k's sums,
+//the history after each token written at its row's slot_out_dev
+//  in: as conv_step_k; the device tables by token row
+// out: none
+//------------------------------------------------------------
+__global__ void conv_chain_k(const float * x, uint64_t x_ts, const float * w, const float * state_in, float * state_out, float * out, uint64_t out_ts,
+                             uint32_t ch, uint32_t K, uint32_t dil, uint32_t silu, const ctab_t tab, const uint32_t * slot_dev, uint32_t slot_ds,
+                             const uint32_t * slot_out_dev, uint32_t l2_heads, float l2_eps, float * l2_q, float * l2_k)
+{
+    __shared__ float l2v[CT];
+    __shared__ float l2s;
+    const uint32_t tok0 = tab.tok[blockIdx.x], n = tab.len[blockIdx.x], c = blockIdx.y * CT + threadIdx.x, H = (K - 1) * dil;
+    const bool l2 = blockIdx.y < 2 * l2_heads;                  // a Q or K head: the whole block (CT = 128 channels) is its head
+    if (c >= ch)
+        return;
+    const float * hs = state_in + (QML_CAST(size_t, slot_dev[QML_CAST(size_t, tok0) * slot_ds]) * ch + c) * H;
+    float hv[k_max_hist + 1], wv[8];
+    for (uint32_t m = 0; m < H; m++)
+        hv[m] = hs[m];
+    for (uint32_t j = 0; j < K; j++)
+        wv[j] = w[QML_CAST(size_t, c) * K + j];
+    qml_tensor_griddep_wait();
+    for (uint32_t t = 0; t < n; t++)
+    {
+        const size_t tok = QML_CAST(size_t, tok0) + t;
+        hv[H] = x[tok * x_ts + c];
+        float s = 0.f;
+        for (uint32_t j = 0; j < K; j++)
+            s += wv[j] * hv[j * dil];
+        const float o = silu ? s / (1.f + expf(-s)) : s;
+        out[tok * out_ts + c] = o;
+        if (l2)
+        {
+            l2v[threadIdx.x] = o;
+            __syncthreads();
+            if (threadIdx.x < 32)
+            {
+                float a = 0.f;
+                for (uint32_t l = threadIdx.x; l < CT; l += 32)
+                    a += l2v[l] * l2v[l];
+                const float sc = rsqrtf(fmaxf(warp_sum(a), l2_eps * l2_eps));
+                if (!threadIdx.x)
+                    l2s = sc;
+            }
+            __syncthreads();
+            float * q = blockIdx.y < l2_heads ? l2_q : l2_k;
+            q[(tok * l2_heads + blockIdx.y % l2_heads) * CT + threadIdx.x] = o * l2s;
+            __syncthreads();
+        }
+        float * ho = state_out + (QML_CAST(size_t, slot_out_dev[tok * slot_ds]) * ch + c) * H;
+        for (uint32_t m = 0; m < H; m++)
+            ho[m] = hv[m] = hv[m + 1];
+    }
+}
+
+//------------------------------------------------------------
 //Func : l2norm_k
 //one warp per (token, head) row
 //  in: x, x_ts, n, heads, d, eps; out
@@ -815,6 +872,16 @@ qml_tensor_status_t qml_tensor_conv(const qml_tensor_conv_t * p, const qml_tenso
             rows += tab.len[s];
         }
         tab.seq0 = s0 * p->slot_dev_stride;
+        if (p->chain)
+        {
+            if (p->tok_next || ob || !p->slot_dev || !p->slot_out_dev)
+                return QML_TENSOR_E_ARG;
+            qml_tensor_launch(conv_chain_k, dim3(n, cbk), dim3(CT), 0, st, p->x, p->x_ts, p->w, p->state_in, p->state_out, p->out, p->out_ts, p->ch,
+                              p->K, dil, p->silu, tab, p->slot_dev, p->slot_dev_stride, p->slot_out_dev, p->l2_heads, p->l2_eps, p->l2_q, p->l2_k);
+            if (cudaGetLastError() != cudaSuccess)
+                return QML_TENSOR_E_CUDA;
+            continue;
+        }
         if (maxn == 1 && !ob)
         {
             const dim3 gs(n, cbk);

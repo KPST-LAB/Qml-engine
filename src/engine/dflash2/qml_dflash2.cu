@@ -66,6 +66,7 @@ struct dflash2
     const qml_device_ops_t * ops = nullptr;
     uint32_t E = 0, L = 0, HQ = 0, HKV = 0, D = 0, F = 0, B = 16, KS = 2, GS = 16, R = 256, TOPK = 16, W = 0, n_tap = 0;
     float eps = 1e-5f, rope_base = 10000.0f;
+    uint32_t causal = 0;                              // dflash.attention.causal: a block's row reads the block's rows up to its own
     int32_t mask_id = -1;
     std::vector<uint32_t> taps;
     std::vector<layer_t> layers;
@@ -198,11 +199,11 @@ __global__ void tag_k(int32_t * tag, uint32_t W, int32_t pos0, uint32_t T)
 //------------------------------------------------------------
 //Func : attn_k
 //one query row i (position n + i) and head: the context rows at positions n + i - W + 1 .. n - 1 found in the window, then
-//the block's B rows (non-causal), each key's score q . k / sqrt(D), softmax, the V rows' sum; 4 warps, each its keys with an
+//the block's B rows (causal: those up to row i), each key's score q . k / sqrt(D), softmax, the V rows' sum; 4 warps, each its keys with an
 //online softmax, merged at the end. D = 128 (lane: 4 values)
 //------------------------------------------------------------
 __global__ void __launch_bounds__(128) attn_k(const float * q, const float * kc, const float * vc, const int32_t * tag, uint32_t W, const float * kb,
-                                              const float * vb, uint32_t B, uint32_t HQ, uint32_t HKV, int32_t n, float scale, float * out)
+                                              const float * vb, uint32_t B, uint32_t HQ, uint32_t HKV, int32_t n, float scale, float * out, uint32_t causal)
 {
     const uint32_t i = blockIdx.y, hq = blockIdx.x, hk = hq / (HQ / HKV), lane = threadIdx.x & 31, wi = threadIdx.x >> 5;
     const uint32_t D = 128, kvw = HKV * D;
@@ -227,6 +228,8 @@ __global__ void __launch_bounds__(128) attn_k(const float * q, const float * kc,
             continue;
         take(kc + QML_CAST(size_t, e) * kvw + hk * D, vc + QML_CAST(size_t, e) * kvw + hk * D);
     }
+    if (causal)                                                    // the block's rows up to the query's own
+        B = i + 1;
     for (uint32_t j = wi; j < B; j += 4)
         take(kb + QML_CAST(size_t, j) * kvw + hk * D, vb + QML_CAST(size_t, j) * kvw + hk * D);
     __shared__ float sm[4], sl[4], sa[4][128];
@@ -457,6 +460,8 @@ dflash2 * dflash2_open(const char * path, const dflash2_target_t & t, uint32_t n
     d->B = u32("dflash.block_size", 16), d->KS = u32("dflash.conv_kernel_size", 0), d->GS = u32("dflash.conv_group_size", 0);
     d->R = u32("dflash.selector_rank", 0), d->TOPK = u32("dflash.selector_top_k", 0), d->W = u32("dflash.attention.sliding_window", 0);
     d->eps = f32("dflash.attention.layer_norm_rms_epsilon", 1e-5f), d->rope_base = f32("dflash.rope.freq_base", 10000.0f);
+    const int64_t kc = qml_gguf_find_key(gg, "dflash.attention.causal");
+    d->causal = kc >= 0 && qml_gguf_get_val_bool(gg, kc) ? 1u : 0u;
     const int64_t km = qml_gguf_find_key(gg, "tokenizer.ggml.mask_token_id");
     d->mask_id = km < 0 ? -1 : QML_CAST(int32_t, qml_gguf_get_val_u32(gg, km));
     if (d->E != t.n_embd || !d->L || !d->HQ || !d->HKV || d->D != 128 || d->HQ % d->HKV || !d->F || d->B < 2 || d->B > 64 || !d->KS || !d->GS ||
@@ -587,13 +592,35 @@ dflash2 * dflash2_open(const char * path, const dflash2_target_t & t, uint32_t n
     {
         const char * name = k ? "selector_successor.weight" : "selector_predecessor.weight";
         auto it = byname.find(name);
-        if (it == byname.end() || qml_gguf_get_tensor_type(gg, it->second) != QML_TENSOR_T_BF16 ||
-            qml_gguf_get_tensor_size(gg, it->second) != QML_CAST(size_t, t.n_vocab) * d->R * 2 || !read_t(it->second))
+        const size_t nv = QML_CAST(size_t, t.n_vocab) * d->R;
+        const int ty = it == byname.end() ? -1 : QML_CAST(int, qml_gguf_get_tensor_type(gg, it->second));
+        const bool q8 = ty == QML_TENSOR_T_Q8_0 && d->R % 32 == 0;
+        if ((ty != QML_TENSOR_T_BF16 && !q8) || qml_gguf_get_tensor_size(gg, it->second) != (q8 ? nv / 32 * 34 : nv * 2) || !read_t(it->second))
         {
             miss = name;
             break;
         }
         std::vector<uint16_t> & v = k ? d->sel_next : d->sel_prev;
+        if (q8)
+        {
+            // Q8_0 blocks (f16 scale, 32 codes) to bf16, rounded to nearest even
+            v.resize(nv);
+            for (size_t b = 0; b < nv / 32; b++)
+            {
+                const uint8_t * bk = buf.data() + b * 34;
+                __half hf;
+                memcpy(&hf, bk, 2);
+                const float dl = __half2float(hf);
+                for (int i = 0; i < 32; i++)
+                {
+                    const float f = dl * QML_CAST(float, QML_CAST(int8_t, bk[2 + i]));
+                    uint32_t u;
+                    memcpy(&u, &f, 4);
+                    v[b * 32 + i] = QML_CAST(uint16_t, (u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+                }
+            }
+            continue;
+        }
         v.resize(buf.size() / 2);
         memcpy(v.data(), buf.data(), buf.size());
     }
@@ -748,15 +775,15 @@ int32_t draw_candidate(const int32_t * id, const float * score, uint32_t K, cons
 //Func : dflash2_draft
 //------------------------------------------------------------
 int dflash2_draft(dflash2 * d, uint32_t S, const uint32_t * slot, const int32_t * anchor, const int32_t * pos, const qml_sampling_params_t * const * sampling, uint32_t n,
-                  int32_t * const * out, std::string & err)
+                  int32_t * const * out, std::string & err, float * const * conf)
 {
     if (S == 0 || S > k_blocks || n == 0 || n > d->B - 1 || S * n > d->B)
         return err = "drafter: arguments", -1;
     for (uint32_t s = 0; s < S; s++)
         if (slot[s] >= d->n_slots || anchor[s] < 0)
             return err = "drafter: arguments", -1;
-    const uint32_t E = d->E, B = d->B, T = S * B, HQD = d->HQ * d->D, KVD = d->HKV * d->D, G = E / d->GS, P = 2 * d->KS * G, V = d->t.n_vocab;
-    // the blocks: the anchor, then masks
+    const uint32_t E = d->E, B = d->causal ? n + 1 : d->B, T = S * B, HQD = d->HQ * d->D, KVD = d->HKV * d->D, G = E / d->GS, P = 2 * d->KS * G, V = d->t.n_vocab;
+    // the blocks: the anchor, then masks (causal: only the rows read, the ones after change nothing)
     int32_t * hid = QML_PTR_CAST(int32_t *, d->pin);
     for (uint32_t i = 0; i < T; i++)
         hid[i] = i % B ? d->mask_id : anchor[i / B];
@@ -790,7 +817,7 @@ int dflash2_draft(dflash2 * d, uint32_t S, const uint32_t * slot, const int32_t 
             rope_neox_k<<<dim3(d->HQ, B), 64, 0, d->st>>>(d->q + qo, d->HQ, d->D, pos[s], d->rope_base);
             rope_neox_k<<<dim3(d->HKV, B), 64, 0, d->st>>>(d->kb + ko, d->HKV, d->D, pos[s], d->rope_base);
             attn_k<<<dim3(d->HQ, B), 128, 0, d->st>>>(d->q + qo, d->kc[slot[s]] + lo, d->vc[slot[s]] + lo, d->tag[slot[s]], d->W, d->kb + ko, d->vb + ko, B, d->HQ, d->HKV,
-                                                      pos[s], scale, d->att + qo);
+                                                      pos[s], scale, d->att + qo, d->causal);
         }
         if (mm(d, y.wo, d->att, HQD, T, d->o, E, true) != 0)
             return err = "drafter: attention output", -1;
@@ -826,8 +853,8 @@ int dflash2_draft(dflash2 * d, uint32_t S, const uint32_t * slot, const int32_t 
     topk_merge_k<16><<<nr, 256, 0, d->st>>>(d->ti, d->tv, k_parts, d->cand, d->cval, d->TOPK);
     uint8_t * hp = QML_PTR_CAST(uint8_t *, d->pin);
     int32_t * hc = QML_PTR_CAST(int32_t *, hp);
-    float * hv = QML_PTR_CAST(float *, hp + QML_CAST(size_t, B) * d->TOPK * 4);
-    float * hs = QML_PTR_CAST(float *, hp + QML_CAST(size_t, B) * d->TOPK * 8);
+    float * hv = QML_PTR_CAST(float *, hp + QML_CAST(size_t, d->B) * d->TOPK * 4);
+    float * hs = QML_PTR_CAST(float *, hp + QML_CAST(size_t, d->B) * d->TOPK * 8);
     if (cudaMemcpyAsync(hc, d->cand, QML_CAST(size_t, nr) * d->TOPK * 4, cudaMemcpyDeviceToHost, d->st) != cudaSuccess ||
         cudaMemcpyAsync(hv, d->cval, QML_CAST(size_t, nr) * d->TOPK * 4, cudaMemcpyDeviceToHost, d->st) != cudaSuccess ||
         cudaMemcpyAsync(hs, d->sel, QML_CAST(size_t, nr) * d->R * 4, cudaMemcpyDeviceToHost, d->st) != cudaSuccess ||
@@ -874,6 +901,17 @@ int dflash2_draft(dflash2 * d, uint32_t S, const uint32_t * slot, const int32_t 
         if (bt < 0)
             return err = "drafter: no candidate", -1;
         out[i / n][i % n] = bt, prev = bt;
+        if (conf)
+        {
+            double z = 0.0, w = 0.0;
+            for (uint32_t k = 0; k < K; k++)
+                if (hc[i * K + k] >= 0)
+                {
+                    const double e = exp(QML_CAST(double, sc[k]) - QML_CAST(double, best));
+                    z += e, w += hc[i * K + k] == bt ? e : 0.0;
+                }
+            conf[i / n][i % n] = QML_CAST(float, w / z);
+        }
     }
     return 0;
 }

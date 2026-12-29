@@ -326,6 +326,10 @@ typedef struct
     // its draft row to the two parts its slot does not read, so a check queued ahead and dropped leaves the state where it was.
     // Host [n_slots] (the exec's), or NULL: one row a slot, written in place
     uint8_t *               rs_half;
+    // with rs_half: the rows of one sequence a decode step may hold (a drafter's check: its token and
+    // proposals at consecutive rows, qml_runner_step_tokens). The pools then hold rs_rows + 1 parts, the state after each row
+    // in the parts after the one read, and rs_half goes to the one after the last row kept. 0: one row a sequence
+    uint32_t                rs_rows;
     const int32_t *         ban_ids;               // [n_ban] ids a sequence with qml_runner_seq_t.ban draws without (the tokens of a
     uint32_t                n_ban;                 //   script kept out of the answer, qml_sampling_params_t.block_char_china; copied at create);
                                                    //   NULL / 0: such a sequence draws from every id
@@ -667,7 +671,7 @@ QML_API void qml_runner_destroy(qml_runner_t * d);
 //------------------------------------------------------------
 //Func : qml_runner_hand_in
 //qml_serve --gpus: the next call's hidden rows come from the GPU before (qml_runner_model_t.layer_first not 0): rows of E fp32
-//values on device, ready at the event; the call copies them over NVLink after waiting for it
+//values (Mistral 5, multi-stream residual: every stream of a row; a pass's streams bf16 where the runner holds them so) on device, ready at the event; the call copies them over NVLink after waiting for it
 //  in: d; h — the rows (qml_runner_hand_out of the runner before); device — their GPU; ready — their cudaEvent_t (or NULL)
 // out: none
 //------------------------------------------------------------

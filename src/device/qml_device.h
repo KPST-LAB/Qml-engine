@@ -184,11 +184,12 @@ const qml_device_ops_t * sm90_ops(void);
 const qml_device_ops_t * sm89_ops(void);
 
 //------------------------------------------------------------
-//Func : sm86_ops, sm87_ops, sm110_ops
-//the sets of the targets without kernels of their own: their kind's set with the target's values (device/sm86, sm87, sm110)
+//Func : sm80_ops, sm86_ops, sm87_ops, sm110_ops
+//the sets of the targets without kernels of their own: their kind's set with the target's values (device/sm80, sm86, sm87, sm110)
 //  in: none
 // out: the set
 //------------------------------------------------------------
+const qml_device_ops_t * sm80_ops(void);
 const qml_device_ops_t * sm86_ops(void);
 const qml_device_ops_t * sm87_ops(void);
 const qml_device_ops_t * sm110_ops(void);

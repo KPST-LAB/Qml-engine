@@ -72,6 +72,7 @@ The main options. TAWT and RIG, the conversation memory, are on by default; the 
 | Large models | `--ple-host on\|file` | `off` | per-layer embedding tables (Qwen4: n-gram tables, about 20 GB in a Q8_0 file) in host memory or read from the model file; Qwen4-35B-A3B Q8_0 on a 48 GB GPU needs `on` |
 | Large models | `--gpus N` | `1` | the model's layers split over N GPUs |
 | Speed | `--mtp-tokens N` | `0` | tokens proposed per step by the model's own multi-token prediction layer |
+| Speed | `--draft-lookup on\|off` | `off` | `on`: faster answers that repeat text of the conversation (a file or letter with changes); same answers. Qwen4: together with `--mtp-tokens 1` |
 | Speed | `--batch-invariant on\|off` | `on` | `off`: faster kernels; a request's result may then depend on the other requests of its batch |
 | Tools | `--mcp-config F` | none | tool servers (weather, news, files) the model may call |
 | Logging | `--log-file F` | stderr | engine and server log |
@@ -182,7 +183,7 @@ nvidia-smi --query-gpu=name,compute_cap --format=csv
 ```
 
 The build finds this number by itself (step 3). As `QML_SM` it is the compute capability without the dot: `8.9` → `89`. Supported: `110` (Jetson AGX Thor), `100` (B200), `90` (H200), `89` (RTX 4090,
-RTX 40 series), `86` (RTX A6000, RTX 30 series), `87` (Jetson AGX Orin). If `nvidia-smi` is missing, install the NVIDIA
+RTX 40 series), `86` (RTX A6000, RTX 30 series), `87` (Jetson AGX Orin), `80` (A100). If `nvidia-smi` is missing, install the NVIDIA
 driver first.
 
 ### Step 2. Install the build tools and libraries
@@ -402,7 +403,7 @@ Section 5 shows how to see TAWT archive a long conversation and RIG bring an old
 The engine runs its own CUDA kernels. Kernels that use the instructions of one GPU generation are grouped in a
 *device kind* (`src/device/<kind>/`). **A build is for one GPU generation:** CMake takes it as `QML_SM`, compiles every
 library's CUDA code for that nvcc target alone, and builds the device folder of that target, `src/device/sm<QML_SM>/`,
-into one `libqml_device_sm<QML_SM>.so`. A target without kernels of its own compiles its kind's sources there (`sm86`,
+into one `libqml_device_sm<QML_SM>.so`. A target without kernels of its own compiles its kind's sources there (`sm80`, `sm86`,
 `sm87` the sm89 kind; `sm110` the sm100 kind). The other folders are not built. At start the engine checks that every GPU it uses is of that generation and refuses otherwise.
 
 | GPU generation | Example GPUs | Compute capability | `QML_SM` | CUDA target | Device kind (`.so`) |
@@ -412,6 +413,7 @@ into one `libqml_device_sm<QML_SM>.so`. A target without kernels of its own comp
 | Blackwell (embedded) | Jetson AGX Thor | 11.0 | `110` | `sm_110a` | sm100 (`libqml_device_sm110.so`) |
 | Ada Lovelace | RTX 4090, RTX 4070 Laptop | 8.9 | `89` | `sm_89` | sm89 (`libqml_device_sm89.so`) |
 | Ampere (workstation) | RTX A6000, RTX 3090 | 8.6 | `86` | `sm_86` | sm89 (`libqml_device_sm86.so`, Ampere instructions only) |
+| Ampere (data center) | A100 | 8.0 | `80` | `sm_80` | sm89 (`libqml_device_sm80.so`, Ampere instructions only) |
 | Ampere (embedded) | Jetson AGX Orin | 8.7 | `87` | `sm_87` | sm89 (`libqml_device_sm87.so`) |
 | Pascal | TITAN Xp | 6.1 | `61` | `sm_61` | sm61 (`libqml_device_sm61.so`, not in the tree yet) |
 
@@ -506,7 +508,7 @@ the libraries found outside the system folders through their run path, so they r
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `QML_SM` | the compute capability `nvidia-smi` reports on the build host (one generation); none seen: the configure step stops | the GPU generation of the build: `61`, `86`, `87`, `89`, `90`, `100`, `110` (section 2.1). It sets `CMAKE_CUDA_ARCHITECTURES` (one value) and the device kind |
+| `QML_SM` | the compute capability `nvidia-smi` reports on the build host (one generation); none seen: the configure step stops | the GPU generation of the build: `61`, `80`, `86`, `87`, `89`, `90`, `100`, `110` (section 2.1). It sets `CMAKE_CUDA_ARCHITECTURES` (one value) and the device kind |
 | `CMAKE_CUDA_ARCHITECTURES` | set from `QML_SM` | given alone with one value, it gives `QML_SM` (`100`, `100a`, `90a`, `89` ...); several values stop the configure step |
 | `CMAKE_BUILD_TYPE` | `RelWithDebInfo` | `Release`, `RelWithDebInfo` or `Debug` |
 | `QML_CUDNN_ROOT` | empty | cuDNN 9 folder (with `include/` and `lib/` or `lib64/`). Empty: the `CUDNN_ROOT` environment variable, the CUDA Toolkit and the system folders are searched |
@@ -558,7 +560,7 @@ The engine is split into one shared library per layer. Each library links only t
 | `libqml_store_pg.so` | metadata in PostgreSQL (only when libpq was found) |
 | `libqml_tensor.so` | tensor kernels: quantized blocks, norms, RoPE, matrix multiplies, experts |
 | `libqml_attention.so` | attention over the KV pool, cuDNN SDPA, encoder attention |
-| `libqml_device_sm<QML_SM>.so` | the kernels of the build's nvcc target: one of `libqml_device_sm110.so`, `libqml_device_sm100.so`, `libqml_device_sm90.so`, `libqml_device_sm89.so`, `libqml_device_sm87.so`, `libqml_device_sm86.so` (section 2.1) |
+| `libqml_device_sm<QML_SM>.so` | the kernels of the build's nvcc target: one of `libqml_device_sm110.so`, `libqml_device_sm100.so`, `libqml_device_sm90.so`, `libqml_device_sm89.so`, `libqml_device_sm87.so`, `libqml_device_sm86.so`, `libqml_device_sm80.so` (section 2.1) |
 | `libqml_runner.so` | decode steps and prefill passes of a model, layer by layer |
 | `libqml_model.so` | model files, model specs, tokenizers, chat formats |
 | `libqml_rig.so` | conversation memory search |
@@ -861,7 +863,8 @@ Tool server configuration and tool policies: [tools.md](tools.md).
 | `--image-model DIR`, `--music-model DIR` | none | on a video model's server: picture and music models beside it; the music model also beside a language model ([generation.md](generation.md)) |
 | `--date-line on\|off` | `on` | today's date in the system text of models whose template has none |
 | `--mtp-tokens N` | `0` | tokens the model's own multi-token prediction layer proposes per decode step (`0` or `1`; `1` works for Qwen4, and for Mistral 5 Flash with `--gpus 2`; `5`: DeepSeek-V4.1 DSpark drafts with `--expert-store` and `--gpus 2`, see [multi-gpu.md](multi-gpu.md) 4; `2` .. `15` with `--draft-model`) |
-| `--draft-model FILE` | none | a separate drafter GGUF beside the model (DFlash-2, arch `dflash`: Muse Glimmer 1.5's `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`); with `--mtp-tokens N` a request checks the drafter's N tokens in one step. With `--batch-invariant on` it serves any temperature, top-k, top-p and min-p and `--block-char-*`, and up to 4 requests at once share a step of 16 rows, with more the engine decodes without the drafter; with `off` one temperature-0 request without `--block-char-*`. One GPU, no `--expert-store`. With `--batch-invariant on` (default) the tokens are those of decoding without the drafter; with `off` another token may be picked where two logits are nearly equal |
+| `--draft-model FILE` | none | a separate drafter GGUF beside the model (DFlash-2, arch `dflash`: Muse Glimmer 1.5's `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, or Qwen4-35B-A3B's `Qwen4-35B-A3B-DFlash2-Q8_0.gguf` on one GPU); with `--mtp-tokens N` a request checks the drafter's N tokens in one step. With `--batch-invariant on` it serves any temperature, top-k, top-p and min-p and `--block-char-*`, and up to 4 requests at once share a step of 16 rows, with more the engine decodes without the drafter; with `off` one temperature-0 request without `--block-char-*`. One GPU, no `--expert-store`. With `--batch-invariant on` (default) the tokens are those of decoding without the drafter; with `off` another token may be picked where two logits are nearly equal |
+| `--draft-lookup on\|off` | `off` | for answers that repeat text of their conversation: a file given back with one name changed, a corrected letter. Where the last 4 tokens stood in the conversation before, the tokens that followed them there are checked, up to 15 in one decode step. The answers are those without the option, at any temperature. No second model and no GPU memory of its own. H200, Qwen3-30B-A3B, one user: file edits 2.0-2.3 times as fast (thinking on: 1.4-1.6), other answers within about 2% ([devices.md](devices.md)). Several requests decoding together use it only while each of them repeats text. One GPU, `--batch-invariant on` (default), not Mistral 5 or Nemotron; not together with `--draft-model` or `--expert-store`. **Qwen4: use it with `--mtp-tokens 1`**: the model's MTP layer proposes one token a step, and where the answer repeats text (and the MTP layer agrees) up to 15 are checked. Qwen4-35B-A3B on the H200, one user: file edits 2.2-2.5 times as fast as without both options, 1.4-1.5 times as with `--mtp-tokens 1` alone; other answers as with `--mtp-tokens 1` (within about 1%). The original BF16 model on the B200: file edits 3.8-5.1 times as fast as without both options, 2.4-3.1 times as with `--mtp-tokens 1` alone. With 8 users decoding at once it depends on the device: on the H200 (Q8_0) both options off is the fastest (568 tok/s; 527 with them), on the B200 (BF16) both on (1,384 tok/s; 1,337 with `--mtp-tokens 1` alone, 915 without both). A model with recurrent layers keeps its states for every token checked: Qwen4 takes about 4.2 GB more GPU memory at `--slots 8` (0.5 GB a slot), which the KV cache's size does not allow for; on a small GPU use fewer slots. It is meant for models whose weights are all on the GPU: with `--expert-host` leave it off (Qwen4, RTX 3080: 88-98 tok/s with it, 95-104 without) |
 | `--block-char-china on\|off\|auto` | `off` | keep Han ideographs and kana out of answers (`auto`: unless the question uses them) |
 | `--block-char-other on\|off\|auto` | `off` | keep letters of other scripts (Cyrillic, Arabic, Thai, ...) out of answers |
 | `--image-gen on\|off` | `off` | the tool `image__create` makes pictures on the model's own generation layers (models that have them) |

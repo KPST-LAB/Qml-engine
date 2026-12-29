@@ -265,6 +265,11 @@ typedef struct
     // 1: any sampling, up to 4 requests at once, the tokens of decoding without it; 0: one greedy request (the greedy ids of
     // that pass; where two logits nearly tie the pick can differ from the step-by-step decode)
     const char * draft_model;
+    // qml_serve --draft-lookup (0 = off = as before): where an answer repeats tokens of its conversation, the tokens that
+    // followed them there are checked as proposals (up to 15) in one decode step; the answer is the one without it.
+    // batch_invariant 1, one GPU, not Mistral 5 or Nemotron; not with draft_model or expert_store. With mtp_tokens 1 the MTP
+    // layer proposes where nothing is repeated
+    uint8_t      draft_lookup;
 } qml_engine_params_t;
 
 //------------------------------------------------------------

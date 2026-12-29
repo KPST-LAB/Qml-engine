@@ -31,6 +31,12 @@ std::string music_json(const mjob_t * j)
         b += ",\"vocal_language\":";
         qml_json_escape(b, j->r.language.data(), j->r.language.size());
     }
+    if (!j->r.src.empty())
+    {
+        char t[96];
+        snprintf(t, sizeof t, ",\"task_type\":\"repaint\",\"repainting_start\":%.9g,\"repainting_end\":%.9g", QML_CAST(double, j->r.start), QML_CAST(double, j->r.end));
+        b += t;
+    }
     b += ",\"error\":";
     if (j->status == "failed")
     {
@@ -84,10 +90,18 @@ void music_create(qml_server * s, evhttp_request * req, const qml_principal_t & 
         return bad.empty();
     };
     const qml_json_t * pm = jr.get("prompt"), * md = jr.get("model"), * rf = jr.get("response_format");
-    if (!pm || pm->kind != qml_json_t::STR || pm->str.empty())
-        bad = "prompt: a text";
-    else
+    // a part of an earlier piece made new, or the piece made longer: the names of the model's own API; the earlier piece's description, words
+    // and language stand for those left out
+    const qml_json_t * tt = jr.get("task_type"), * sa = jr.get("src_audio");
+    const bool repaint = tt && tt->kind == qml_json_t::STR && tt->str == "repaint";
+    if (tt && tt->kind != qml_json_t::NUL && !repaint && (tt->kind != qml_json_t::STR || tt->str != "text2music"))
+        bad = "task_type: text2music or repaint";
+    else if (!repaint && sa && sa->kind != qml_json_t::NUL)
+        bad = "src_audio: with task_type repaint only";
+    else if (pm && pm->kind == qml_json_t::STR && !pm->str.empty())
         r.prompt = pm->str;
+    else if (!repaint || (pm && pm->kind != qml_json_t::NUL))
+        bad = "prompt: a text";
     if (bad.empty() && md && md->kind == qml_json_t::STR && md->str != "ace-step-1.5")
         bad = "model: ace-step-1.5";
     if (bad.empty() && rf && (rf->kind != qml_json_t::STR || rf->str != "wav"))
@@ -111,6 +125,37 @@ void music_create(qml_server * s, evhttp_request * req, const qml_principal_t & 
     double v = 0;
     if (bad.empty() && num("seconds", 1, max_s, &v))
         r.seconds = QML_CAST(uint32_t, v);
+    if (bad.empty() && repaint)
+    {
+        std::string wav, mime, why = "a data:audio/wav;base64 URL or base64 bytes";
+        if (jr.get("seconds") && jr.get("seconds")->kind != qml_json_t::NUL)
+            bad = "seconds: not with task_type repaint (repainting_end past the earlier piece makes it longer)";
+        else if (sa && sa->kind == qml_json_t::STR && (data_url(sa->str, &wav, &mime) || (b64_decode(sa->str, &wav) && !wav.empty())))
+            why = music_source(wav, r);
+        if (bad.empty() && !why.empty())
+            bad = "src_audio: " + why;
+        const double len = r.seconds;
+        double lo = 0, hi = -1;
+        for (const auto & [key, to] : { std::pair<const char *, double *>{ "repainting_start", &lo }, { "repainting_end", &hi } })
+            if (const qml_json_t * x = jr.get(key); x && x->kind != qml_json_t::NUL && bad.empty())
+            {
+                if (x->kind != qml_json_t::NUM || !std::isfinite(x->num))
+                    bad = std::string(key) + ": seconds";
+                else
+                    *to = x->num;
+            }
+        if (hi < 0)
+            hi = len;                                        // as the model's own API: -1 is the end of the piece
+        if (bad.empty() && (lo < 0 || lo > len || hi > max_s || hi - lo < 1))
+            bad = "repainting_start, repainting_end: at least 1 second, start 0 .. " + std::to_string(QML_CAST(uint32_t, len)) + " (the earlier piece's length), end at most " +
+                  std::to_string(max_s);
+        if (bad.empty())
+        {
+            if (hi > len)
+                hi = std::ceil(hi), r.seconds = QML_CAST(uint32_t, hi);
+            r.start = QML_CAST(float, lo), r.end = QML_CAST(float, hi);
+        }
+    }
     if (bad.empty() && num("num_inference_steps", 1, 200, &v))
         r.steps = QML_CAST(uint32_t, v);
     if (bad.empty() && num("seed", 0, 9007199254740992.0, &v))

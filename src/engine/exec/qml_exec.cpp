@@ -189,6 +189,17 @@ struct qml_exec
     std::vector<layer_t>       L;
     std::vector<int32_t>       rs_pos;        // per slot: position the recurrent states (or the ring) stand at
     std::vector<uint64_t>      rs_owner;      // per slot: session whose states they are
+    std::vector<double>        dft_row_us;            // with rs_rows: a check's time by its rows, us (0: not met; draft_keep)
+    uint32_t                   dft_rest = 0, dft_rest_n = 0;   // checks left without the drafter, the length of the last such rest (draft_keep)
+    double                     dft_gain = 1.1;        // tokens a time with the drafter against without it, a running mean
+    bool                       dft_warm = false;      // the last pass was a check: this one's time counts (after a prompt the expert cache is another)
+    uint32_t                   dft_checks = 0;        // checks since the last one without proposals (draft_keep)
+    bool                       dft_probe = false;     // the next proposals are all sent
+    double                     dft_draw_us = 0.0;     // the drafter's time for a check's proposals, us
+    double                     dft_held[10][2] = {};  // per tenth of the drafter's share: proposals decided, those kept (fading counts)
+    std::vector<std::vector<float>> dft_conf;         // per slot: the shares of the proposals sent
+    uint32_t                   rs_rows = 0;           // --draft-model / --draft-lookup with recurrent states: rows of a sequence in a check (qml_runner_model_t.rs_rows)
+    std::vector<uint32_t>      rs_back;               // with rs_rows, per slot: rows its states can go back (rs_rewind)
     std::vector<uint8_t>       rs_half;       // per slot: the part of the state pools its recurrent / n-gram states are in (pools of
                                               // 2 n_slots rows: MTP, step overlap; 3 n_slots: both; qml_runner_model_t.rs_half), or
                                               // empty: one row a slot
@@ -262,7 +273,7 @@ struct qml_exec
     uint64_t                   ring_span = 0;         // bytes between two slots (ring_r x ring_stride)
     uint64_t                   ring_budget = 0;       // qml_exec_create's ring_bytes
     void *                     runner_rs = nullptr;   // recurrent states of every layer and slot
-    std::vector<void *>        rs_gpu;                // --gpus, Mistral 5: each recurrent layer's states on its own GPU instead
+    std::vector<void *>        rs_gpu;                // --gpus: each recurrent layer's states on its own GPU instead
     void *                     mtp_tok = nullptr;     // --gpus with MTP: the token table's copy on the last GPU (runner_open)
     void *                     runner_kb = nullptr;   // k_b of an older deepseek2 GGUF (attn_kv_b split at load, split_kv_b)
     void *                     runner_ple = nullptr;  // per-layer embedding of kind QML_PLE_NGRAM: each such layer's multipliers, table
@@ -273,12 +284,13 @@ struct qml_exec
     // weights the runner reads in another type or joined (wconv_plan): their device copies, and per copy the model tensor (its
     // file bytes in the host arena), the kind and the second tensor of a join
     void *                     wconv_mem = nullptr;
+    std::vector<void *>        wconv_gpu, ple_gpu;        // --gpus: per GPU its layers' converted copies, per n-gram layer its runner_ple part
     struct wconv_t
     {
         uint32_t i = 0, j = 0;                        // model tensor; join: the tensor whose rows follow
         int      kind = 0;                            // 1: block format -> bf16, 2: f16 / bf16 -> f32, 3: rows of i then rows of j, 4: rows packed,
-                                                      // 5: Q8_0 -> QML_TENSOR_T_Q8_0R
-        void *   src = nullptr, * src2 = nullptr;     // their bytes in the host arena (device address of src for kind 1)
+                                                      // 5: Q8_0 -> QML_TENSOR_T_Q8_0R, 6: f16 / bf16 -> Q8_0
+        void *   src = nullptr, * src2 = nullptr;     // their bytes in the host arena (device address of src for kinds 1 and 6)
     };
     std::vector<wconv_t>       wconv;
     // qml_serve --gpus (qml_exec_create's n_gpus above 1): the layers split over GPUs 0 .. n_gpus - 1, one runner a GPU. GPU g
@@ -662,7 +674,7 @@ qml_status_t qml_exec_create(const qml_model_base_t * m, qml_backend_t * be, qml
                              uint32_t n_ban, int ple_host, int expert_host, uint64_t expert_keep_bytes, uint32_t expert_keep_rows,
                              uint64_t expert_lend_bytes, uint32_t n_ban_first, uint64_t ring_bytes, uint32_t n_ban_simplified,
                              uint32_t n_ban_other, uint32_t expert_cpu, const char * expert_store, const char * engram_path, uint32_t n_gpus,
-                             uint32_t expert_peer)
+                             uint32_t expert_peer, uint32_t n_lookup)
 {
     *out = nullptr;
     if (n_gpus > 2 && (m->arch == QML_ARCH_DEEPSEEK41 || (expert_store && *expert_store)))
@@ -743,8 +755,8 @@ qml_status_t qml_exec_create(const qml_model_base_t * m, qml_backend_t * be, qml
     x->n_ban_first = std::min<uint32_t>(n_ban_first, n_china);
     x->n_ban_simplified = std::min<uint32_t>(n_ban_simplified, n_china - x->n_ban_first);
     x->ring_budget = ring_bytes;
-    x->mtp = mtp_tokens && h.mtp_layers && !h.n_layer_kv_from_start ? 1u : 0u;   // one MTP layer: one token per step
-    x->dft_n = !x->mtp && mtp_tokens > 1 ? mtp_tokens : 0u;   // --draft-model's proposals (its decode step rows: runner_open)
+    x->mtp = mtp_tokens == 1 && h.mtp_layers && !h.n_layer_kv_from_start ? 1u : 0u;   // one MTP layer: one token per step (more: --draft-model)
+    x->dft_n = n_lookup ? n_lookup : !x->mtp && mtp_tokens > 1 ? mtp_tokens : 0u;   // --draft-lookup's or --draft-model's proposals (their decode step rows: runner_open)
     x->m = m;
     x->be = be;
     x->pool = pool;
@@ -783,11 +795,12 @@ qml_status_t qml_exec_create(const qml_model_base_t * m, qml_backend_t * be, qml
     if (x->n_gpus > 1)
     {
         const char * no = be->kind != QML_BACKEND_CUDA || be->device_index != 0 ? "a CUDA backend on device 0"
-                          : (h.full_attn_interval || h.ssm_d_state) && sp->layer != QML_SPEC_LAYER_WIDE ? "recurrent layers"   // Mistral 5: states per GPU, streams handed on
+                          // Mistral 5 and the gated multi-stream residual (Qwen4): states per GPU, streams handed on
+                          : (h.full_attn_interval || h.ssm_d_state) && sp->layer != QML_SPEC_LAYER_WIDE && sp->mhc != QML_SPEC_MHC_GATED ? "recurrent layers"
                           : mla || ds2 ? "latent attention (MLA)"
-                          : sp->mhc ? "the multi-stream residual"
-                          : h.n_embd_per_layer || h.ple_kind == QML_PLE_NGRAM || ple_host ? "per-layer embeddings"
-                          : x->mtp && sp->layer != QML_SPEC_LAYER_WIDE ? "MTP layers (--mtp-tokens)"
+                          : sp->mhc && sp->mhc != QML_SPEC_MHC_GATED ? "the multi-stream residual without gates"
+                          : h.n_embd_per_layer || ((h.ple_kind == QML_PLE_NGRAM || ple_host) && sp->mhc != QML_SPEC_MHC_GATED) ? "per-layer embeddings"
+                          : x->mtp && sp->layer != QML_SPEC_LAYER_WIDE && sp->mhc != QML_SPEC_MHC_GATED ? "MTP layers (--mtp-tokens)"
                           : kv_dtype == QML_DTYPE_I8 ? "int8 KV (--kv-dtype int8)"
                           : n_gpus > h.n_layer ? "more GPUs than layers" : nullptr;
         if (no)
@@ -964,8 +977,8 @@ void qml_exec_destroy(qml_exec_t * x)
         return;
     }
     free_stages(x);
-    if (x->dft)
-        qml_log(QML_LOG_INFO, "exec", "--draft-model: %llu steps, %llu proposals, %llu accepted (%.2f tokens a step)", QML_CAST(unsigned long long, x->dft_steps),
+    if (x->dft || x->dft_steps)
+        qml_log(QML_LOG_INFO, "exec", "proposals checked: %llu steps, %llu proposals, %llu accepted (%.2f tokens a step)", QML_CAST(unsigned long long, x->dft_steps),
                 QML_CAST(unsigned long long, x->dft_proposed), QML_CAST(unsigned long long, x->dft_accepted),
                 x->dft_steps ? 1.0 + QML_CAST(double, x->dft_accepted) / QML_CAST(double, x->dft_steps) : 0.0);
     if (x->dft_steps)
@@ -978,6 +991,9 @@ void qml_exec_destroy(qml_exec_t * x)
     cudaFree(x->warena);
     host_free(x->harena, x->harena_bytes, x->harena_mmap);
     cudaFree(x->wconv_mem);
+    for (std::vector<void *> * v : { &x->wconv_gpu, &x->ple_gpu })
+        for (void * p : *v)
+            cudaFree(p);
     cudaFree(x->runner_yarn);
     cudaFree(x->runner_rs);
     for (void * p : x->rs_gpu)
@@ -1144,6 +1160,7 @@ bool dec_model_fill(qml_exec * x, std::vector<qml_runner_layer_t> & L, const qml
     m.dec_bf16_mma = qml_env_int(QML_ENV_DEC_BF16_MMA, qml_gpu_tune(QML_CAST(int, x->be->device_index))->dec_bf16_mma || is_mhc_bf16(x, L)) ? 1u : 0u;
     m.dec_overlap = x->dec_overlap && (x->n_gpus == 1 || x->mtp) ? 1u : 0u;                   // runner_open
     m.rs_half = x->rs_half.empty() ? nullptr : x->rs_half.data();
+    m.rs_rows = x->rs_half.empty() ? 0u : x->rs_rows;
     m.batch_invariant = x->batch_invariant ? 1u : 0u;
     m.max_graphs = x->graph_cache;
     m.eog_ids = x->m->vocab.eog_ids, m.n_eog = x->m->vocab.n_eog;   // ignore_eos rows drawn on the GPU (qml_runner_seq_t.ignore_eog)
@@ -1270,6 +1287,12 @@ void runner_close(qml_exec * x)
     cudaFree(x->warena), x->warena = nullptr;
     host_free(x->harena, x->harena_bytes, x->harena_mmap), x->harena = nullptr;
     cudaFree(x->wconv_mem), x->wconv_mem = nullptr;
+    for (std::vector<void *> * v : { &x->wconv_gpu, &x->ple_gpu })
+    {
+        for (void * p : *v)
+            cudaFree(p);
+        v->clear();
+    }
     x->wconv.clear();
     cudaFree(x->runner_yarn), x->runner_yarn = nullptr;
     cudaFree(x->kv_blk), x->kv_blk = nullptr;
@@ -1499,7 +1522,9 @@ uint64_t row_bytes_of(int type, int64_t n)
 //the weights of a gated multi-stream residual model the runner reads in other types than the file's (GGUF qwen4exp): the
 //sites' down / up / inject weights, the final read's and the n-gram embedding's key / value in a block format go to bf16
 //(the runner's checks: bf16 or f32; on compute capability 8.x and 11.x the hyper-connections' Q8_0 weights to QML_TENSOR_T_Q8_0R rows), the n-gram conv in f16 to f32, and an indexer's K rows kept apart (QML_ROLE_IDX_K)
-//join its Q rows (QML_ROLE_IDX_QK). Their file bytes go to the host arena (wconv_run converts them after the load)
+//join its Q rows (QML_ROLE_IDX_QK). An MTP layer's F16 / BF16 experts beside quantized ones in the stack (Qwen4-35B-A3B-NVFP4) go
+//to Q8_0: the runner takes float experts only when every layer has them (float_exps), and this layer only proposes tokens, so
+//the answers stay the stack's. Their file bytes go to the host arena (wconv_run converts them after the load)
 //  in: x; mb — model; per (out) — per model tensor: 0, or 1 + its index in x->wconv
 // out: none (x->wconv)
 //------------------------------------------------------------
@@ -1537,6 +1562,11 @@ void wconv_plan(qml_exec * x, const qml_model_base_t * mb, std::vector<uint32_t>
         }
         return true;
     };
+    const auto float_type = [](const qml_tensor_desc_t & d) { return d.dtype == QML_DTYPE_F16 || d.dtype == QML_DTYPE_BF16; };
+    bool quant_exps = false;                                 // the stack has quantized experts
+    for (uint32_t i = 0; i < mb->n_tensors && x->mtp && !quant_exps; i++)
+        quant_exps = expert_role(mb->tensors[i].role) && mb->tensors[i].layer >= 0 &&
+                     QML_CAST(uint32_t, mb->tensors[i].layer) < mb->hparams.n_layer && !float_type(mb->tensors[i]);
     for (uint32_t i = 0; i < mb->n_tensors; i++)
     {
         const qml_tensor_desc_t & d = mb->tensors[i];
@@ -1554,6 +1584,9 @@ void wconv_plan(qml_exec * x, const qml_model_base_t * mb, std::vector<uint32_t>
         else if ((r == QML_ROLE_MTP_FC_EMBD || r == QML_ROLE_MTP_FC_HIDDEN) && gt >= 0 && d.n_dims == 2 && d.ne[1] > 0 && row_bytes_of(gt, d.ne[0]) &&
                  d.n_bytes / QML_CAST(uint64_t, d.ne[1]) > row_bytes_of(gt, d.ne[0]))
             c.kind = 4;                                       // a column view of a wider matrix (GGUF qwen4exp eh_proj): its rows packed
+        else if (quant_exps && expert_role(d.role) && d.layer >= 0 && QML_CAST(uint32_t, d.layer) >= mb->hparams.n_layer && float_type(d) &&
+                 d.ne[0] % 256 == 0)
+            c.kind = 6;
         else if (r == QML_ROLE_IDX_QK)
             for (uint32_t j = 0; j < mb->n_tensors && !c.kind; j++)
                 if (mb->tensors[j].role == QML_ROLE_IDX_K && mb->tensors[j].layer == d.layer && mb->tensors[j].dtype == d.dtype &&
@@ -1573,10 +1606,10 @@ void wconv_plan(qml_exec * x, const qml_model_base_t * mb, std::vector<uint32_t>
 //------------------------------------------------------------
 //Func : wconv_run
 //the copies wconv_plan planned, from the loaded file bytes in the host arena into their device copies (x->wh)
-//  in: x — executor (weights loaded)
-// out: true when every copy is made
+//  in: x — executor (weights loaded); tdev — per model tensor its GPU (--gpus)
+// out: true when every copy is made (device 0 current again with --gpus)
 //------------------------------------------------------------
-bool wconv_run(qml_exec * x)
+bool wconv_run(qml_exec * x, const std::vector<uint8_t> & tdev)
 {
     const qml_model_base_t * mb = x->m;
     for (const qml_exec::wconv_t & c : x->wconv)
@@ -1584,7 +1617,9 @@ bool wconv_run(qml_exec * x)
         const qml_tensor_desc_t & d = mb->tensors[c.i];
         const qml_runner_w_t & w = x->wh[c.i];
         const uint64_t rows = QML_CAST(uint64_t, d.ne[1]) * QML_CAST(uint64_t, std::max<int64_t>(d.ne[2], 1));
-        bool ok = true;
+        bool ok = x->n_gpus <= 1 || cudaSetDevice(QML_CAST(int, tdev[c.i])) == cudaSuccess;
+        if (!ok)
+            return false;
         if (c.kind == 1)
             ok = qml_tensor_dequant_bf16(qml_gguf_dtype_to_ggml(QML_CAST(qml_dtype_t, d.dtype)), c.src, d.n_bytes / rows, rows, w.ne0,
                                          QML_CONST_CAST(void *, w.data), nullptr) == QML_TENSOR_OK;
@@ -1617,6 +1652,22 @@ bool wconv_run(qml_exec * x)
                 }
             ok = cudaMemcpy(QML_CONST_CAST(void *, w.data), o.data(), o.size(), cudaMemcpyHostToDevice) == cudaSuccess;
         }
+        else if (c.kind == 6)
+        {
+            // Q8_0R rows made on the GPU in the copy's own memory (the same bytes a row), then each row as 34-byte blocks
+            const uint64_t K = QML_CAST(uint64_t, w.ne0), rb = K / 32 * 34;
+            std::vector<uint8_t> s(rb * rows), o(rb * rows);
+            ok = qml_tensor_quant_weight(d.dtype == QML_DTYPE_F16 ? QML_TENSOR_T_F16 : QML_TENSOR_T_BF16, c.src, d.n_bytes / rows, rows, w.ne0,
+                                         QML_TENSOR_T_Q8_0R, QML_CONST_CAST(void *, w.data), rb, nullptr) == QML_TENSOR_OK &&
+                 cudaMemcpy(s.data(), w.data, s.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+            for (uint64_t r = 0; r < rows && ok; r++)
+                for (uint64_t b = 0; b < K / 32; b++)
+                {
+                    memcpy(&o[r * rb + b * 34 + 2], &s[r * rb + b * 32], 32);
+                    memcpy(&o[r * rb + b * 34], &s[r * rb + K + b * 2], 2);
+                }
+            ok = ok && cudaMemcpy(QML_CONST_CAST(void *, w.data), o.data(), o.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+        }
         else if (c.kind == 4)
         {
             const uint64_t sb = d.n_bytes / rows;            // the view's row stride in the file
@@ -1629,7 +1680,10 @@ bool wconv_run(qml_exec * x)
         if (!ok)
             return false;
     }
-    return cudaDeviceSynchronize() == cudaSuccess;
+    for (uint32_t g = 1; g < x->n_gpus; g++)
+        if (cudaSetDevice(QML_CAST(int, g)) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess)
+            return false;
+    return (x->n_gpus <= 1 || cudaSetDevice(0) == cudaSuccess) && cudaDeviceSynchronize() == cudaSuccess;
 }
 
 //------------------------------------------------------------
@@ -1973,6 +2027,18 @@ const char * expert_resident(qml_exec * x, const qml_model_base_t * mb, std::vec
 }
 
 //------------------------------------------------------------
+//Func : last_role
+//  in: role — a model-level tensor's
+// out: true — qml_serve --gpus keeps it on the last GPU: the final norm, the output layer, the streams' final read (Mistral 5,
+//      the gated multi-stream residual)
+//------------------------------------------------------------
+bool last_role(int role)
+{
+    return role == QML_ROLE_OUTPUT || role == QML_ROLE_OUTPUT_NORM || role == QML_ROLE_WIDE_READ || role == QML_ROLE_MHC_OUT_NORM ||
+           role == QML_ROLE_MHC_OUT_DOWN || role == QML_ROLE_MHC_OUT_UP;
+}
+
+//------------------------------------------------------------
 //Func : split_layers
 //qml_serve --gpus: the layers split over x->n_gpus GPUs in order so that each GPU holds about the same bytes of weights:
 //its layers' tensors (the experts only when they stay on the device: not with --expert-host), the token table on GPU 0, the
@@ -1991,12 +2057,12 @@ const char * split_layers(qml_exec * x)
     for (uint32_t i = 0; i < mb->n_tensors; i++)
     {
         const qml_tensor_desc_t & d = mb->tensors[i];
-        if (x->expert_host && expert_role(d.role))
-            continue;                                     // in the host arena
+        if ((x->expert_host && expert_role(d.role)) || ((x->ple_host || x->host_budget) && d.role == QML_ROLE_PLE_TABLE))
+            continue;                                     // in host memory (the arena, or the n-gram tables in the model file)
         const uint64_t b = (d.n_bytes + 255) / 256 * 256;
         if (d.layer >= 0 && QML_CAST(uint32_t, d.layer) < nl)
             lb[QML_CAST(size_t, d.layer)] += b;
-        else if (d.layer < 0 && d.role != QML_ROLE_OUTPUT && d.role != QML_ROLE_OUTPUT_NORM)
+        else if (d.layer < 0 && !last_role(d.role))
             first += b;
         else
             last += b;
@@ -2085,9 +2151,7 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
     std::vector<void *> stage(stage_total.size(), nullptr);
     if (!why && x->n_gpus > 1)
     {
-        if (!x->wconv.empty())
-            why = "--gpus: weights read in another type (converted copies)";
-        else if (qml_model_find(mb, QML_ROLE_OUTPUT, -1) < 0)
+        if (qml_model_find(mb, QML_ROLE_OUTPUT, -1) < 0)
             why = "--gpus: an output layer tied to the token table (the table is on GPU 0, the logits on the last)";
         else
             why = split_layers(x);
@@ -2096,11 +2160,11 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
             const qml_tensor_desc_t & d = mb->tensors[i];
             if (d.layer >= 0)
                 tdev[i] = QML_CAST(uint32_t, d.layer) < h.n_layer ? x->layer_dev[QML_CAST(size_t, d.layer)] : QML_CAST(uint8_t, x->n_gpus - 1);
-            else if (d.role == QML_ROLE_OUTPUT || d.role == QML_ROLE_OUTPUT_NORM || d.role == QML_ROLE_WIDE_READ)   // (Mistral 5: the final read)
+            else if (last_role(d.role))
                 tdev[i] = QML_CAST(uint8_t, x->n_gpus - 1);
             else if (d.role != QML_ROLE_TOKEN_EMBD)
-                why = "--gpus: a model-level tensor other than token_embd, output_norm and output (RoPE factors, per-layer embedding, "
-                      "multi-stream residual)";
+                why = "--gpus: a model-level tensor other than token_embd, output_norm, output and the streams' final read (RoPE factors, "
+                      "per-layer embedding)";
         }
     }
     std::vector<uint8_t> resident(h.n_layer, 0);           // --expert-host: layers whose experts stay on their GPU
@@ -2313,19 +2377,22 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         }
     }
     // the converted and joined weights: their device copies (wconv_run fills them after the load) as the runner reads them
-    uint64_t cbytes = 0;
+    // (--gpus: each on the GPU of its tensor)
+    std::vector<uint64_t> cbytes(std::max<uint32_t>(x->n_gpus, 1), 0);
     std::vector<uint64_t> coff(x->wconv.size());
     for (size_t k = 0; k < x->wconv.size() && !why; k++)
     {
         qml_exec::wconv_t & c = x->wconv[k];
         qml_runner_w_t & w = x->wh[c.i];
         const uint64_t rows = QML_CAST(uint64_t, w.ne1) * std::max<uint32_t>(w.ne2, 1);
-        c.src = c.kind == 1 ? QML_CONST_CAST(void *, w.data) : dst[c.i];
+        c.src = c.kind == 1 || c.kind == 6 ? QML_CONST_CAST(void *, w.data) : dst[c.i];
         c.src2 = c.kind == 3 ? dst[c.j] : nullptr;
         if (c.kind == 1)
             w.type = QML_TENSOR_T_BF16, w.nb1 = QML_CAST(uint64_t, w.ne0) * 2;
         else if (c.kind == 5)
             w.type = QML_TENSOR_T_Q8_0R, w.nb1 = QML_CAST(uint64_t, w.ne0) / 32 * 34;
+        else if (c.kind == 6)
+            w.type = QML_TENSOR_T_Q8_0, w.nb1 = QML_CAST(uint64_t, w.ne0) / 32 * 34;
         else if (c.kind == 2)
             w.type = QML_TENSOR_T_F32, w.nb1 = QML_CAST(uint64_t, w.ne0) * 4;
         else if (c.kind == 4)
@@ -2333,17 +2400,30 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         else
             w.ne1 += x->wh[c.j].ne1;
         w.nb2 = w.nb1 * w.ne1;
-        coff[k] = cbytes;
-        cbytes += (w.nb1 * (c.kind == 3 ? w.ne1 : rows) + 255) / 256 * 256;
+        coff[k] = cbytes[tdev[c.i]];
+        cbytes[tdev[c.i]] += (w.nb1 * (c.kind == 3 ? w.ne1 : rows) + 255) / 256 * 256;
     }
-    if (!why && cbytes && cudaMalloc(&x->wconv_mem, cbytes) != cudaSuccess)
+    if (!why && cbytes[0] && cudaMalloc(&x->wconv_mem, cbytes[0]) != cudaSuccess)
     {
         cudaGetLastError();
         x->wconv_mem = nullptr;
         why = "converted weights";
     }
+    x->wconv_gpu.assign(cbytes.size(), nullptr);          // [0] unused: wconv_mem
+    for (uint32_t g = 1; g < cbytes.size() && !why; g++)
+        if (cbytes[g] && (cudaSetDevice(QML_CAST(int, g)) != cudaSuccess || cudaMalloc(&x->wconv_gpu[g], cbytes[g]) != cudaSuccess))
+        {
+            cudaGetLastError();
+            x->wconv_gpu[g] = nullptr;
+            why = "converted weights of a GPU past 0";
+        }
+    if (x->n_gpus > 1)
+        cudaSetDevice(0);
     for (size_t k = 0; k < x->wconv.size() && !why; k++)
-        x->wh[x->wconv[k].i].data = QML_PTR_CAST(char *, x->wconv_mem) + coff[k];
+    {
+        const uint32_t g = tdev[x->wconv[k].i];
+        x->wh[x->wconv[k].i].data = QML_PTR_CAST(char *, g ? x->wconv_gpu[g] : x->wconv_mem) + coff[k];
+    }
     // layers by role (the checks of bind_layers and dec_open for these layers)
     // the MTP layer (x->mtp) after the stack: an attention layer of the same kind, its KV after the stack's (shape_layer)
     x->L.resize(h.n_layer + x->mtp);
@@ -2692,10 +2772,17 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
     // recurrent and n-gram states in two parts of 2 n_slots rows (qml_runner_model_t.rs_half): an MTP check keeps the states
     // after the token row and after the draft row, a step queued ahead (step overlap) writes the part its slot does not read.
     // MTP with the step overlap: three parts (an MTP check queued ahead writes both into the parts its slot does not read)
+    // --draft-model, --draft-lookup: rs_rows + 1 parts, a check keeps the state after each of a sequence's rows (rs_rows; no step queued ahead)
     x->rs_half.clear();
-    if ((x->n_rec || h.ple_kind == QML_PLE_NGRAM) && (x->mtp || x->dec_overlap))
+    x->rs_rows = x->dft_n && x->n_rec && x->n_gpus == 1 && x->spec->layer != QML_SPEC_LAYER_WIDE && x->spec->layer != QML_SPEC_LAYER_NEMOTRON ? x->dft_n + 1 : 0u;
+    if (!why && x->dft_n && x->n_rec && !x->rs_rows)
+        why = "several proposals a step (--draft-model, --draft-lookup): recurrent states of this model are not kept row by row";
+    if (x->rs_rows)
+        x->dec_overlap = false;
+    if ((x->n_rec || h.ple_kind == QML_PLE_NGRAM) && (x->mtp || x->dec_overlap || x->rs_rows))
         x->rs_half.assign(x->n_slots, 0);
-    const uint32_t n_rows = x->rs_half.empty() ? x->n_slots : (x->mtp && x->dec_overlap ? 3 : 2) * x->n_slots;   // state rows of each pool
+    x->rs_back.assign(x->rs_rows ? x->n_slots : 0, 0);
+    const uint32_t n_rows = x->rs_half.empty() ? x->n_slots : x->rs_rows ? (x->rs_rows + 1) * x->n_slots : (x->mtp && x->dec_overlap ? 3 : 2) * x->n_slots;   // state rows of each pool
     if (!why && x->n_rec)
     {
         // recurrent states (as alloc_states, zero): per layer the conv rows then the delta-net rows of every state row
@@ -2710,8 +2797,8 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
             sb = QML_CAST(uint64_t, h.ssm_d_state) * h.ssm_d_inner * 4;
         }
         const uint64_t per = (cb + sb) * n_rows;
-        // --gpus with Mistral 5: each layer's states on the GPU of its layer (its kernels read them there)
-        const bool per_gpu = x->n_gpus > 1 && x->spec->layer == QML_SPEC_LAYER_WIDE;
+        // --gpus: each layer's states on the GPU of its layer (its kernels read them there)
+        const bool per_gpu = x->n_gpus > 1;
         if (!per_gpu && (cudaMalloc(&x->runner_rs, per * x->n_rec) != cudaSuccess || cudaMemset(x->runner_rs, 0, per * x->n_rec) != cudaSuccess))
         {
             cudaGetLastError();
@@ -2760,8 +2847,9 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         for (uint32_t l = 0; l < h.n_layer; l++)
             if ((h.ple_layer_mask ? l < 64 && ((h.ple_layer_mask >> l) & 1) : true) && qml_model_find(mb, QML_ROLE_PLE_TABLE, QML_CAST(int32_t, l)) >= 0)
                 ple_on[l] = true, n_ple++;
+        // --gpus: each such layer's part on the GPU of its layer (ple_gpu)
         if (N < 2 || !h.ple_heads || !h.mhc_n_stream || h.ple_conv < 2 || !n_ple ||
-            cudaMalloc(&x->runner_ple, per * n_ple) != cudaSuccess || cudaMemset(x->runner_ple, 0, per * n_ple) != cudaSuccess)
+            (x->n_gpus <= 1 && (cudaMalloc(&x->runner_ple, per * n_ple) != cudaSuccess || cudaMemset(x->runner_ple, 0, per * n_ple) != cudaSuccess)))
         {
             cudaGetLastError();
             why = "per-layer embedding tables";
@@ -2783,6 +2871,18 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
                 off += v[N + j];
             }
             uint8_t * b = QML_PTR_CAST(uint8_t *, x->runner_ple) + per * p;
+            if (x->n_gpus > 1)
+            {
+                void * q = nullptr;
+                if (cudaSetDevice(QML_CAST(int, x->layer_dev[l])) != cudaSuccess || cudaMalloc(&q, per) != cudaSuccess || cudaMemset(q, 0, per) != cudaSuccess)
+                {
+                    cudaGetLastError();
+                    cudaFree(q);
+                    why = "per-layer embedding tables";
+                    break;
+                }
+                x->ple_gpu.push_back(q), b = QML_PTR_CAST(uint8_t *, q);
+            }
             std::vector<int32_t> hist(QML_CAST(size_t, H) * n_rows, QML_CAST(int32_t, h.ple_eos));
             if (cudaMemcpy(b, v.data(), v.size() * 8, cudaMemcpyHostToDevice) != cudaSuccess ||
                 cudaMemcpy(b + v.size() * 8, hist.data(), hist.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
@@ -2794,6 +2894,8 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
             x->ple_h_nb = QML_CAST(uint64_t, H) * 4, x->ple_c_nb = cst / n_rows;
             p++;
         }
+        if (x->n_gpus > 1)
+            cudaSetDevice(0);
     }
     if (!why && h.n_swa)
     {
@@ -3023,7 +3125,7 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         }
         if (st != QML_OK)
             why = "weight load";
-        else if (!wconv_run(x))
+        else if (!wconv_run(x, tdev))
             why = "converted weights";
         else if (!dense_q8_run(x, q8, dst, tdev))
             why = "--image-dtype q8_0: the dense matrices to Q8_0 rows";
@@ -3082,7 +3184,7 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         x->dec = x->stages[0];
     }
     // --draft-model with batch_invariant 1: a step checks a sequence's token and proposals as rows of one decode step
-    else if (!why && qml_runner_create(&m, x->batch_invariant && x->dft_n ? std::max(x->n_slots, x->dft_n + 1) : x->n_slots, &x->dec) != QML_OK)
+    else if (!why && qml_runner_create(&m, (x->batch_invariant || x->rs_rows) && x->dft_n ? std::max(x->n_slots, x->dft_n + 1) : x->n_slots, &x->dec) != QML_OK)
         why = "buffers";
     if (!why && x->expert_ram_slots)
         why = expert_put_all(x, mb);
@@ -3817,6 +3919,8 @@ qml_status_t qml_exec_set_draft(qml_exec_t * x, const char * path, uint32_t n_dr
     const qml_runner_w_t tok = runner_w(x, QML_ROLE_TOKEN_EMBD, -1), out = runner_w(x, QML_ROLE_OUTPUT, -1);
     if (!tok.data || !out.data)
         return no("a model with its own output layer");
+    if (x->n_rec && !x->rs_rows)
+        return no("recurrent states of this model are not kept row by row (or --mtp-tokens below 2)");
     dflash2_target_t t;
     t.tok_type = tok.type, t.tok = tok.data, t.tok_nb1 = tok.nb1, t.out_type = out.type, t.out = out.data, t.out_nb1 = out.nb1;
     t.n_embd = h.n_embd, t.n_vocab = h.n_vocab, t.n_layer = h.n_layer;
@@ -3858,9 +3962,29 @@ qml_status_t qml_exec_set_draft(qml_exec_t * x, const char * path, uint32_t n_dr
         return no("device memory for the layer inputs of a pass, or layers the runner does not copy out");
     }
     x->dft_n = n_drafts, x->dft_taps = n;
+    x->dft_conf.assign(x->n_slots, {});
     x->dft_end.assign(x->n_slots, -1), x->dft_owner.assign(x->n_slots, 0);
     qml_log(QML_LOG_INFO, "exec", "--draft-model %s: %u proposals a step, the inputs of %u target layers", path, n_drafts, n);
     return QML_OK;
+}
+
+//------------------------------------------------------------
+//Func : rs_rewind
+//--draft-model or --draft-lookup on a model with recurrent states: a slot's states back to a row of its last check (a turn that closed at a kept
+//proposal; the parts after the rows before are still there, qml_runner_model_t.rs_rows)
+//  in: x; slot; pos; owner
+// out: true when the states stand at pos now
+//------------------------------------------------------------
+static bool rs_rewind(qml_exec * x, uint32_t slot, int32_t pos, uint64_t owner)
+{
+    if (!x->rs_rows || slot >= x->n_slots || x->rs_owner[slot] != owner || pos < 0 || x->rs_pos[slot] <= pos || x->rs_pos[slot] - pos > QML_CAST(int32_t, x->rs_back[slot]))
+        return false;
+    const uint32_t P = x->rs_rows + 1, n = QML_CAST(uint32_t, x->rs_pos[slot] - pos);
+    x->rs_half[slot] = QML_CAST(uint8_t, (x->rs_half[slot] + P - n) % P);
+    x->rs_back[slot] -= n, x->rs_pos[slot] = pos;
+    if (x->dft && x->dft_owner[slot] == owner && x->dft_end[slot] > pos)
+        x->dft_end[slot] = pos;                                 // the drafter's rows from pos on are written again
+    return true;
 }
 
 namespace
@@ -3905,6 +4029,66 @@ uint32_t draft_rows(const qml_exec * x)
 }
 
 //------------------------------------------------------------
+//Func : draft_keep
+//how many of the proposals of a check are worth their rows (rs_rows: a row of a MoE step reads its own experts): the rows in
+//the order of their chance to be kept (the product of the drafter's shares, each as often as shares of its tenth held so
+//far), while the tokens expected per time of the next check and its proposals rise
+//  in: x; S; np; conf — [S][np]; keep (out) — [S] proposals to send
+// out: none
+//------------------------------------------------------------
+void draft_keep(qml_exec * x, uint32_t S, uint32_t np, const std::vector<float> & conf, std::vector<uint32_t> & keep)
+{
+    keep.assign(S, np);
+    // a check's time by its rows: the times met, between them and past them a line
+    uint32_t lo = 0, hi = 0;
+    for (uint32_t n = 1; n < x->dft_row_us.size(); n++)
+        if (x->dft_row_us[n] > 0.0)
+            lo = lo ? lo : n, hi = n;
+    if (hi <= lo || x->dft_probe || ++x->dft_checks >= 32)
+    {
+        if (!x->dft_probe && hi && (hi > lo || lo != S))
+            keep.assign(S, 0), x->dft_checks = 0;               // the time without proposals, met again now and then
+        x->dft_probe = false;
+        return;
+    }
+    const double b = std::max(0.0, (x->dft_row_us[hi] - x->dft_row_us[lo]) / (hi - lo));
+    const auto t_of = [&](uint32_t n) { return n < x->dft_row_us.size() && x->dft_row_us[n] > 0.0 ? x->dft_row_us[n] : x->dft_row_us[lo] + b * (QML_CAST(double, n) - lo); };
+    std::vector<double> p(QML_CAST(size_t, S) * np);
+    for (uint32_t s = 0; s < S; s++)
+        for (uint32_t j = 0; j < np; j++)
+        {
+            const uint32_t t = std::min(9u, QML_CAST(uint32_t, conf[s * np + j] * 10.0f));
+            const double c = (x->dft_held[t][1] + 4.0 * conf[s * np + j]) / (x->dft_held[t][0] + 4.0);
+            p[s * np + j] = c * (j ? p[s * np + j - 1] : 1.0);
+        }
+    std::vector<uint32_t> k(S, 0);
+    uint32_t rows = S;
+    double e = S, best = e / (t_of(rows) + x->dft_draw_us);
+    keep = k;
+    while (rows < S * (np + 1))
+    {
+        uint32_t m = S;
+        for (uint32_t s = 0; s < S; s++)
+            if (k[s] < np && (m == S || p[s * np + k[s]] > p[m * np + k[m]]))
+                m = s;
+        e += p[m * np + k[m]], k[m]++, rows++;
+        const double r = e / (t_of(rows) + x->dft_draw_us);
+        if (r > best)
+            best = r, keep = k;
+    }
+    // over the last checks no better than steps without the drafter: it rests, twice as long each time; the check after a rest
+    // sends every proposal (its time is met again)
+    x->dft_gain = 0.9 * x->dft_gain + 0.1 * best * t_of(S) / S;
+    if (x->dft_gain < 1.0)
+    {
+        x->dft_rest_n = std::min(64u, std::max(8u, x->dft_rest_n * 2));
+        x->dft_rest = x->dft_rest_n, x->dft_probe = true, x->dft_gain = 1.05;
+    }
+    else if (x->dft_gain > 1.1)
+        x->dft_rest_n = 0;
+}
+
+//------------------------------------------------------------
 //Func : draft_step
 //a decode row of each sequence with the drafter (qml_exec_set_draft): the row's token and the proposals of the step
 //before (the leading ones given) checked — batch_invariant 1: as rows of one decode step of the slots (each row's bits those
@@ -3918,7 +4102,16 @@ uint32_t draft_rows(const qml_exec * x)
 qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
 {
     const uint32_t S = batch->n_seqs, nd = batch->n_drafts, E = x->m->hparams.n_embd;
-    const uint32_t np = S > 1 ? std::min(nd, draft_rows(x) / S - 1) : nd;   // a sequence's proposals
+    const uint32_t np = S > 1 && x->dft ? std::min({ nd, draft_rows(x) / S - 1, dflash2_block(x->dft) / S }) : nd;   // a sequence's proposals
+    // --draft-lookup: the rows left after one each go to the sequences with proposals in turn
+    std::vector<uint32_t> give(S, x->dft ? np : 0u);
+    for (uint32_t left = x->dft ? 0u : draft_rows(x) - S, any = 1; left && any;)
+    {
+        any = 0;
+        for (uint32_t s = 0; s < S && left; s++)
+            if (give[s] < nd && batch->drafts_in[s * nd + give[s]] >= 0)
+                give[s]++, left--, any = 1;
+    }
     std::vector<int32_t> toks;
     std::vector<uint32_t> at(S + 1, 0);                             // sequence s's rows: at[s] .. at[s + 1]
     qml_status_t st = QML_OK;
@@ -3930,12 +4123,15 @@ qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
         const uint32_t slot = QML_CAST(uint32_t, sq.slot), p = QML_CAST(uint32_t, sq.pos0);
         const int32_t * dr = batch->drafts_in ? batch->drafts_in + s * nd : nullptr;
         toks.push_back(batch->tokens[sq.tok_offset]);
-        for (uint32_t j = 0; j < np && dr && dr[j] >= 0 && p + 2 + j <= x->max_tokens; j++)
+        for (uint32_t j = 0; j < give[s] && dr && dr[j] >= 0 && p + 2 + j <= x->max_tokens; j++)
             toks.push_back(dr[j]);
-        at[s + 1] = QML_CAST(uint32_t, toks.size());
-        const uint32_t n = at[s + 1] - at[s];
-        if ((st = qml_kv_pool_reserve(x->pool, slot, p + n)) != QML_OK)
+        uint32_t n = QML_CAST(uint32_t, toks.size()) - at[s];
+        st = qml_kv_pool_reserve(x->pool, slot, p + n);
+        if (st != QML_OK && !x->dft && n > 1)                   // no memory for the proposals' rows: the token's alone
+            toks.resize(at[s] + 1), n = 1, st = qml_kv_pool_reserve(x->pool, slot, p + 1);
+        if (st != QML_OK)
             return st;
+        at[s + 1] = QML_CAST(uint32_t, toks.size());
         if (x->ring_r)
         {
             std::vector<int64_t> ra;
@@ -3947,11 +4143,11 @@ qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
     }
     const uint32_t N = at[S];
     const int64_t t0 = now_us();
-    std::vector<int32_t> ids(N, -1);
+    std::vector<int32_t> ids(QML_CAST(size_t, N) * (x->mtp ? 3 : 1), -1);   // MTP: the rows' ids, then each row's proposal
     std::string err;
-    if (x->batch_invariant)
+    if (x->batch_invariant || x->rs_rows)
     {
-        // batch_invariant 1: the rows as rows of one decode step (each by the decode kernels as alone at its row, its id drawn
+        // batch_invariant 1 (or recurrent states, which a prefill pass keeps only at its end): the rows as rows of one decode step (each by the decode kernels as alone at its row, its id drawn
         // as the decode step draws it): the ids those of decoding without the drafter
         std::vector<qml_runner_seq_t> ds(N);
         std::vector<float> tp(N), tpp(N), mp(N);
@@ -3985,6 +4181,13 @@ qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
     }
     const int64_t t1 = now_us();
     x->dft_us[0] += t1 - t0;
+    if (x->rs_rows && st == QML_OK && x->dft_warm)
+    {
+        // a check's time by its rows, a running mean (a step that made a graph counts at most twice the mean)
+        x->dft_row_us.resize(std::max<size_t>(x->dft_row_us.size(), N + 1), 0.0);
+        double & v = x->dft_row_us[N];
+        v = v > 0.0 ? v * 0.75 + 0.25 * std::min(v * 2.0, QML_CAST(double, t1 - t0)) : QML_CAST(double, t1 - t0);
+    }
     std::vector<uint32_t> dsl;                                      // the sequences the drafter goes on with: slots, anchors, positions, places
     std::vector<int32_t> dan, dps;
     std::vector<int32_t *> dto;
@@ -3997,7 +4200,8 @@ qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
         {
             if (x->ring_r)
                 x->rs_pos[slot] = -1, std::fill(x->ring_row[slot].begin(), x->ring_row[slot].end(), -1);
-            x->dft_end[slot] = -1;
+            if (x->dft)
+                x->dft_end[slot] = -1;
             continue;
         }
         const int32_t * tk = toks.data() + at[s], * id = ids.data() + at[s];
@@ -4008,8 +4212,27 @@ qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
             batch->accepted_out[s * nd + a] = id[a + 1];
             a++;
         }
-        x->rs_pos[slot] = sq.pos0 + QML_CAST(int32_t, a) + 1, x->rs_owner[slot] = sq.owner_hash;
+        if (x->ring_r || x->n_rec)
+            x->rs_pos[slot] = sq.pos0 + QML_CAST(int32_t, a) + 1, x->rs_owner[slot] = sq.owner_hash;
+        if (x->rs_rows)
+            x->rs_back[slot] = a + 1;                               // the states after the rows before are still in their parts
+        for (uint32_t j = 0; x->rs_rows && x->dft && j < std::min(a + 1, n - 1) && j < x->dft_conf[slot].size(); j++)
+        {
+            // how often shares of this tenth held (the first miss ends the row: later ones were not decided)
+            double * hd = x->dft_held[std::min(9u, QML_CAST(uint32_t, x->dft_conf[slot][j] * 10.0f))];
+            hd[0] = hd[0] * 0.99 + 1.0, hd[1] = hd[1] * 0.99 + (j < a ? 1.0 : 0.0);
+        }
         x->dft_steps++, x->dft_proposed += n - 1, x->dft_accepted += a;
+        if (!x->dft && x->mtp)                                     // the MTP layer ran at every row: its proposal after the last kept
+        {
+            batch->drafts_out[s * nd] = ids[N + at[s] + a];
+            continue;
+        }
+        if (!x->dft)                                               // the proposals checked, back to the caller
+        {
+            std::copy(tk + 1, tk + n, batch->drafts_out + s * nd);
+            continue;
+        }
         // the kept rows' context, then the proposals after the last id drawn (at pos0 + a + 1)
         const int64_t t2 = now_us();
         if (draft_take(x, slot, sq.owner_hash, sq.pos0, at[s], a + 1) == 0)
@@ -4017,11 +4240,35 @@ qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
         x->dft_us[2] += now_us() - t2;
     }
     const int64_t t3 = now_us();
-    if (!dsl.empty() && dflash2_draft(x->dft, QML_CAST(uint32_t, dsl.size()), dsl.data(), dan.data(), dps.data(), dsp.data(), np, dto.data(), err) != 0)
+    std::vector<float> conf(dsl.size() * np, 0.0f);
+    std::vector<float *> dcf(dsl.size());
+    for (size_t i = 0; i < dsl.size(); i++)
+        dcf[i] = conf.data() + i * np;
+    if (!dsl.empty() && x->rs_rows && x->dft_rest)
+    {
+        x->dft_rest--;
+        std::fill(batch->drafts_out, batch->drafts_out + S * nd, -1);
+        for (uint32_t sl : dsl)
+            x->dft_conf[sl].clear();
+    }
+    else if (!dsl.empty() && dflash2_draft(x->dft, QML_CAST(uint32_t, dsl.size()), dsl.data(), dan.data(), dps.data(), dsp.data(), np, dto.data(), err, x->rs_rows ? dcf.data() : nullptr) != 0)
     {
         qml_log(QML_LOG_WARN, "exec", "--draft-model: %s", err.c_str());
         std::fill(batch->drafts_out, batch->drafts_out + S * nd, -1);
     }
+    else if (x->rs_rows && !dsl.empty())
+    {
+        const double td = QML_CAST(double, now_us() - t3);
+        x->dft_draw_us = x->dft_draw_us > 0.0 ? std::min(x->dft_draw_us * 1.01, td) : td;
+        std::vector<uint32_t> keep;
+        draft_keep(x, QML_CAST(uint32_t, dsl.size()), np, conf, keep);
+        for (size_t i = 0; i < dsl.size(); i++)
+        {
+            x->dft_conf[dsl[i]].assign(conf.begin() + QML_CAST(long, i * np), conf.begin() + QML_CAST(long, i * np + keep[i]));
+            std::fill(dto[i] + keep[i], dto[i] + np, -1);
+        }
+    }
+    x->dft_warm = true;
     x->dft_us[3] += now_us() - t3;
     if (st != QML_OK)
         return st;
@@ -4035,12 +4282,16 @@ qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
 //  in: x; batch
 // out: true when draft_step takes the pass: a drafter, room for its proposals, every sequence one decode row that draws its id
 //      (batch_invariant 1: with any sampling, a draw depends on the seed, the position and the logits alone; 0: greedy without
-//      block_char_china / block_char_other; more than one sequence: batch_invariant 1 and k_draft_min rows for each)
+//      block_char_china / block_char_other; more than one sequence: batch_invariant 1 and k_draft_min rows for each).
+//      --draft-lookup, without a drafter: a proposal of the caller's, a row for it beside one of each sequence, batch_invariant 1
+//      and no step queued ahead (that one serves this call)
 //------------------------------------------------------------
 bool draft_takes(const qml_exec * x, const qml_batch_t * batch)
 {
-    if (!x->dft || batch->n_drafts < 2 || !batch->drafts_out || !batch->accepted_out || !batch->tokens_out || !batch->sampling || batch->n_rows ||
-        batch->n_hidden || (batch->n_seqs > 1 && (!x->batch_invariant || batch->n_seqs * k_draft_min > draft_rows(x))))
+    if ((!x->dft && !x->dft_n) || batch->n_drafts < 2 || !batch->drafts_out || !batch->accepted_out || !batch->tokens_out || !batch->sampling || batch->n_rows ||
+        batch->n_hidden || (x->dft && batch->n_seqs > 1 && ((!x->batch_invariant && !x->rs_rows) || batch->n_seqs * k_draft_min > draft_rows(x))))
+        return false;
+    if (!x->dft && (!x->batch_invariant || !x->dec || x->n_gpus > 1 || !batch->drafts_in || batch->n_seqs >= draft_rows(x)))
         return false;
     for (uint32_t s = 0; s < batch->n_seqs; s++)
     {
@@ -4049,10 +4300,13 @@ bool draft_takes(const qml_exec * x, const qml_batch_t * batch)
         if (sq.n_tokens != 1 || sq.is_prefill || sq.want_logits != 1 || sq.full_attn || !sp || sp->ignore_eos)
             return false;
         // batch_invariant 0 takes each row's argmax by the drafter's kernel: no temperature, no ids kept out
-        if (!x->batch_invariant && (sp->temperature > 0.0f || sp->block_char_china || sp->block_char_other))
+        if (!x->batch_invariant && !x->rs_rows && (sp->temperature > 0.0f || sp->block_char_china || sp->block_char_other))
             return false;
     }
-    return true;
+    bool given = x->dft != nullptr;
+    for (uint32_t s = 0; s < batch->n_seqs && !given; s++)
+        given = batch->drafts_in[s * batch->n_drafts] >= 0;
+    return given && (x->dft || !x->dec_overlap || !qml_runner_step_hold(x->dec));
 }
 } // namespace
 
@@ -4263,7 +4517,10 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
             if (us != QML_OK)
                 return us;
         }
-        // recurrent states continue only where the slot's last pass left them (or start at 0)
+        // recurrent states continue only where the slot's last pass left them (or start at 0), or at one of its rows (rs_rewind)
+        rs_rewind(x, slot, sq.pos0, sq.owner_hash);
+        if (x->rs_rows)
+            x->rs_back[slot] = 0;
         if (x->n_rec && pos0 != 0 && (x->rs_owner[slot] != sq.owner_hash || x->rs_pos[slot] != QML_CAST(int32_t, pos0)))
             return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_INVALID_ARG),
                                  "slot %u: recurrent state at %d (owner %016llx), batch continues at %u (owner %016llx)", slot,
@@ -4273,7 +4530,7 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
             return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_INVALID_ARG), "slot %u: sliding-window ring of another owner", slot);
         // a step queued ahead (dec_overlap) writes the row after this one; MTP: the draft's row, and an MTP check queued ahead
         // its token and draft rows up to three rows on (the draft held: two rows on, its draft one more)
-        const bool chk = batch->tokens_out && x->mtp && batch->drafts_in;
+        const bool chk = batch->tokens_out && x->mtp && batch->drafts_in && batch->n_drafts < 2;
         const uint32_t n_back = n_kv + (chk ? (x->dec_overlap ? 3u : 1u) : batch->tokens_out && x->dec_overlap ? 1u : 0u);
         n_kv_pad[s] = std::min((n_back + k_kv_pad - 1) / k_kv_pad * k_kv_pad, x->max_tokens);
         qml_status_t st = qml_kv_pool_reserve(x->pool, slot, n_kv_pad[s]);
@@ -4304,6 +4561,7 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
     // --draft-model: decode rows with proposal slots (the step before's proposals checked, the next asked for)
     if (draft_takes(x, batch))
         return draft_step(x, batch);
+    x->dft_warm = false;
     if (logits && dec_pass(x, batch))
     {
         // the runner's decode path: rows reserved above, one CUDA graph per step size (runner)
@@ -4312,7 +4570,7 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
         {
             const qml_batch_seq_t & sq = batch->seqs[s];
             ds[s] = { batch->tokens[sq.tok_offset], QML_CAST(uint32_t, sq.slot), QML_CAST(uint32_t, sq.pos0), sq.pos0 + sq.pos_delta, sq.think_off ? 1u : 0u, 0u, 0 };
-            if (x->mtp && batch->drafts_in && batch->tokens_out)
+            if (x->mtp && batch->drafts_in && batch->tokens_out && batch->n_drafts < 2)
                 ds[s].has_draft = 1, ds[s].draft = batch->drafts_in[s];
             ds[s].ignore_eog = batch->tokens_out && batch->sampling && batch->sampling[s] && batch->sampling[s]->ignore_eos ? 1u : 0u;
             ds[s].ban = batch->tokens_out && batch->sampling && batch->sampling[s] ? QML_CAST(uint32_t, batch->sampling[s]->block_char_china) |
@@ -4354,9 +4612,9 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
                 if (st == QML_OK)
                 {
                     std::copy(three.begin(), three.begin() + S, batch->tokens_out);
-                    if (batch->drafts_out)
-                        std::copy(three.begin() + S, three.begin() + 2 * S, batch->drafts_out);
-                    if (batch->accepted_out)
+                    for (uint32_t s = 0; s < S && batch->drafts_out; s++)
+                        batch->drafts_out[QML_CAST(size_t, s) * std::max(1u, batch->n_drafts)] = three[S + s];
+                    if (batch->accepted_out && batch->n_drafts < 2)
                         std::copy(three.begin() + 2 * S, three.end(), batch->accepted_out);
                 }
             }
@@ -4776,8 +5034,8 @@ int qml_exec_state_can(const qml_exec_t * x, uint32_t slot, int32_t pos, uint64_
                        (pos == x->ds_pos[slot] || pos == deepseek41_turn_start(QML_CAST(int, slot))) ? 1 : 0;
     if ((!x->n_rec && !x->ring_r) || slot >= x->n_slots || x->rs_pos[slot] < 0 || x->rs_owner[slot] != owner || pos < 0 || pos > x->rs_pos[slot])
         return 0;
-    if (x->n_rec && pos != x->rs_pos[slot])
-        return 0;                                               // recurrent states only where they stand
+    if (x->n_rec && pos != x->rs_pos[slot] && !(x->rs_rows && x->rs_pos[slot] - pos <= QML_CAST(int32_t, x->rs_back[slot])))
+        return 0;                                               // recurrent states only where they stand (or a check's rows before)
     return !x->ring_r || ring_window_has(x, slot, pos) ? 1 : 0;
 }
 
@@ -4798,6 +5056,7 @@ qml_status_t qml_exec_state_save_at(qml_exec_t * x, uint32_t slot, int32_t pos, 
     if (bytes != qml_exec_state_bytes(x) || !qml_exec_state_can(x, slot, pos, owner))
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_INVALID_ARG), "state save: slot %u at %d (states at %d), %llu bytes", slot, pos,
                              slot < x->n_slots ? x->rs_pos[slot] : -1, QML_CAST(unsigned long long, bytes));
+    rs_rewind(x, slot, pos, owner);
     uint8_t * at = QML_PTR_CAST(uint8_t *, dst);
     for (const layer_t & y : x->L)
         if (y.rec)
@@ -4899,6 +5158,8 @@ qml_status_t qml_exec_state_load(qml_exec_t * x, uint32_t slot, const void * src
     }
     if (!x->ple_hist_at.empty())
         ple_io(x, slot, nullptr, at);                          // the n-gram per-layer embedding histories last
+    if (x->rs_rows)
+        x->rs_back[slot] = 0;
     x->rs_pos[slot] = pos;
     x->rs_owner[slot] = owner;
     return QML_OK;
@@ -4919,7 +5180,7 @@ qml_status_t qml_exec_state_copy(qml_exec_t * x, uint32_t src, uint32_t dst, uin
         return QML_OK;
     }
     qml_exec_step_wait(x);
-    if (x->runner_ple && !x->n_rec && !x->ring_r)       // the histories stand where the recurrent states do (rs_pos)
+    if (!x->ple_hist_at.empty() && !x->n_rec && !x->ring_r)       // the histories stand where the recurrent states do (rs_pos)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "state copy: a per-layer embedding of kind ngram without recurrent layers");
     if (!x->n_rec && !x->ring_r)
         return QML_OK;
@@ -4959,6 +5220,8 @@ qml_status_t qml_exec_state_copy(qml_exec_t * x, uint32_t src, uint32_t dst, uin
     }
     if (x->ring_r)
         x->ring_row[dst] = x->ring_row[src];
+    if (x->rs_rows)
+        x->rs_back[dst] = 0;
     x->rs_pos[dst] = x->rs_pos[src];
     x->rs_owner[dst] = owner;
     return QML_OK;
@@ -5019,7 +5282,7 @@ qml_status_t qml_exec_state_cut(qml_exec_t * x, uint32_t slot, uint32_t a, uint3
     if (x->ds41)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "DeepSeek-V4.1: its states are not stored or moved");
     qml_exec_step_wait(x);
-    if (x->runner_ple)                                  // the per-layer embedding's histories: saved and loaded only (ple_io)
+    if (!x->ple_hist_at.empty())                        // the per-layer embedding's histories: saved and loaded only (ple_io)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "state of a per-layer embedding of kind ngram: saved and loaded only");
     if ((!x->n_rec && !x->ring_r) || !L)
         return QML_OK;
@@ -5097,7 +5360,9 @@ qml_status_t qml_exec_state_rewind(qml_exec_t * x, uint32_t slot, int32_t pos, u
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "DeepSeek-V4.1: back to %d not kept", pos);
     }
     qml_exec_step_wait(x);
-    if (x->runner_ple)                                  // the per-layer embedding's histories: saved and loaded only (ple_io)
+    if (rs_rewind(x, slot, pos, owner))
+        return QML_OK;
+    if (!x->ple_hist_at.empty())                        // the per-layer embedding's histories: saved and loaded only (ple_io)
         return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "state of a per-layer embedding of kind ngram: saved and loaded only");
     if (!x->n_rec && !x->ring_r)
         return QML_OK;

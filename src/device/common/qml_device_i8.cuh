@@ -436,12 +436,12 @@ template <int T> qml_tensor_status_t gemm_launch(const qml_device_i8_gemm_t * g,
 //------------------------------------------------------------
 //Func : gemm_type
 //  in: w_type — QML_TENSOR_T_*
-// out: whether i8g_k reads the type (Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ3_XXS, IQ3_S, IQ4_XS)
+// out: whether i8g_k reads the type (Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_XS)
 //------------------------------------------------------------
 bool gemm_type(int w_type)
 {
     return w_type == QML_TENSOR_T_Q8_0 || w_type == QML_TENSOR_T_Q4_0 || w_type == QML_TENSOR_T_Q4_K || w_type == QML_TENSOR_T_Q5_K ||
-           w_type == QML_TENSOR_T_Q6_K || w_type == QML_TENSOR_T_Q3_K || w_type == QML_TENSOR_T_IQ3_XXS || w_type == QML_TENSOR_T_IQ3_S || w_type == QML_TENSOR_T_IQ4_XS;
+           w_type == QML_TENSOR_T_Q6_K || w_type == QML_TENSOR_T_Q3_K || w_type == QML_TENSOR_T_IQ2_XXS || w_type == QML_TENSOR_T_IQ3_XXS || w_type == QML_TENSOR_T_IQ3_S || w_type == QML_TENSOR_T_IQ4_XS;
 }
 
 //------------------------------------------------------------
@@ -463,6 +463,7 @@ qml_tensor_status_t gemm_run(const qml_device_i8_gemm_t * g, bool ok, cudaStream
     case QML_TENSOR_T_Q4_K: return gemm_launch<QML_TENSOR_T_Q4_K>(g, st);
     case QML_TENSOR_T_Q5_K: return gemm_launch<QML_TENSOR_T_Q5_K>(g, st);
     case QML_TENSOR_T_Q6_K: return gemm_launch<QML_TENSOR_T_Q6_K>(g, st);
+    case QML_TENSOR_T_IQ2_XXS: return gemm_launch<QML_TENSOR_T_IQ2_XXS>(g, st);
     case QML_TENSOR_T_IQ3_XXS: return gemm_launch<QML_TENSOR_T_IQ3_XXS>(g, st);
     case QML_TENSOR_T_IQ3_S: return gemm_launch<QML_TENSOR_T_IQ3_S>(g, st);
     case QML_TENSOR_T_IQ4_XS: return gemm_launch<QML_TENSOR_T_IQ4_XS>(g, st);

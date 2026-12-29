@@ -447,6 +447,7 @@ std::string collab_setup(qml_server * s, const qml_json_t & j, const qml_princip
 //user attached or image__create made. Each link ".../v1/qml/attachments/ID/content" (ID an id or a label FILE-n as
 //qml__read_attachment takes it; whatever the model wrote before the path: a host, "sandbox:") of a PNG / JPEG / WebP /
 //GIF file the caller may read becomes data:MIME;base64,BYTES;
+//an MP3 or WAV file goes the same way when the link is the whole string of an argument (a link to a sound inside a text stays a link);
 //links of other files, of files the caller may not read, and past the size caps stay as they were (the tool refuses them)
 //  in: s; who — the caller; args — the call's arguments (JSON object text)
 // out: args with the pictures put in
@@ -479,8 +480,9 @@ std::string own_pictures_in(qml_server * s, const qml_principal_t & who, const s
         std::string id;
         if (qml_attach_resolve(att, &who, args.substr(p + path.size(), id_end - p - path.size()), &id) != QML_OK ||
             qml_attach_get(att, &who, id, &m, nullptr) != QML_OK ||
-            (m.mime != "image/png" && m.mime != "image/jpeg" && m.mime != "image/webp" && m.mime != "image/gif") ||
-            m.bytes > k_one || used + m.bytes > k_all || qml_attach_get(att, &who, id, &m, &data) != QML_OK)
+            !((m.mime == "image/png" || m.mime == "image/jpeg" || m.mime == "image/webp" || m.mime == "image/gif") ? m.bytes <= k_one
+              : (m.mime == "audio/mpeg" || m.mime == "audio/wav" || m.mime == "audio/x-wav") && b > 0 && args[b - 1] == '"' && e < args.size() && args[e] == '"') ||
+            used + m.bytes > k_all || qml_attach_get(att, &who, id, &m, &data) != QML_OK)
             continue;
         used += data.size();
         out.append(args, at, b - at);

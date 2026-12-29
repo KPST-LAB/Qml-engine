@@ -432,7 +432,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [prompt]
+              description: "prompt is required except with task_type repaint"
               properties:
                 prompt: {type: string, description: "instruments, tempo, dynamics; for a song also the voice"}
                 lyrics: {type: string, description: "the sung text with section tags in brackets ([Verse], [Chorus], [Bridge] ...), at most 1,791 tokens; left out: an instrumental piece"}
@@ -442,9 +442,13 @@ paths:
                 seed: {type: integer, minimum: 0, description: "left out: random"}
                 num_inference_steps: {type: integer, minimum: 1, maximum: 200, default: 50}
                 response_format: {type: string, enum: [wav]}
+                task_type: {type: string, enum: [text2music, repaint], default: text2music, description: "repaint: the seconds repainting_start .. repainting_end of src_audio made new, the others kept; prompt, lyrics and vocal_language left out are those of src_audio; seconds is refused"}
+                src_audio: {type: string, description: "repaint: a WAV this API made, base64 or a data:audio/wav;base64 URL; 400 for a file without the piece's data (chunk qmlM)"}
+                repainting_start: {type: number, minimum: 0, default: 0, description: "seconds, at most the length of src_audio"}
+                repainting_end: {type: number, maximum: 600, description: "seconds; left out or -1: the end of src_audio; past it the piece gets longer"}
       responses:
         "200":
-          description: "the Music object: {id (music_ + 32 hex digits), object: music, model, status (queued | in_progress | completed | failed), progress, created_at, completed_at, seconds, seed, prompt, error}"
+          description: "the Music object: {id (music_ + 32 hex digits), object: music, model, status (queued | in_progress | completed | failed), progress, created_at, completed_at, seconds, seed, prompt, error; with repaint also task_type, repainting_start, repainting_end}"
         "400": {$ref: "#/components/responses/Error"}
         default: {$ref: "#/components/responses/Error"}
   /v1/audio/music/{music_id}:

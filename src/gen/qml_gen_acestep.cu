@@ -1046,11 +1046,11 @@ const float * acestep_silence(const acestep_model * m)
 
 //------------------------------------------------------------
 //Func : acestep_condition
-//  in: m; caption; lyrics (or empty); language (or empty); seconds; enc (out); text_ids (out, or NULL); text_hidden (out, or NULL)
+//  in: m; caption; lyrics (or empty); language (or empty); seconds; enc (out); text_ids (out, or NULL); text_hidden (out, or NULL); repaint
 // out: empty, or what failed
 //------------------------------------------------------------
 std::string acestep_condition(acestep_model * m, const std::string & caption, const std::string & lyrics, const std::string & language, uint32_t seconds,
-                              std::vector<float> & enc, std::vector<int32_t> * text_ids, std::vector<float> * text_hidden)
+                              std::vector<float> & enc, std::vector<int32_t> * text_ids, std::vector<float> * text_hidden, bool repaint)
 {
     if (!m || !m->tok)
         return "the model was opened without its text encoder";
@@ -1063,7 +1063,9 @@ std::string acestep_condition(acestep_model * m, const std::string & caption, co
     // the text prompt as the official handler writes it (SFT_GEN_PROMPT with the default instruction and metas without values),
     // its tokens with the tokenizer's <|endoftext|> after them; at most 256
     std::vector<int32_t> ti, li;
-    const std::string prompt = "# Instruction\nFill the audio semantic mask based on the given conditions:\n\n# Caption\n" + caption +
+    const std::string prompt = std::string("# Instruction\n") +
+                               (repaint ? "Repaint the mask area based on the given conditions:" : "Fill the audio semantic mask based on the given conditions:") +
+                               "\n\n# Caption\n" + caption +
                                "\n\n# Metas\n- bpm: N/A\n- timesignature: N/A\n- keyscale: N/A\n- duration: " + std::to_string(seconds) + " seconds\n";
     if (!tokens(m, prompt, ti))
         return "tokenizer";

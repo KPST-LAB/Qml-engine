@@ -52,11 +52,12 @@ QML_API std::string acestep_forward(acestep_model * m, const float * x, const fl
 //encoder on the silence latent; the rows in the reference's order [lyric | timbre | text]
 //  in: m; caption; lyrics — sung text with section tags ([Verse], [Chorus] ...), empty: an instrumental piece; language — of the
 //      singing ("ko", "en" ...; empty: unknown); seconds — the piece's length as the prompt names it; enc (out) — [rows][2048]; text_ids (out, or NULL) — the
-//      prompt's token ids; text_hidden (out, or NULL) — the text encoder's rows [n][1024]
+//      prompt's token ids; text_hidden (out, or NULL) — the text encoder's rows [n][1024]; repaint — the instruction of the release's
+//      repaint task instead of text2music's
 // out: empty, or what failed
 //------------------------------------------------------------
 QML_API std::string acestep_condition(acestep_model * m, const std::string & caption, const std::string & lyrics, const std::string & language, uint32_t seconds,
-                                      std::vector<float> & enc, std::vector<int32_t> * text_ids, std::vector<float> * text_hidden);
+                                      std::vector<float> & enc, std::vector<int32_t> * text_ids, std::vector<float> * text_hidden, bool repaint = false);
 
 //------------------------------------------------------------
 //Func : acestep_null / acestep_silence

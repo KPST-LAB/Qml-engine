@@ -52,6 +52,8 @@ int qml_tensor_decode_block(int type, uint32_t * bytes, uint32_t * values)
     uint32_t b = 0, v = 0;
     if (type == QML_TENSOR_T_Q3_KR)
         b = fmt<QML_TENSOR_T_Q3_KR>::bb, v = fmt<QML_TENSOR_T_Q3_KR>::bv;
+    else if (type == QML_TENSOR_T_IQ2_XXS)
+        b = fmt<QML_TENSOR_T_IQ2_XXS>::bb, v = fmt<QML_TENSOR_T_IQ2_XXS>::bv;
     else if (type == QML_TENSOR_T_IQ3_XXS)
         b = fmt<QML_TENSOR_T_IQ3_XXS>::bb, v = fmt<QML_TENSOR_T_IQ3_XXS>::bv;
     else if (type == QML_TENSOR_T_IQ3_S)

@@ -366,13 +366,52 @@ export async function chatView(engineId, sessionId, agent = '') {
       : t('{0} 그림과 같은 장면을 seed를 빼고 다시 그려 주세요.', o.name || o.id);
     send();
   }
+  // in: o — a made sound file; au — its player; more — true: the piece longer, false: some of its seconds new. out: none; a dialog, then the
+  // request goes to the model as a message (it writes the words and calls music__edit); the earlier file stays
+  async function songDlg(o, au, more) {
+    if (c.busy) return toast(t('답이 끝난 뒤에 만들 수 있습니다'), true);
+    const len = Math.round(au.duration);
+    if (!len) return toast(t('노래를 아직 읽는 중입니다. 잠시 뒤에 다시 누르세요'), true);
+    let f;
+    try {
+      const r = await api('/v1/qml/attachments?limit=100&scope=user&q=' + encodeURIComponent(o.name || ''), { engine: c.engine });
+      f = (r.attachments || []).find(a => a.id === o.id);
+    } catch (e) { return toast(e.message, true); }
+    if (!f) return toast(t('내 자료에 이 노래가 없습니다'), true);
+    const num = (v, lo, hi, label) => h('input', { class: 'in', type: 'number', min: lo, max: hi, step: 1, value: v, 'aria-label': label, style: 'width:110px' });
+    const at = Math.min(Math.floor(au.currentTime || 0), Math.max(0, len - 3));
+    const add = num(30, 3, 80, t('더할 길이(초)')), lo = num(at, 0, len - 3, t('시작(초)')), hi = num(Math.min(len, at + 15), 3, len, t('끝(초)'));
+    const wish = h('textarea', { class: 'in', rows: 4, maxlength: 2000, 'aria-label': t('원하는 내용'),
+      placeholder: more ? t('예: 더 힘차게 마지막 후렴으로 끝나게 (비워 두면 모델이 정합니다)') : t('예: 이 부분 가사를 "다시 만날 그날까지"로') });
+    const field = (label, el) => h('label', { class: 'col', style: 'gap:4px' }, h('span', { class: 'small' }, label), el);
+    dialog(more ? t('이어 만들기') : t('일부 고치기'), h('div', { class: 'col' },
+      h('div', { class: 'muted small' }, t('{0} · {1}초', o.name || o.id, len)),
+      more ? field(t('더할 길이(초)'), add) : h('div', { class: 'row' }, field(t('시작(초)'), lo), field(t('끝(초)'), hi)),
+      field(t('원하는 내용'), wish),
+      h('div', { class: 'muted small' }, more ? t('지금 끝부분 10초쯤은 새 부분과 이어지도록 다시 만듭니다. 원래 파일은 그대로 남습니다.')
+        : t('고른 구간만 새로 만들고 나머지는 그대로 둡니다. 한 번에 3~90초입니다. 원래 파일은 그대로 남습니다.'))),
+    [{ label: t('취소') }, { label: t('만들기'), primary: true, run: () => {
+      const w = wish.value.trim(), a = Number(lo.value), b = Number(hi.value), n = Number(add.value);
+      if (more ? !(n >= 3 && n <= 80 && len + n <= 600) : !(a >= 0 && b <= len && b - a >= 3 && b - a <= 90)) {
+        toast(more ? t('3~80초를 더할 수 있고, 전체는 600초까지입니다') : t('노래 안에서 3~90초 구간을 고르세요'), true); return false;
+      }
+      if (!more && !w) { toast(t('원하는 내용을 적어 주세요'), true); return false; }
+      const id = f.label || f.id;
+      ta.value = (more ? t('노래 {0} ({1}, {2}초)를 {3}초까지 이어 만들어 주세요.', o.name || id, id, len, len + n)
+        : t('노래 {0} ({1}, {2}초)에서 {3}초부터 {4}초까지만 고쳐 주세요.', o.name || id, id, len, a, b)) + (w ? ' ' + w : '');
+      send();
+    } }]);
+  }
   function outCard(o) {
-    return h('div', { class: 'outcard' }, outPic(o), outSound(o), h('span', { class: 'ic' }, icon(fileIcon(o.name, o.mime), 20)),
+    const sound = outSound(o), au = sound && sound.querySelector('audio'), song = au && c.toolsOn && hasTool('music__edit');
+    return h('div', { class: 'outcard' }, outPic(o), sound, h('span', { class: 'ic' }, icon(fileIcon(o.name, o.mime), 20)),
       h('div', { class: 'grow' }, h('div', { class: 'tt ell', style: 'font-weight:700' }, o.name || o.id),
         h('div', { class: 'muted small' }, t('만든 파일 · {0} · 내 자료에 보관됨', o.bytes != null ? fmtBytes(o.bytes) : o.size || ''))),
       h('button', { class: 'btn p s', onclick: () => fetchFile(c.engine, o.id, o.name, true).catch(e => toast(e.message, true)) }, t('열기')),
       castName(o.name) && c.toolsOn && hasTool('image__create_character') ? h('button', { class: 'btn s', onclick: () => useCast(o) }, t('장면에 쓰기')) : null,
       o.mime && o.mime.startsWith('image/') && c.toolsOn && hasTool('image__create') ? h('button', { class: 'btn s', onclick: () => redraw(o) }, t('다시 그리기')) : null,
+      song ? h('button', { class: 'btn s', onclick: () => songDlg(o, au, true) }, t('이어 만들기')) : null,
+      song ? h('button', { class: 'btn s', onclick: () => songDlg(o, au, false) }, t('일부 고치기')) : null,
       h('button', { class: 'btn s', onclick: () => fetchFile(c.engine, o.id, o.name).catch(e => toast(e.message, true)) }, t('다운로드')));
   }
   function gateCard(m, g) {

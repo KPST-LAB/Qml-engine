@@ -32,6 +32,10 @@ struct music_req_t
     float         guidance = 7.0f;        // 1 or less: the conditional pass alone
     uint64_t      seed = 0;
     const float * noise = nullptr;        // the initial latent [25 seconds][64] instead of the seed's (checks)
+    // a piece made from an earlier one (the release's repaint): the frames of start .. end made new, the others kept
+    std::vector<float> src;               // the earlier piece's final latent [frames][64] (music_source); empty: a new piece
+    float         start = 0.f, end = 0.f; // seconds of the part made new; an end past the earlier piece makes it longer (seconds names the new length)
+    float         src_gain = 0.f;         // the earlier piece's loudness factor, kept so that its frames sound as before
 };
 
 //------------------------------------------------------------
@@ -65,5 +69,15 @@ QML_API void music_limits(uint32_t * max_seconds);
 //------------------------------------------------------------
 QML_API std::string music_generate(music_model * m, const music_req_t & r, std::string & wav, std::vector<float> * latents, std::atomic<uint32_t> * progress,
                                    const std::atomic<bool> * stop, double secs[3]);
+
+//------------------------------------------------------------
+//Func : music_source
+//the piece a WAV file of music_generate carries in its chunk "qmlM" (behind the samples; players skip it): "QMLMUSIC1\n", one line of
+//JSON {seconds, gain, seed, prompt, lyrics, vocal_language}, the final latent [25 seconds][64] as bf16
+//  in: file — the file's bytes (a WAV without samples but with the chunk will do); r (in/out) — src, src_gain and seconds set; prompt, lyrics and language
+//      set where they are empty
+// out: empty, or what failed
+//------------------------------------------------------------
+QML_API std::string music_source(const std::string & file, music_req_t & r);
 
 #endif // QML_GEN_MUSIC_H
