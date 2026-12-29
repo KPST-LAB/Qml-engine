@@ -7980,7 +7980,7 @@ qml_status_t qml_engine_create(const qml_engine_params_t * p, qml_engine_t ** ou
                             p->expert_peer);
     }
     if (r == QML_OK && p->draft_model && *p->draft_model)
-        r = qml_exec_set_draft(e->x, p->draft_model, p->mtp_tokens);
+        r = qml_exec_set_draft(e->x, p->draft_model, p->mtp_tokens, std::max(e->p.n_batch, e->p.n_batch_prefill));
     if (r == QML_OK && p->image_gen)
         r = qml_gen_create(p->model_path, QML_CAST(int, e->be->device_index), &e->gen);   // its reason in the error detail
     if (r == QML_OK && p->vision_path && *p->vision_path)

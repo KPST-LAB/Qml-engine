@@ -181,15 +181,17 @@ qml_status_t qml_exec_expert_lend(qml_exec_t * x, int lend);
 //------------------------------------------------------------
 //Func : qml_exec_set_draft
 //qml_serve --draft-model (with --mtp-tokens N): a DFlash-2 drafter beside the model (engine/dflash2). From then on every
-//prefill pass hands the drafter its rows' layer inputs, and a greedy decode row of a sequence with N proposal slots
+//prefill pass hands the drafter its rows' layer inputs, and a decode row of a sequence with N proposal slots
 //(qml_batch_t.n_drafts, drafts_in / accepted_out / drafts_out as DeepSeek-V4.1 DSpark's) runs as one pass over the token and
 //the proposals of the step before, keeps the leading proposals the model draws again and asks the drafter for the next N (the
 //pass's greedy ids: where two logits nearly tie, the pick can differ from the decode step's); with batch_invariant 1 as rows of
-//one decode step (the decode step's ids), and then up to 4 sequences at once, which share 16 rows
-//  in: x; path — the drafter's GGUF; n_drafts — N (1 .. the drafter's block - 1)
+//one decode step (the decode step's ids, with any temperature / top-k / top-p / min-p and block_char_*), and then up to 4
+//sequences at once, which share 16 rows; with 0 a greedy sequence without block_char_* only
+//  in: x; path — the drafter's GGUF; n_drafts — N (1 .. the drafter's block - 1); max_rows — rows of the longest pass (2,048 at
+//      least): the layer inputs kept on the device
 // out: QML_OK, QML_ERR_UNSUPPORTED (the drafter or the model does not fit: the reason in the error)
 //------------------------------------------------------------
-qml_status_t qml_exec_set_draft(qml_exec_t * x, const char * path, uint32_t n_drafts);
+qml_status_t qml_exec_set_draft(qml_exec_t * x, const char * path, uint32_t n_drafts, uint32_t max_rows);
 
 //------------------------------------------------------------
 //Func : qml_exec_forward

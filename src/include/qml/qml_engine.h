@@ -261,8 +261,9 @@ typedef struct
     // DeepSeek-V4.1 executor compute the routed experts in its RAM tier (formerly expert_cpu)
     uint16_t     expert_store_cpu;
     // qml_serve --draft-model FILE (NULL = off = as before): a DFlash-2 drafter (GGUF arch dflash) beside the model; with
-    // mtp_tokens N (2 .. the drafter's block - 1) a greedy request of one sequence checks the N tokens it proposed in one pass
-    // a step (the greedy ids of that pass; where two logits nearly tie the pick can differ from the step-by-step decode)
+    // mtp_tokens N (2 .. the drafter's block - 1) a request checks the N tokens it proposed in one pass a step. batch_invariant
+    // 1: any sampling, up to 4 requests at once, the tokens of decoding without it; 0: one greedy request (the greedy ids of
+    // that pass; where two logits nearly tie the pick can differ from the step-by-step decode)
     const char * draft_model;
 } qml_engine_params_t;
 

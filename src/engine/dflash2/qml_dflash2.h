@@ -11,6 +11,8 @@
 #ifndef QML_DFLASH2_H
 #define QML_DFLASH2_H
 
+#include "qml/qml_engine.h"
+
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -85,11 +87,15 @@ int dflash2_inject(dflash2 * d, uint32_t slot, int32_t pos0, uint32_t T, const f
 //------------------------------------------------------------
 //Func : dflash2_draft
 //the tokens after an anchor (at position pos of its slot, the slot's context injected up to pos - 1) for S slots in one pass: n
-//of a block's B - 1 each
-//  in: d; S (1 .. 4); slot, anchor, pos — [S]; n (<= B - 1, S n <= B); out (out) — [S] places of n token ids; err (out)
+//of a block's B - 1 each. A slot with a temperature: each proposal drawn from the drafter's candidates with the random numbers
+//of the target's draw at that position (qml_tensor_sample: seed, position, token id), so the two agree more often than with
+//the drafter's likeliest token; the target's own draw decides either way
+//  in: d; S (1 .. 4); slot, anchor, pos — [S]; sampling — [S] the requests' (temperature, top_p, seed read); n (<= B - 1,
+//      S n <= B); out (out) — [S] places of n token ids; err (out)
 // out: 0, or -1
 //------------------------------------------------------------
-int dflash2_draft(dflash2 * d, uint32_t S, const uint32_t * slot, const int32_t * anchor, const int32_t * pos, uint32_t n, int32_t * const * out, std::string & err);
+int dflash2_draft(dflash2 * d, uint32_t S, const uint32_t * slot, const int32_t * anchor, const int32_t * pos, const qml_sampling_params_t * const * sampling, uint32_t n,
+                  int32_t * const * out, std::string & err);
 
 //------------------------------------------------------------
 //Func : dflash2_argmax

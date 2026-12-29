@@ -14,6 +14,7 @@ multi-tenant workloads** — LLM, VLM, VLA and generation models behind an OpenA
 
 | Date | Update |
 |---|---|
+| 2026-12-29 | **Muse Glimmer 1.5 30B:** the DFlash-2 drafter also with the model's own sampling (temperature, top-k, top-p, min-p) and character blocking, the same answers; chat, one user: H200 94 -> 148 tok/s, RTX 4090 52 -> 98 tok/s (source build; not yet in the pip package) |
 | 2026-12-28 | **Release 0.1.7:** songs with lyrics and a singing voice (ACE-Step 1.5): `lyrics` in the music API, the music model beside a language model that writes the lyrics, songs from a chat with a player in the web UI ([generation.md](docs/manual/generation.md) section 8); stored Muse Glimmer conversations show their answers again ([release notes](CHANGELOG.md)) |
 | 2026-12-28 | **Release 0.1.6:** Mistral 5 Nano Preview 95B on one GPU (H200 185 tok/s, RTX A6000 90, RTX 4090 56-71); Qwen4-35B-A3B UD-Q2_K_XL on an RTX 3080 with 10 GB at 103-115 tok/s; faster memory (RIG) with recurrent models and PostgreSQL ([release notes](CHANGELOG.md)) |
 | 2026-12-27 | **Release 0.1.5:** long conversations with conversation memory (RIG): only the new part of the KV cache is saved after a turn. 20,000 turns, H200, Qwen3-30B-A3B: median time of a question 3.33 -> 0.074 s, the same answers, far less written to the SSD ([release notes](CHANGELOG.md)) |
@@ -147,6 +148,7 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | H200 | DeepSeek-V4.1-Flash (GPU, host memory, SSD) | 12.74 ms; 11.1 ms with CPU expert threads | | | 2026-12-14 |
 | H200 | Gemma 4 31B BF16 | 16.91 ms (59.1 tok/s) | | | 2026-12-15 |
 | H200 | Muse Glimmer 1.5 30B, Meta INT4 GGUF, DFlash-2 drafter (`--draft-model`, `--mtp-tokens 15`) | 4.26 ms (235 tok/s), mean of 4 prompts, the same tokens as without the drafter (9.72 ms) | 2: 424 tok/s; 4: 418 tok/s; 8: 508 tok/s | | 2026-12-26 |
+| H200 | the same with the model's own sampling (temperature 1.0) and `--block-char-china auto --block-char-other auto` | 6.8 ms (148 tok/s; by the question 104-226), chat questions; 10.6 ms (94 tok/s) without the drafter; the same answers | 2: 221 tok/s; 4: 298 tok/s; 8: 547 tok/s | | 2026-12-29 |
 | H200 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 | 5.4 ms (185 tok/s) | | | 2026-12-28 |
 | 2 x RTX A6000 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 (`--gpus 2`) | 10.7 ms (93 tok/s) | | | 2026-12-28 |
 | RTX A6000 | Qwen4-35B-A3B Q8_0 | 8.41 ms (119 tok/s) | 8: 313-316 tok/s | | 2026-12-16 |
@@ -154,6 +156,7 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | RTX 4090 | Qwen4-35B-A3B Q8_0 (38 GB on 24 GB) | 9.00 ms (111 tok/s) | 8: 140.6 tok/s | | 2026-12-16 |
 | RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF (the same text as llama.cpp, 18.24 ms) | 17.84 ms (56 tok/s) | | | 2026-12-21 |
 | RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF, DFlash-2 drafter (`--draft-model`, `--mtp-tokens 15`) | 5.34 ms (187 tok/s), mean of 4 prompts; chat questions 6.1-10.2 ms (98-164 tok/s); the same tokens as without the drafter | 2: 305 tok/s; 4: 323 tok/s; 8: 316 tok/s | | 2026-12-26 |
+| RTX 4090 | the same with the model's own sampling (temperature 1.0) and `--block-char-china auto --block-char-other auto` | 10.2 ms (98 tok/s; by the question 74-171), chat questions; 19.2 ms (52 tok/s) without the drafter; the same answers | 2: 176 tok/s; 4: 228 tok/s | | 2026-12-29 |
 | RTX 4090 | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](docs/manual/convert.md); llama.cpp on the same file: 4.07 ms) | 3.77 ms (265 tok/s), 4 prompts | | | 2026-12-22 |
 | RTX 4090 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 (53 GB on 24 GB, `--expert-host lend`) | 17.7 ms English, 14.0 ms Korean (56-71 tok/s) | | | 2026-12-28 |
 | RTX 4070 Laptop | Qwen4-35B-A3B UD-Q4_K_XL | 31 tok/s English, 38 tok/s Korean | | | 2026-12-16 |

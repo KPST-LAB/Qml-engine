@@ -3807,7 +3807,7 @@ static qml_status_t stage_pass(qml_exec * x, const int32_t * tokens, const qml_r
 //------------------------------------------------------------
 //Func : qml_exec_set_draft
 //------------------------------------------------------------
-qml_status_t qml_exec_set_draft(qml_exec_t * x, const char * path, uint32_t n_drafts)
+qml_status_t qml_exec_set_draft(qml_exec_t * x, const char * path, uint32_t n_drafts, uint32_t max_rows)
 {
     auto no = [&](const char * why) { return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "--draft-model: %s", why); };
     if (!x || x->ds41 || !x->dec || x->n_gpus > 1)
@@ -3836,7 +3836,7 @@ qml_status_t qml_exec_set_draft(qml_exec_t * x, const char * path, uint32_t n_dr
         }
     if (mb->spec && mb->spec->id == "muse_glimmer" && !t.tok_scale)
         return no("Muse Glimmer as its GGUF (the safetensors image holds the token rows normed)");
-    x->dft_rows = 2048;
+    x->dft_rows = std::max<uint32_t>(max_rows, 2048u);         // every prefill pass hands its rows' layer inputs over
     std::string err;
     x->dft = dflash2_open(path, t, x->n_slots, x->dft_rows, nullptr, err);
     if (!x->dft)
@@ -3906,7 +3906,7 @@ uint32_t draft_rows(const qml_exec * x)
 
 //------------------------------------------------------------
 //Func : draft_step
-//a greedy decode row of each sequence with the drafter (qml_exec_set_draft): the row's token and the proposals of the step
+//a decode row of each sequence with the drafter (qml_exec_set_draft): the row's token and the proposals of the step
 //before (the leading ones given) checked — batch_invariant 1: as rows of one decode step of the slots (each row's bits those
 //of decoding it alone, its id drawn as the decode step draws it: the tokens of decoding without the drafter), several
 //sequences sharing the draft_rows rows evenly; 0: one prefill pass of one sequence, each row's greedy id from its
@@ -3965,6 +3965,7 @@ qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
             {
                 const uint32_t j = i - at[s];
                 ds[i] = { toks[i], QML_CAST(uint32_t, sq.slot), QML_CAST(uint32_t, sq.pos0) + j, sq.pos0 + sq.pos_delta + QML_CAST(int32_t, j), sq.think_off ? 1u : 0u, 0u, 0 };
+                ds[i].ban = QML_CAST(uint32_t, sp.block_char_china) | (sp.block_char_other ? 8u : 0u);
                 tp[i] = sp.temperature, tpp[i] = sp.top_p, mp[i] = sp.min_p, tk[i] = sp.top_k, sd[i] = sp.seed;
             }
         }
@@ -3987,6 +3988,7 @@ qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
     std::vector<uint32_t> dsl;                                      // the sequences the drafter goes on with: slots, anchors, positions, places
     std::vector<int32_t> dan, dps;
     std::vector<int32_t *> dto;
+    std::vector<const qml_sampling_params_t *> dsp;
     for (uint32_t s = 0; s < S; s++)
     {
         const qml_batch_seq_t & sq = batch->seqs[s];
@@ -4011,11 +4013,11 @@ qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
         // the kept rows' context, then the proposals after the last id drawn (at pos0 + a + 1)
         const int64_t t2 = now_us();
         if (draft_take(x, slot, sq.owner_hash, sq.pos0, at[s], a + 1) == 0)
-            dsl.push_back(slot), dan.push_back(id[a]), dps.push_back(sq.pos0 + QML_CAST(int32_t, a) + 1), dto.push_back(batch->drafts_out + s * nd);
+            dsl.push_back(slot), dan.push_back(id[a]), dps.push_back(sq.pos0 + QML_CAST(int32_t, a) + 1), dto.push_back(batch->drafts_out + s * nd), dsp.push_back(batch->sampling[s]);
         x->dft_us[2] += now_us() - t2;
     }
     const int64_t t3 = now_us();
-    if (!dsl.empty() && dflash2_draft(x->dft, QML_CAST(uint32_t, dsl.size()), dsl.data(), dan.data(), dps.data(), np, dto.data(), err) != 0)
+    if (!dsl.empty() && dflash2_draft(x->dft, QML_CAST(uint32_t, dsl.size()), dsl.data(), dan.data(), dps.data(), dsp.data(), np, dto.data(), err) != 0)
     {
         qml_log(QML_LOG_WARN, "exec", "--draft-model: %s", err.c_str());
         std::fill(batch->drafts_out, batch->drafts_out + S * nd, -1);
@@ -4031,8 +4033,9 @@ qml_status_t draft_step(qml_exec * x, const qml_batch_t * batch)
 //------------------------------------------------------------
 //Func : draft_takes
 //  in: x; batch
-// out: true when draft_step takes the pass: a drafter, room for its proposals, every sequence one greedy decode row (more than
-//      one sequence: batch_invariant 1 and k_draft_min rows for each)
+// out: true when draft_step takes the pass: a drafter, room for its proposals, every sequence one decode row that draws its id
+//      (batch_invariant 1: with any sampling, a draw depends on the seed, the position and the logits alone; 0: greedy without
+//      block_char_china / block_char_other; more than one sequence: batch_invariant 1 and k_draft_min rows for each)
 //------------------------------------------------------------
 bool draft_takes(const qml_exec * x, const qml_batch_t * batch)
 {
@@ -4043,8 +4046,10 @@ bool draft_takes(const qml_exec * x, const qml_batch_t * batch)
     {
         const qml_batch_seq_t & sq = batch->seqs[s];
         const qml_sampling_params_t * sp = batch->sampling[s];
-        if (sq.n_tokens != 1 || sq.is_prefill || sq.want_logits != 1 || sq.full_attn || !sp || sp->temperature > 0.0f || sp->ignore_eos ||
-            sp->block_char_china || sp->block_char_other)
+        if (sq.n_tokens != 1 || sq.is_prefill || sq.want_logits != 1 || sq.full_attn || !sp || sp->ignore_eos)
+            return false;
+        // batch_invariant 0 takes each row's argmax by the drafter's kernel: no temperature, no ids kept out
+        if (!x->batch_invariant && (sp->temperature > 0.0f || sp->block_char_china || sp->block_char_other))
             return false;
     }
     return true;
@@ -4296,7 +4301,7 @@ qml_status_t qml_exec_forward(qml_exec_t * x, const qml_batch_t * batch, float *
     for (uint32_t i = 0; i < batch->n_rows && x->n_gpus > 1; i++)
         if (batch->rows[i].pos_hw || batch->rows[i].n_deepstack || batch->rows[i].bidir)
             return qml_error_set(QML_ERR_MAKE(QML_MOD_EXEC, QML_E_UNSUPPORTED), "--gpus: this model's input rows (images) of a pass are not taken by the layer split");
-    // --draft-model: greedy decode rows with proposal slots (the step before's proposals checked, the next asked for)
+    // --draft-model: decode rows with proposal slots (the step before's proposals checked, the next asked for)
     if (draft_takes(x, batch))
         return draft_step(x, batch);
     if (logits && dec_pass(x, batch))

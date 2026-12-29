@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+In the source on `main`, not yet in the pip package.
+
+**Faster**
+
+- **Muse Glimmer 1.5 with its DFlash-2 drafter** (`--draft-model`): the drafter also runs with the model's own sampling
+  (temperature, top-k, top-p, min-p) and with `--block-char-china` / `--block-char-other`; before, only at temperature 0
+  without them. The answers are those without the drafter. Chat questions, one user: H200 94 -> 148 tokens/s, RTX 4090
+  52 -> 98 tokens/s.
+
+**Fixed**
+
+- With `--draft-model`, a prompt pass of more than 2,048 tokens ended with an error.
+
 ## 0.1.7 — Songs with lyrics, stored Muse Glimmer conversations
 
 `pip install -U qml-engine`; stored conversations are used as they are.

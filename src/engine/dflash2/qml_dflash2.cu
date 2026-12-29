@@ -691,10 +691,64 @@ int dflash2_inject(dflash2 * d, uint32_t slot, int32_t pos0, uint32_t T, const f
     return 0;
 }
 
+namespace
+{
+//------------------------------------------------------------
+//Func : mix64
+//the splitmix64 finalizer (as qml_tensor_sample.cu's draw)
+//  in: z
+// out: mixed bits
+//------------------------------------------------------------
+uint64_t mix64(uint64_t z)
+{
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+//------------------------------------------------------------
+//Func : draw_candidate
+//the candidate with the largest score / temperature - log(-log(u)) of those inside top-p, u the target's random number for
+//the token at that position (qml_tensor_sample.cu)
+//  in: id, score — [K] candidates (id < 0: none); sp — temperature, top_p, seed; pos — the position of the row the target
+//      draws at
+// out: the token id, or -1
+//------------------------------------------------------------
+int32_t draw_candidate(const int32_t * id, const float * score, uint32_t K, const qml_sampling_params_t & sp, int32_t pos)
+{
+    const uint64_t base = mix64(sp.seed ^ mix64(QML_CAST(uint64_t, QML_CAST(uint32_t, pos))));
+    double w[k_topk_max], m = -1.0e300, z = 0.0;
+    for (uint32_t k = 0; k < K; k++)
+        if (id[k] >= 0)
+            m = std::max(m, QML_CAST(double, score[k]));
+    for (uint32_t k = 0; k < K; k++)
+        w[k] = id[k] >= 0 ? (QML_CAST(double, score[k]) - m) / QML_CAST(double, sp.temperature) : -1.0e300, z += id[k] >= 0 ? exp(w[k]) : 0.0;
+    double best = -1.0e300;
+    int32_t bt = -1;
+    for (uint32_t k = 0; k < K; k++)
+    {
+        if (id[k] < 0)
+            continue;
+        double above = 0.0;                                    // top-p: kept while the mass above it is below p
+        for (uint32_t q = 0; q < K; q++)
+            above += id[q] >= 0 && w[q] > w[k] ? exp(w[q]) : 0.0;
+        if (sp.top_p < 1.0f && above > 0.0 && above >= QML_CAST(double, sp.top_p) * z)
+            continue;
+        const uint64_t h = mix64(base ^ (QML_CAST(uint64_t, id[k]) * 0xD1B54A32D192ED03ull));
+        const double u = (QML_CAST(double, h >> 11) + 0.5) * 0x1.0p-53, s = w[k] - log(-log(u));
+        if (s > best)
+            best = s, bt = id[k];
+    }
+    return bt;
+}
+} // namespace
+
 //------------------------------------------------------------
 //Func : dflash2_draft
 //------------------------------------------------------------
-int dflash2_draft(dflash2 * d, uint32_t S, const uint32_t * slot, const int32_t * anchor, const int32_t * pos, uint32_t n, int32_t * const * out, std::string & err)
+int dflash2_draft(dflash2 * d, uint32_t S, const uint32_t * slot, const int32_t * anchor, const int32_t * pos, const qml_sampling_params_t * const * sampling, uint32_t n,
+                  int32_t * const * out, std::string & err)
 {
     if (S == 0 || S > k_blocks || n == 0 || n > d->B - 1 || S * n > d->B)
         return err = "drafter: arguments", -1;
@@ -779,11 +833,12 @@ int dflash2_draft(dflash2 * d, uint32_t S, const uint32_t * slot, const int32_t 
         cudaMemcpyAsync(hs, d->sel, QML_CAST(size_t, nr) * d->R * 4, cudaMemcpyDeviceToHost, d->st) != cudaSuccess ||
         cudaStreamSynchronize(d->st) != cudaSuccess)
         return err = "drafter: candidates to the host", -1;
-    // the walk (greedy): position i's score of candidate k after the chosen token p of position i - 1 (the anchor for i = 1):
+    // the walk (greedy, or with a temperature drawn: draw_candidate): position i's score of candidate k after the chosen token p of position i - 1 (the anchor for i = 1):
     // successor[cand_k] . (predecessor[p] * gate_i) + its logit (the output rows' factor divided out)
     const uint32_t K = d->TOPK, Rk = d->R;
     const float inv = d->t.out_scale != 0.0f ? 1.0f / d->t.out_scale : 1.0f;
     std::vector<float> cond(Rk);
+    float sc[k_topk_max];
     int32_t prev = 0;
     for (uint32_t i = 0; i < nr; i++)
     {
@@ -798,16 +853,24 @@ int dflash2_draft(dflash2 * d, uint32_t S, const uint32_t * slot, const int32_t 
         for (uint32_t k = 0; k < K; k++)
         {
             const int32_t c = hc[i * K + k];
+            sc[k] = -FLT_MAX;
             if (c < 0 || QML_CAST(uint32_t, c) >= V)
+            {
+                hc[i * K + k] = -1;
                 continue;
+            }
             const uint16_t * sr = d->sel_next.data() + QML_CAST(size_t, c) * Rk;
             float s = 0.0f;
             for (uint32_t r = 0; r < Rk; r++)
                 s += bf16_f32(sr[r]) * cond[r];
             s += hv[i * K + k] * inv;
+            sc[k] = s;
             if (s > best)
                 best = s, bt = c;
         }
+        const qml_sampling_params_t & sp = *sampling[i / n];
+        if (bt >= 0 && sp.temperature > 0.0f)
+            bt = draw_candidate(hc + i * K, sc, K, sp, pos[i / n] + QML_CAST(int32_t, i % n));
         if (bt < 0)
             return err = "drafter: no candidate", -1;
         out[i / n][i % n] = bt, prev = bt;
