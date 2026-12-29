@@ -132,7 +132,7 @@ const opt_t k_opts[] = {
     {"--rig-k", "N", "3", OPER, "RIG: recalled turns per turn at most, 1..32", "3"},
     {"--rig-budget", "N", "1024", OPER, "RIG: tokens of recalled turns per turn at most", "1024"},
     {"--conv-branch", "on|off", "off", OPER, "standard clients (whole messages each request): a request whose earlier messages are where a session stood before another request went on in it (an app's helper call) reads that session's stored KV up to there in a new session instead of computing the history again", "on"},
-    {"--rig-long-turn", "skip|part|whole", "skip", OPER, "RIG: a recalled turn longer than --rig-budget: left out; its budget-sized part that shares the most with the question; or whole when the window has room", "part"},
+    {"--rig-long-turn", "skip|part|whole", "part", OPER, "RIG: a recalled turn longer than --rig-budget: left out; its budget-sized part that shares the most with the question; or whole when the window has room", "whole"},
     {"--rig-trigger", "TEXT", "every turn", REPRO, "RIG: search only turns containing TEXT (case-sensitive; a session RIG policy wins)", "recall"},
     {"--rig-cache-mb", "N", "1024", OPER, "RIG vectors kept in memory", "1024"},
     {"--mtp-tokens", "N", "0", OPER, "tokens the model's own MTP layer proposes per decode step (0 = off; 1: Qwen4; 5: DeepSeek-V4.1 DSpark drafts, with --expert-store and --gpus 2, one greedy request at a time); with --draft-model: the drafter's proposals a step (2 .. 15)", "0"},
@@ -325,7 +325,7 @@ int main(int argc, char ** argv)
     std::string date_line = "on", tool_images = "off", image_gen = "off", block_char_china = "off", block_char_other = "off";
     std::string share_scope = "none";
     std::string rig_trigger;
-    std::string rig_long_turn = "skip", conv_branch = "off";
+    std::string rig_long_turn = "part", conv_branch = "off";
     std::string kek_p11_module, kek_p11_token, kek_p11_pin, kek_p11_key, kek_wrapped;
     bool kek_new = false;
     std::string rig_scope = "chat", embed_model, kek_file, anchor_file, auth = "key", auth_file, jwt_iss, jwt_aud, cors, pdf_tool, price_file, mcp_config, vla_dir, image_dir, music_dir, vision, chat_template_file, train_expert_dir,

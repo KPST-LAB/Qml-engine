@@ -61,7 +61,7 @@ The main options. TAWT and RIG, the conversation memory, are on by default; the 
 | RIG | `--rig-k N` | `3` | archived turns put back in front of a question, at most (1 .. 32) |
 | RIG | `--rig-budget N` | `1024` | tokens of those turns, at most |
 | RIG | `--rig-scope chat\|user` | `chat` | search the chat's own earlier turns, or every chat of the user |
-| RIG | `--rig-long-turn skip\|part\|whole` | `skip` | a recalled turn longer than `--rig-budget` |
+| RIG | `--rig-long-turn skip\|part\|whole` | `part` | a recalled turn longer than `--rig-budget` |
 | RIG | `--rig-live-fact on\|off` | `on` | a fact asked about that is still in the context goes in again, alone, in front of the question |
 | Sessions | `--slots N` | `4` | sessions on the GPU at once (users decoding together) |
 | Sessions | `--ctx N` | the model's trained length | context length of a session |
@@ -110,7 +110,7 @@ hf download CompendiumLabs/bge-m3-gguf bge-m3-f16.gguf --local-dir models   # on
 build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --ctx 4096 \
                 --window 4096 --tawt-keep 2048 --tawt-repair-first 1 --tawt-archive-first 1 \
                 --embed-model models/bge-m3-f16.gguf --rig-k 3 --rig-budget 1024 --rig-scope chat \
-                --rig-long-turn skip --rig-live-fact on --rig-cache-mb 1024
+                --rig-long-turn part --rig-live-fact on --rig-cache-mb 1024
 ```
 
 | Parameter | Value | What happens |
@@ -124,7 +124,7 @@ build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --ctx 4096 \
 | `--rig-k` | `3` | RIG: at most 3 archived turns that match a new question are put back in front of it |
 | `--rig-budget` | `1024` | RIG: those turns take at most 1,024 tokens |
 | `--rig-scope` | `chat` | RIG: only the same chat's earlier turns are searched (`user`: every chat of the user) |
-| `--rig-long-turn` | `skip` | RIG: an archived turn longer than 1,024 tokens is left out (`part`, `whole`) |
+| `--rig-long-turn` | `part` | RIG: of an archived turn longer than `--rig-budget`, the part that matches the question best goes in (`skip`: left out, `whole`) |
 | `--rig-live-fact` | `on` | RIG: a fact asked about that is still in the context goes in again, alone, in front of the question |
 | `--rig-cache-mb` | `1024` | RIG: search vectors kept in host memory, MiB |
 
@@ -628,7 +628,7 @@ with the value it has in this run (they are the defaults for `--ctx 4096`):
 build/qml_serve --model models/Qwen3-8B-Q8_0.gguf --store ./store --ctx 4096 \
                 --window 4096 --tawt-keep 2048 --tawt-repair-first 1 --tawt-archive-first 1 \
                 --embed-model models/bge-m3-f16.gguf --rig-k 3 --rig-budget 1024 --rig-scope chat \
-                --rig-long-turn skip --rig-live-fact on --rig-cache-mb 1024
+                --rig-long-turn part --rig-live-fact on --rig-cache-mb 1024
 ```
 
 What each parameter does in this run:
@@ -644,7 +644,7 @@ What each parameter does in this run:
 | `--rig-k` | `3` | for each new question at most 3 archived turns that match it are put back in front of it |
 | `--rig-budget` | `1024` | those turns take at most 1,024 tokens of the context |
 | `--rig-scope` | `chat` | only the earlier turns of the same chat are searched (`user`: every chat of the same user) |
-| `--rig-long-turn` | `skip` | an archived turn longer than 1,024 tokens is left out (`part`: its part that matches best; `whole`: all of it when there is room) |
+| `--rig-long-turn` | `part` | of an archived turn longer than `--rig-budget`, the part that matches the question best goes in (`skip`: the turn is left out; `whole`: all of it when there is room) |
 | `--rig-live-fact` | `on` | when the question names an identifier (a word with a digit, such as `P-107`) and the turn that matches it best is still in the context, that turn alone goes in again in front of the question |
 | `--rig-cache-mb` | `1024` | memory-search vectors kept in host memory, MiB |
 
@@ -831,7 +831,7 @@ ctx 32768; the device and its options in [devices.md](devices.md)):
 | `--embed-model F\|none` | `bge-m3-f16.gguf` next to the model | embedding model of memory search; `none` turns memory search off |
 | `--rig-k N` | `3` | recalled turns per turn at most (1 .. 32) |
 | `--rig-budget N` | `1024` | tokens of recalled turns per turn at most |
-| `--rig-long-turn skip\|part\|whole` | `skip` | what to do with a recalled turn longer than `--rig-budget` |
+| `--rig-long-turn skip\|part\|whole` | `part` | what to do with a recalled turn longer than `--rig-budget` |
 | `--rig-scope chat\|user` | `chat` | search the chat's own earlier turns, or every chat of the user |
 | `--rig-live-fact on\|off` | `on` | a fact asked about that is still in the context goes in again, alone, in front of the question; `off` = nothing goes in then |
 | `--rig-cache-mb N` | `1024` | memory-search vectors kept in memory, MiB |

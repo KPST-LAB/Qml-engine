@@ -1990,31 +1990,76 @@ void start_request(io_t * io, evhttp_request * req, chat_t * c, qml_request_t & 
 }
 
 //------------------------------------------------------------
+//Func : work_push
+//puts a request in the chat workers' queue
+//  in: io — loop; req — HTTP request; who — principal; kind — what the worker does; key — CJOB_FORK: session id
+// out: none
+//------------------------------------------------------------
+void work_push(io_t * io, evhttp_request * req, const qml_principal_t & who, cjob_kind_t kind, const std::string & key)
+{
+    qml_server * s = io->srv;
+    cjob_t * m = new cjob_t;
+    m->kind = kind;
+    m->key = key;
+    m->io = io;
+    m->req = req;
+    m->who = who;
+    {
+        std::lock_guard<std::mutex> g(s->cw_mu);
+        s->cw_queue.push_back(m);
+    }
+    s->cw_cv.notify_one();
+}
+
+void handle_import(qml_server * s, evhttp_request * req, const qml_principal_t & who);
+void handle_session_fork(qml_server * s, evhttp_request * req, const qml_principal_t & who, const std::string & key);
+
+//------------------------------------------------------------
 //Func : chat_work
-//chat worker thread: takes the waiting chat requests and handles them (handle_chat) off the loops; requests still
+//chat worker thread: takes the waiting requests and handles them (handle_chat, handle_import, handle_session_fork) off the
+//loops. Imports and forks run on cw_long_max workers at most; a chat behind waiting ones goes first. Requests still
 //waiting at the stop end with 503
 //  in: s — server
 // out: none
 //------------------------------------------------------------
 void chat_work(qml_server * s)
 {
+    // the first request this worker may take now (under cw_mu)
+    const auto next = [s] {
+        return std::find_if(s->cw_queue.begin(), s->cw_queue.end(), [s](const cjob_t * j) {
+            return j->kind == CJOB_CHAT || s->cw_long < s->cw_long_max || s->cw_stop;
+        });
+    };
     while (true)
     {
         cjob_t * m;
         {
             std::unique_lock<std::mutex> lk(s->cw_mu);
-            s->cw_cv.wait(lk, [&] { return s->cw_stop || !s->cw_queue.empty(); });
-            if (s->cw_queue.empty())
+            s->cw_cv.wait(lk, [&] { return s->cw_stop || next() != s->cw_queue.end(); });
+            const auto it = next();
+            if (it == s->cw_queue.end())
                 return;
-            m = s->cw_queue.front();
-            s->cw_queue.pop_front();
+            m = *it;
+            s->cw_queue.erase(it);
+            if (m->kind != CJOB_CHAT)
+                s->cw_long++;
         }
         t_io = m->io;
         if (s->stopping.load())
             send_error(m->req, 503, "server stopping", "server_error");
+        else if (m->kind == CJOB_IMPORT)
+            handle_import(s, m->req, m->who);
+        else if (m->kind == CJOB_FORK)
+            handle_session_fork(s, m->req, m->who, m->key);
         else
             handle_chat(m->io, m->req, m->who);
         t_io = nullptr;
+        if (m->kind != CJOB_CHAT)
+        {
+            std::lock_guard<std::mutex> g(s->cw_mu);
+            s->cw_long--;
+            s->cw_cv.notify_one();                             // a waiting import or fork
+        }
         delete m;
     }
 }

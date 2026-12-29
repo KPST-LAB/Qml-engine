@@ -2131,6 +2131,7 @@ template <int T, bool W16, uint32_t CV = 0> void launch_qw(const qml_tensor_mv_t
 // out: none
 //------------------------------------------------------------
 inline bool is_cc8();
+inline bool is_cc80();
 
 template <int T> void launch_q(const qml_tensor_mv_t & p, cudaStream_t st)
 {
@@ -2143,7 +2144,7 @@ template <int T> void launch_q(const qml_tensor_mv_t & p, cudaStream_t st)
     const bool two = is_gated(p.op);
     const size_t sm = QML_CAST(size_t, 4) * (two ? 2 : 1) * stage_bytes(QML_CAST(uint32_t, rowb));
     const bool stage_off = !qml_env_flag(QML_ENV_NK_MV_STAGE, 1);       // 0 (diagnosis): no staging, the same bits
-    const bool w16 = (fmt<T>::bb % 4 != 0 || (T == QML_TENSOR_T_Q4_K && is_cc8())) && p.S == 1 && !stage_off;
+    const bool w16 = (fmt<T>::bb % 4 != 0 || (T == QML_TENSOR_T_Q4_K && is_cc8())) && p.S == 1 && !stage_off && !is_cc80();
     const size_t smc = QML_CAST(size_t, 2) * 4 * (two ? 2 : 1) * stage_bytes(k_stage_values / fmt<T>::bv * fmt<T>::bb);
     if (w16 && sm <= 48 * 1024 && p.K <= k_stage_values)
         launch_qw<T, true>(p, sm, st);
@@ -2335,6 +2336,23 @@ inline bool is_cc8()
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         return major == 8;
+    }();
+    return on;
+}
+
+//------------------------------------------------------------
+//Func : is_cc80
+//  in: none (the current device)
+// out: true on compute capability 8.0 (A100): mvq_k and mvq3_k read a single row's weights straight, not staged in shared
+//      memory (Qwen4 Q8_0, one user: 7.53 -> 7.44 ms a token, the same bits)
+//------------------------------------------------------------
+inline bool is_cc80()
+{
+    static const bool on = [] {
+        int dev = 0, minor = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        return is_cc8() && minor == 0;
     }();
     return on;
 }
@@ -3312,7 +3330,7 @@ qml_tensor_status_t qml_tensor_matvec3(const qml_tensor_mv_t * parts, uint32_t n
     }
     mv3_t c{};
     c.n = n;
-    const bool stage_off = !qml_env_flag(QML_ENV_NK_MV_STAGE, 1);
+    const bool stage_off = !qml_env_flag(QML_ENV_NK_MV_STAGE, 1) || is_cc80();
     uint64_t blocks = 0;
     for (uint32_t j = 0; j < n; j++)
     {

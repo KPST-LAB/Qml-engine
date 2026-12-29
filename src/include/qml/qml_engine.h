@@ -215,7 +215,7 @@ typedef struct
     char         kek_pkcs11_pin_path[QML_PATH_MAX];
     char         kek_pkcs11_key[64];
     char         kek_wrapped_path[QML_PATH_MAX];
-    // qml_serve --rig-long-turn (0 = skip = as before): a recalled turn longer than rig_budget is left
+    // qml_serve --rig-long-turn (its default is part since 2026-12-30; 0 here = skip): a recalled turn longer than rig_budget is left
     // out (0), goes in as the budget-sized part that shares the most letter pairs with the question (1, part), or goes in
     // whole when the window has room (2, whole)
     uint32_t     rig_long_turn;

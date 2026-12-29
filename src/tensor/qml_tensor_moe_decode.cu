@@ -1545,7 +1545,7 @@ template <int T, int R, bool W16, uint32_t KW, bool CPU> __global__ void __launc
 //------------------------------------------------------------
 constexpr uint32_t k_pipe = 4;             // steps of rows in flight or in use
 constexpr uint32_t k_pipe_steps = 32;      // most steps a block takes
-constexpr uint32_t k_pipe_blocks = 5;      // blocks an SM (shared memory 8 x 4 x 2 rows each)
+constexpr uint32_t k_pipe_blocks = 5;      // most blocks an SM (shared memory 8 x 4 x 2 rows each); fewer where a block would take under k_pipe steps
 template <int T> __global__ void __launch_bounds__(256) down_pipe_k(qml_tensor_moe_dec_t p, ws_t w)
 {
     constexpr uint32_t bb = fmt<T>::bb, bv = fmt<T>::bv;
@@ -2837,7 +2837,10 @@ template <int T, bool CPU> void launch_down(const qml_tensor_moe_dec_t & p, cons
         {
             const size_t smp = QML_CAST(size_t, 8) * k_pipe * 2 * stage_bytes(p.F / fmt<T>::bv * fmt<T>::bb);
             const size_t limp = qml_tensor_per_device<size_t>([] { return stage_limit(down_pipe_k<T>); });
-            const uint32_t per = std::min(p.E / 2, std::max((sms * k_pipe_blocks + p.S - 1) / p.S, (p.E / 2 + k_pipe_steps - 1) / k_pipe_steps));   // blocks a token
+            // whole blocks an SM such that a block takes k_pipe steps or more, else nothing is staged ahead (A100, 108 SMs, one
+            // token, ms a decode step by blocks an SM 1 / 2 / 3 / 4 / 5: 7.18 / 7.18 / 7.22 / 7.24 / 7.29; Thor, 20 SMs: 5)
+            const uint32_t bs = std::min(k_pipe_blocks, std::max(1u, p.S * (p.E / 2) / k_pipe / sms));
+            const uint32_t per = std::min(p.E / 2, std::max((sms * bs + p.S - 1) / p.S, (p.E / 2 + k_pipe_steps - 1) / k_pipe_steps));   // blocks a token
             if (smp <= limp)
             {
                 qml_tensor_launch(down_pipe_k<T>, dim3(p.S * per), dim3(256), smp, st, p, w);

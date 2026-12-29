@@ -188,7 +188,7 @@ qml_serve: no embedding model (bge-m3-f16.gguf next to the model or --embed-mode
 
 The chosen turns go in as they were, user and assistant, oldest first, between the history and the new
 question. No header, mark or instruction is added. A recalled turn longer than `--rig-budget` follows `--rig-long-turn`:
-left out (`skip`, default), its budget-sized part that shares the most with the question (`part`), or whole when the
+left out (`skip`), its budget-sized part that shares the most with the question (`part`, default), or whole when the
 window has room (`whole`).
 
 The reply's `qml.injected_tokens` gives the tokens RIG put in.
@@ -214,7 +214,7 @@ from a time range, oldest first, before RIG. It needs the embedding model and do
 | `--embed-model` | `F` / `none` | `bge-m3-f16.gguf` next to the model | embedding model of RIG; `none` = RIG off |
 | `--rig-k` | `N` (1..32) | `3` | recalled turns per turn at most |
 | `--rig-budget` | `N` | `1024` | tokens of recalled turns per turn at most |
-| `--rig-long-turn` | `skip` / `part` / `whole` | `skip` | a recalled turn longer than `--rig-budget` (section 5.3) |
+| `--rig-long-turn` | `skip` / `part` / `whole` | `part` | a recalled turn longer than `--rig-budget` (section 5.3) |
 | `--rig-scope` | `chat` / `user` | `chat` | candidates from the chat's own earlier turns, or from every chat of the user |
 | `--rig-live-fact` | `on` / `off` | `on` | a fact asked about that is still in the context goes in again, alone, in front of the question (section 5.2); `off` = nothing goes in then |
 | `--rig-cache-mb` | `N` | `1024` | RIG vectors kept in memory (MiB) |

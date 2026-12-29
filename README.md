@@ -14,6 +14,8 @@ multi-tenant workloads** — LLM, VLM, VLA and generation models behind an OpenA
 
 | Date | Update |
 |---|---|
+| 2026-12-30 | **NVIDIA A100:** tested with Qwen4-35B-A3B Q8_0 on the 40 GB PCIe card (`QML_SM=80`): one user 179-186 tok/s with `--mtp-tokens 1`, 8 users 482 tok/s; 500 of 500 facts of a 20,000-turn conversation ([devices.md](docs/manual/devices.md)) (source build; not yet in the pip package) |
+| 2026-12-30 | **Long conversations:** other requests are answered while a long conversation is imported or forked; of a recalled turn longer than `--rig-budget` the matching part goes in by default ([memory.md](docs/manual/memory.md) section 5.3) (source build; not yet in the pip package) |
 | 2026-12-30 | **Answers that repeat text of the conversation** (`--draft-lookup on`), such as a file given back with one name changed: 2.0-2.3 times as fast (H200, Qwen3-30B-A3B), with `--mtp-tokens 1` 3.8-5.1 times (B200, Qwen4-35B-A3B BF16, one user), the same answers ([install.md](docs/manual/install.md)) (source build; not yet in the pip package) |
 | 2026-12-29 | **Qwen4-35B-A3B:** split over two GPUs (`--gpus 2`; 2 x RTX A6000 limited to 24 GB each: 118-121 tok/s, one: 77-93) ([multi-gpu.md](docs/manual/multi-gpu.md)); multi-token prediction for the NVFP4 model (B200, one user 224 -> 289-356 tok/s); its DFlash-2 drafter (source build; not yet in the pip package) |
 | 2026-12-29 | **Muse Glimmer 1.5 30B on 10 GB:** the 2-bit GGUF (IQ2_XXS) with all layers on an RTX 3080, 43-44 tok/s (source build; not yet in the pip package) |
@@ -72,7 +74,7 @@ when a question needs it is the next step.
 ## Status
 
 - Manuals: [`docs/manual/`](docs/manual/README.md)
-- Devices: tested on NVIDIA B200, H200, RTX A6000, RTX 4090, RTX 4070 Laptop, Jetson AGX Orin, Jetson AGX Thor, RTX 3080; in progress: A100, V100, TITAN Xp (section 3)
+- Devices: tested on NVIDIA B200, H200, A100, RTX A6000, RTX 4090, RTX 4070 Laptop, Jetson AGX Orin, Jetson AGX Thor, RTX 3080; in progress: V100, TITAN Xp (section 3)
 - Security: verified on every device and store (2026-12-16) — [`docs/manual/security.md`](docs/manual/security.md)
 - Web UI: the engine's own (sign-up with administrator approval, personal API keys); QMLV-STUDIO video tool: ready
 - License: AGPL-3.0-only or a commercial license ([LICENSE](LICENSE), [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md))
@@ -124,6 +126,7 @@ One build per GPU generation (`QML_SM`). Hardware details and options per device
 |---|---|---|---|
 | 2 x B200 | 100 | 180 GB each | Amazon Ergo 1.1T, Mistral 5 Flash Preview 422B, Qwen4-35B-A3B, DeepSeek-V4.1-Flash, Qwen3-30B-A3B, Llama 3.1 70B |
 | H200 (1 or 2) | 90 | 141 GB each | Qwen4-35B-A3B, DeepSeek-V4.1-Flash, Gemma 4 31B, Qwen3-VL-30B-A3B, gpt-oss-20b, Qwen3-32B, Llama-3.1-8B, Muse Glimmer 1.5 30B, Mistral 5 Nano Preview 95B; 2 GPUs: Amazon Ergo 1.1T, Mistral 5 Flash Preview 422B; generation models (section 4.3) |
+| A100 PCIe 40 GB | 80 | 40 GB | Qwen4-35B-A3B, Llama 3.2 3B (source build) |
 | RTX A6000 | 86 | 48 GB | Qwen4-35B-A3B, Mistral 5 Nano Preview 95B; MiniMax-H3, Wan2.2 T2V-A14B |
 | RTX 4090 | 89 | 24 GB | Qwen4-35B-A3B, Mistral 5 Nano Preview 95B, Muse Glimmer 1.5 30B (Meta INT4 GGUF), Nemotron-Labs Cascade-3 30B-A3B, Qwen3.5-35B-A3B, Gemma 4 E2B, GLM-4.7-Flash, gpt-oss-20b, Llama, Mistral and smaller Qwen models |
 | RTX 4070 Laptop | 89 | 8 GB | Qwen4-35B-A3B, Qwen3-30B-A3B, Nemotron-Labs Cascade-3 30B-A3B |
@@ -131,7 +134,7 @@ One build per GPU generation (`QML_SM`). Hardware details and options per device
 | Jetson AGX Thor | 110 | 128 GB shared | Qwen4-35B-A3B, Mistral 5 Nano Preview 95B, Nemotron-Labs Cascade-3 30B-A3B |
 | RTX 3080 | 86 | 10 GB | Qwen4-35B-A3B Q8_0, UD-Q4_K_XL and UD-Q2_K_XL, Qwen3-30B-A3B Q4_K_M, Nemotron-Labs Cascade-3 30B-A3B, Muse Glimmer 1.5 30B IQ2_XXS (16 GB host: the experts that fit neither the GPU nor the host are read from the model file) |
 
-In progress: A100, V100, TITAN Xp. Inputs: text, images and video into the same session.
+In progress: V100, TITAN Xp. Inputs: text, images and video into the same session.
 
 Models larger than the GPU: the GPU keeps the recently used experts, the others wait in host RAM or on the SSD.
 
@@ -156,6 +159,7 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | H200 | Muse Glimmer 1.5 30B, Meta INT4 GGUF, DFlash-2 drafter (`--draft-model`, `--mtp-tokens 15`) | 4.26 ms (235 tok/s), mean of 4 prompts, the same tokens as without the drafter (9.72 ms) | 2: 424 tok/s; 4: 418 tok/s; 8: 508 tok/s | | 2026-12-26 |
 | H200 | the same with the model's own sampling (temperature 1.0) and `--block-char-china auto --block-char-other auto` | 6.8 ms (148 tok/s; by the question 104-226), chat questions; 10.6 ms (94 tok/s) without the drafter; the same answers | 2: 221 tok/s; 4: 298 tok/s; 8: 547 tok/s | | 2026-12-29 |
 | H200 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 | 5.4 ms (185 tok/s) | | | 2026-12-28 |
+| A100 PCIe 40 GB | Qwen4-35B-A3B Q8_0, `--ple-host on` | 7.17 ms (139 tok/s); 5.37-5.60 ms (179-186 tok/s) with `--mtp-tokens 1`, the same answers | 8: 482 tok/s; 4 with `--mtp-tokens 1`: 374 tok/s | | 2026-12-30 |
 | 2 x RTX A6000 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 (`--gpus 2`) | 10.7 ms (93 tok/s) | | | 2026-12-28 |
 | 2 x RTX A6000 | Qwen4-35B-A3B Q8_0, `--gpus 2 --ple-host on --mtp-tokens 1` | 6.0-7.6 ms (132-168 tok/s) | | | 2026-12-29 |
 | RTX A6000 | Qwen4-35B-A3B Q8_0 | 8.41 ms (119 tok/s) | 8: 313-316 tok/s | | 2026-12-16 |
@@ -173,9 +177,9 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s | | 2026-12-17 |
 | Jetson AGX Thor | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](docs/manual/convert.md)) | 14.4-14.6 ms (69 tok/s) | 8: 122-129 tok/s | | 2026-12-22 |
 | Jetson AGX Thor | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 | 33.1 ms (30 tok/s) | | | 2026-12-28 |
-| RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q4_K_XL (experts read from the model file) | 65.5 ms English, 40.3 ms Korean (15-25 tok/s) | | | 2026-12-18 |
-| RTX 3080 (16 GB host, SATA SSD) | Qwen3-30B-A3B Q4_K_M (experts read from the model file) | 48.4 ms English, 25.7 ms Korean (21-39 tok/s) | | | 2026-12-18 |
-| RTX 3080 (16 GB host, SATA SSD) | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](docs/manual/convert.md); experts read from the model file) | 24.8-24.9 ms English, 25.6 ms Korean (39-40 tok/s) | | | 2026-12-23 |
+| RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q4_K_XL (experts read from the model file) | 60.8 ms English, 39.4 ms Korean (16-25 tok/s) | | | 2026-12-28 |
+| RTX 3080 (16 GB host, SATA SSD) | Qwen3-30B-A3B Q4_K_M (experts read from the model file) | 27.3 ms English, 19.7 ms Korean (37-51 tok/s) | | | 2026-12-28 |
+| RTX 3080 (16 GB host, SATA SSD) | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](docs/manual/convert.md); experts read from the model file) | 30.0 ms English, 26.4 ms Korean (33-38 tok/s) | | | 2026-12-28 |
 | RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q2_K_XL, `--ctx 16384` (all experts in GPU and host memory) | 9.7 ms English, 8.7 ms Korean (103-115 tok/s) | | | 2026-12-28 |
 | RTX 3080 | Muse Glimmer 1.5 30B, IQ2_XXS GGUF (8.63 GB, all layers on the GPU), `--ctx 8192` | 23 ms (43-44 tok/s) | | | 2026-12-29 |
 

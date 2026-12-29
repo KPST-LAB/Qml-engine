@@ -24,7 +24,9 @@ In the source on `main`, not yet in the pip package.
 - **Qwen4-35B-A3B with its DFlash-2 drafter** (`--draft-model Qwen4-35B-A3B-DFlash2-Q8_0.gguf`, one GPU): the same answers;
   RTX A6000, code 120 -> 187-200 tokens/s. For other answers `--mtp-tokens 1` is the faster choice.
 - **Muse Glimmer 1.5 30B as IQ2_XXS GGUF** (8.63 GB): all layers on an RTX 3080 with 10 GB, 43-44 tokens/s with `--ctx 8192`.
-- **NVIDIA A100** (`QML_SM=80`) can be built from source; support is in progress.
+- **NVIDIA A100** (`QML_SM=80`, source build). A100 PCIe 40 GB, Qwen4-35B-A3B Q8_0 with all weights on the GPU: one user
+  7.17 ms a token (139 tokens/s), 5.37-5.60 ms (179-186 tokens/s) with `--mtp-tokens 1`; 8 users 482 tokens/s. With the memory
+  search (RIG) 500 of 500 facts of a 20,000-turn conversation. Options: `docs/manual/devices.md`.
 - **Songs can be continued and corrected:** `task_type: "repaint"` in `POST /v1/audio/music` makes some seconds of an earlier
   piece new or the piece longer and keeps the rest; in a chat the tool `music__edit`, in the web UI two buttons under each song.
   Songs made before this version cannot be changed.
@@ -34,6 +36,14 @@ In the source on `main`, not yet in the pip package.
 - With `--draft-model`, a prompt pass of more than 2,048 tokens ended with an error.
 - `--mtp-tokens 1` works with Qwen4-35B-A3B-NVFP4: B200, one user, 224 -> 289-356 tokens/s, the same answers.
 - `--gpus N`: storing the KV cache of a long conversation holds up the next request less.
+- `POST /v1/qml/import` and `POST /v1/qml/sessions/{id}/fork` of long conversations: other requests are answered meanwhile, and
+  the reply also comes when it takes longer than the connection's time limit. When the client leaves before the end, the new
+  session is deleted.
+
+**Changed**
+
+- `--rig-long-turn` is `part` by default (before: `skip`): of a recalled turn longer than `--rig-budget`, the part that matches
+  the question best goes into the context instead of nothing. `--rig-long-turn skip` brings the former behaviour back.
 
 ## 0.1.7 — Songs with lyrics, stored Muse Glimmer conversations
 

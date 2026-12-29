@@ -417,6 +417,8 @@ void handle_session_fork(qml_server * s, evhttp_request * req, const qml_princip
     r = qml_engine_import_turns_ex(s->e, &who, &dest, turns.data(), turns.size(), QML_IMPORT_RIG, &out, nullptr);
     if (r != QML_OK)
         return send_status(req, r);
+    if (client_left(s, req, who, out))
+        return;
     qml_store_t * st = qml_engine_store(s->e);
     qml_session_meta_t m;
     if (qml_engine_session_info(s->e, &who, &id, &m) == QML_OK && m.title[0] && st->ops->session_title)

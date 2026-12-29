@@ -163,10 +163,20 @@ struct io_t
 };
 
 //------------------------------------------------------------
-//Type : cjob_t — one chat request waiting for a chat worker
+//Type : cjob_t — one request waiting for a chat worker: a chat, or an import / a fork (minutes for a long conversation: every
+//exchange is embedded)
 //------------------------------------------------------------
+enum cjob_kind_t : uint8_t
+{
+    CJOB_CHAT = 0,
+    CJOB_IMPORT,
+    CJOB_FORK
+};
+
 struct cjob_t
 {
+    cjob_kind_t      kind = CJOB_CHAT;
+    std::string      key;               // CJOB_FORK: session id of the path
     io_t *           io = nullptr;
     evhttp_request * req = nullptr;
     qml_principal_t  who;
@@ -692,11 +702,13 @@ struct qml_server
     std::condition_variable tw_cv;
     std::deque<chat_t *> tw_queue;
     bool                 tw_stop = false;
-    // chat requests wait here for a worker that parses them (chat_work)
+    // chat requests, imports and forks wait here for a worker (chat_work)
     std::vector<std::thread> chat_workers;
     std::mutex           cw_mu;
     std::condition_variable cw_cv;
     std::deque<cjob_t *> cw_queue;
+    size_t               cw_long = 0;          // imports and forks in work, under cw_mu
+    size_t               cw_long_max = 1;      // at most so many at a time: the other workers stay free for chats
     bool                 cw_stop = false;
 };
 
@@ -751,6 +763,7 @@ const char * reason(int code)
     case 413: return "Payload Too Large";
     case 415: return "Unsupported Media Type";
     case 429: return "Too Many Requests";
+    case 499: return "Client Closed Request";
     case 503: return "Service Unavailable";
     default: return "Internal Server Error";
     }
@@ -2769,16 +2782,7 @@ void handle(evhttp_request * req, void * arg)
         if (cmd != EVHTTP_REQ_POST)
             return send_error(req, 405, "POST required", "invalid_request_error");
         // the body is parsed on a chat worker: this loop goes on receiving and sending
-        cjob_t * m = new cjob_t;
-        m->io = io;
-        m->req = req;
-        m->who = who;
-        {
-            std::lock_guard<std::mutex> g(s->cw_mu);
-            s->cw_queue.push_back(m);
-        }
-        s->cw_cv.notify_one();
-        return;
+        return work_push(io, req, who, CJOB_CHAT, "");
     }
     if (path == QML_API_OAI_EMBEDDINGS)
     {
@@ -2808,7 +2812,9 @@ void handle(evhttp_request * req, void * arg)
     {
         if (cmd != EVHTTP_REQ_POST)
             return send_error(req, 405, "POST required", "invalid_request_error");
-        return handle_import(s, req, who);
+        // on a chat worker: a long conversation takes minutes, and on the loop it held every other connection of that loop
+        // and its own reply past the connection timeout
+        return work_push(io, req, who, CJOB_IMPORT, "");
     }
     if (path == QML_API_CONTROL)
     {
@@ -2877,7 +2883,7 @@ void handle(evhttp_request * req, void * arg)
         return handle_session_title(s, req, who, path.substr(sp.size()));
     if (cmd == EVHTTP_REQ_POST && path.compare(0, sp.size(), sp) == 0 && path.size() > sp.size() + 5 &&
         path.compare(path.size() - 5, 5, "/fork") == 0)
-        return handle_session_fork(s, req, who, path.substr(sp.size(), path.size() - sp.size() - 5));
+        return work_push(io, req, who, CJOB_FORK, path.substr(sp.size(), path.size() - sp.size() - 5));   // copies as an import does
     if (cmd == EVHTTP_REQ_POST && path.compare(0, sp.size(), sp) == 0 && path.size() > sp.size() + 7 &&
         path.compare(path.size() - 7, 7, "/forget") == 0)
         return handle_session_forget(s, req, who, path.substr(sp.size(), path.size() - sp.size() - 7));
@@ -3263,7 +3269,9 @@ qml_status_t qml_server_create(qml_engine_t * e, const qml_server_params_t * p, 
     for (size_t i = 0; i < k_tool_workers; i++)
         s->tool_workers.emplace_back(tool_worker, s);
     // one chat worker per CPU (at least 4): requests arrive together, and a video request waits for its ffmpeg process
-    for (size_t i = 0, n = std::max<size_t>(4, std::thread::hardware_concurrency()); i < n; i++)
+    const size_t n_chat_workers = std::max<size_t>(4, std::thread::hardware_concurrency());
+    s->cw_long_max = n_chat_workers / 2;
+    for (size_t i = 0; i < n_chat_workers; i++)
         s->chat_workers.emplace_back(chat_work, s);
     s->ix_th = std::thread(ix_worker, s);                     // reference index of attached files (RAG)
     if (e)

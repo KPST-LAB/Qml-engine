@@ -1731,7 +1731,7 @@ typedef struct
     // and up sums of an expert times its own before the activation; the down part is the caller's exp_scale (the routing
     // weights). Not with cpu_job or the grouped int8 matmuls
     const float *   exp_gscale;
-    // the device's SMs when it takes a token-major down by down_pipe_k (qml_device_ops_t.moe_down_pipe: GPUs of few SMs), 0: not
+    // the device's SMs when it takes a token-major down by down_pipe_k (qml_device_ops_t.moe_down_pipe), 0: not
     uint32_t        down_pipe_sms;
     // experts kept in the model file (the runner's expert_file; cache_fetch NULL = none): with the cache (cache_slot), not
     // with cache_ram, cpu_job or peer_board. gate / up / down are then host addresses the device does not read. After the

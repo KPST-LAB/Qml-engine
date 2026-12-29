@@ -132,7 +132,7 @@ typedef struct
     // values of the build's device (its folder src/device/sm<QML_SM>/) that the shared code reads instead of the compute
     // capability. mhc_dot_warps: warps a block of a decode step's gated hyper-connection dot (g_dot_k, up to 8 rows), 0: as many
     // as hold the outputs in the fewest blocks. mhc_q8r: 1 = a GGUF file's gated hyper-connection Q8_0 weights stay Q8_0 rows
-    // (QML_TENSOR_T_Q8_0R). moe_down_pipe: 1 = a decode step's token-major expert down by down_pipe_k (GPUs of few SMs).
+    // (QML_TENSOR_T_Q8_0R). moe_down_pipe: 1 = a decode step's token-major expert down by down_pipe_k (Jetson AGX Thor, A100).
     // host_shared: 1 = the GPU shares its memory with the CPU (the runner makes no expert cache and lends it no buffers).
     // i8_long_only: 1 = i8_gemm serves the products that are int8 for every number of rows (a Mamba2 layer's output projection)
     // and no others: short passes and the drafter keep the bf16 path and the decode step's matvec

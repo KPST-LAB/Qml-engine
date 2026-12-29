@@ -477,6 +477,49 @@ void handle_session_messages(qml_server * s, evhttp_request * req, const qml_pri
 }
 
 //------------------------------------------------------------
+//Func : client_left
+//an import or a fork that is done: when its client closed the connection meanwhile nobody learns the new session's id, and
+//a second try makes another one, so the session is deleted (the control plane's delete) and the request ends
+//  in: s; req; who — principal; id — the new session
+// out: true = the client is gone and req is answered
+//------------------------------------------------------------
+bool client_left(qml_server * s, evhttp_request * req, const qml_principal_t & who, const qml_identity_t & id)
+{
+    bool left = false;
+    const auto look = [&] {
+        evhttp_connection * conn = evhttp_request_get_connection(req);
+        if (!conn)
+        {
+            left = true;
+            return;
+        }
+        // libevent does not read a connection whose request is being handled, so its end is not reported: look at the socket
+        char b;
+        const ssize_t k = recv(bufferevent_getfd(evhttp_connection_get_bufferevent(conn)), &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        left = k == 0 || (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+    };
+    if (t_io)
+        io_run(t_io, look);
+    else
+        look();
+    if (!left)
+        return false;
+    qml_control_cmd_t c;
+    memset(&c, 0, sizeof c);
+    c.cmd_type = QML_CMD_DELETE;
+    c.target_node = qml_engine_store(s->e)->params.node_id;
+    c.target_pid = getpid();
+    c.issuer = who;
+    c.target = id;
+    int64_t cmd = 0;
+    const qml_status_t r = qml_control_submit(qml_engine_store(s->e), &c, &cmd);
+    qml_log(r == QML_OK ? QML_LOG_INFO : QML_LOG_WARN, "server", "session %s: the client left before its import or fork ended; %s", id.session_id,
+            r == QML_OK ? "its delete is submitted" : qml_last_error_detail());
+    send_error(req, 499, "client closed request", "invalid_request_error");
+    return true;
+}
+
+//------------------------------------------------------------
 //Func : handle_import
 //POST /v1/qml/import: a qml-turns-1 document (as GET /v1/qml/sessions/<id>/export gives) becomes a
 //new session of the principal; 201 with its id
@@ -523,6 +566,8 @@ void handle_import(qml_server * s, evhttp_request * req, const qml_principal_t &
     qml_status_t r = qml_engine_import_turns_ex(s->e, &who, &dest, turns.data(), turns.size(), rig ? QML_IMPORT_RIG : 0, &out, &indexed);
     if (r != QML_OK)
         return send_status(req, r);
+    if (client_left(s, req, who, out))
+        return;
     evhttp_add_header(evhttp_request_get_output_headers(req), "X-QML-Session", out.session_id);
     std::string b = "{\"session_id\":";
     qml_json_escape(b, out.session_id, strlen(out.session_id));
