@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased (source build)
+
+**Faster**
+
+- **NVIDIA A100** (`QML_SM=80`), Q8_0 models with 3 or more users at once; 8 users, tokens/s: Llama 3.1 8B 448 -> 738, Gemma 4 26B
+  335 -> 413, Qwen3-30B-A3B 419 -> 482, GLM-4.7-Flash 325 -> 407, Qwen4-35B-A3B 484 -> 520-540; gpt-oss-20b (MXFP4) 441 -> 578, Muse
+  Glimmer 1.5 30B (INT4) 149 -> 233. One user: GLM-4.7-Flash 9.92 -> 7.80 ms a token, Qwen3-30B-A3B 5.98 -> 5.41 ms. Long prompts
+  start sooner (GLM-4.7-Flash, 2,721 tokens: 5.7 -> 0.9 s). Other GPUs keep their kernels.
+
+**New**
+
+- **NVIDIA A100, ten models measured**, and more rows for the Jetson AGX Thor, RTX A6000, RTX 4090, RTX 4070 Laptop and H200, with
+  the options of every row: `docs/manual/devices.md` section 5.
+- **Server tool `qml__read_chat`:** a model reads the full text of a turn that `qml__search_chats` found in another chat of the same
+  user. A request gets it only by its own name in `server_tools` (`docs/manual/memory.md`).
+- **`qml_serve --tool-rounds N`** (default 4, 1 to 64): how many times one request may call server tools and go on.
+- **`reasoning_effort`** also works with models whose own chat template reads it (Qwen4: `low`, `high`).
+
+**Changed**
+
+- **Qwen4-35B-A3B** runs with its own chat template: its effort line, tool definitions and tool call format.
+- **`qml__search_chats`** gives the best matches first, each with its place in the chat.
+- **Stored chats of Mistral 5** show in the message list and the export.
+- **Dates** that a model reads follow the time zone of the server (`TZ` or `/etc/localtime`).
+
 ## 0.1.8 — Faster repeated text, Qwen4 over several GPUs, songs corrected
 
 `pip install -U qml-engine`; stored conversations are used as they are. In the pip package 0.1.8 also brings everything of 0.1.7.

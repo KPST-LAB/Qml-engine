@@ -597,7 +597,7 @@ void handle_me(qml_server * s, evhttp_request * req, const qml_principal_t & who
          (root || who.role == QML_PRINCIPAL_SERVICE ? "true" : "false") + "}";
     // server tools this caller's chat requests can use: the MCP tools of this server the tenant's tool policy allows
     // ("default": on when a request names no server_tools: the policy's server_tools) and the server's own tools (kind
-    // builtin: qml__search_chats with RIG per chat, qml__read_attachment when the messages carry attachments). Client
+    // builtin: qml__search_chats / qml__read_chat with RIG per chat, qml__read_attachment when the messages carry attachments). Client
     // tools are the request's own and are not listed
     const std::shared_ptr<const qml_tool_policy_t> gate = tool_policy_of(s, who.tenant_id);
     const std::string role = role_name(who.role), agent = who.agent_id;
@@ -647,6 +647,9 @@ void handle_me(qml_server * s, evhttp_request * req, const qml_principal_t & who
             search_dflt = search_dflt || w == "*" || w == "qml" || w == "qml__search_chats";
     if (qml_engine_rig_per_chat(s->e) && allowed("qml", "search_chats"))
         add("qml__search_chats", "qml", "Search the user's other, earlier chats (not this one) for what was said there.", search_dflt, true);
+    if (qml_engine_rig_per_chat(s->e) && allowed("qml", "read_chat"))
+        add("qml__read_chat", "qml", "Read the full text of turns of one of the user's other chats, at the place qml__search_chats found.",
+            gate && std::find(gate->server_tools.begin(), gate->server_tools.end(), "qml__read_chat") != gate->server_tools.end(), true);
     if (allowed("qml", "read_attachment"))
         add("qml__read_attachment", "qml", "Read a file attached to the chat (documents; images and scanned PDFs by OCR).", true, true);
     b += ",\"tools\":[" + tl + "]}";

@@ -101,6 +101,10 @@ struct qml_tokenizer
     std::unique_ptr<qml_jinja_pieces_t>      jinja_think[2];
     std::string                              think_prefill[2];
     uint8_t                                  think_open[2] = { 0, 0 };
+    // template variable reasoning_effort, when the model's own template reads it (Qwen4: a line of the system turn):
+    // the pieces rendered with low / medium / high ([1..3]; none for a level the template refuses). They stand for an
+    // answer with thinking (qml_tokenizer_effort_scope)
+    std::unique_ptr<qml_jinja_pieces_t>      jinja_effort[4];
     // a built-in family whose tool rendering differs from the model's template (Qwen3.5's <function=...> under
     // ChatML): tools, calls and results through the template (pieces of the family's own turn texts; per
     // enable_thinking setting [0] / [1], [2] = the template default)

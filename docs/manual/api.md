@@ -80,7 +80,7 @@ curl -s http://localhost:8080/v1/chat/completions \
 | `stream`, `stream_options.include_usage` | Section 2.2 |
 | `tools`, `tool_choice` | Section 2.3 |
 | `response_format` | Section 2.4 |
-| `reasoning_effort` | `low`, `medium`, `high` (gpt-oss style templates) |
+| `reasoning_effort` | `low`, `medium`, `high`, for models whose chat template reads it (gpt-oss, Qwen4). A level the model does not have (Qwen4: `medium`) gives the model's default. On models other than gpt-oss it is set when the session starts |
 | `chat_template_kwargs.enable_thinking` | Turns reasoning on or off where the template reads it. Default `true` |
 | `priority` | `"foreground"` (default) or `"background"`. A number above 0 counts as background (vLLM style) |
 

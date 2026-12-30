@@ -2334,7 +2334,8 @@ qml_status_t qml_rig_block(qml_store_t * s, qml_rig_hit_t * hits, int * n, const
     struct line_t
     {
         qml_rig_hit_t hit;
-        std::string   date, user, answer;
+        int           rank;
+        std::string   place, date, user, answer;
     };
     std::vector<line_t> kept;
     size_t used = 0;
@@ -2358,6 +2359,8 @@ qml_status_t qml_rig_block(qml_store_t * s, qml_rig_hit_t * hits, int * n, const
             user = user.substr(6);
         line_t l;
         l.hit = x;
+        l.rank = i;
+        l.place = p->places ? p->places[i] : "";
         l.user = cut_utf8(user, p->user_chars);
         l.answer = cut_utf8(answer, p->answer_chars);
         const size_t cost = utf8_chars(l.user) + utf8_chars(l.answer) + 40;
@@ -2394,10 +2397,18 @@ qml_status_t qml_rig_block(qml_store_t * s, qml_rig_hit_t * hits, int * n, const
     }
     std::string o;
     *n = QML_CAST(int, kept.size());
+    if (p->ranked && !kept.empty())                                       // the tool's result: best first, the mark stays on its row
+    {
+        const int64_t marked = kept[mark].hit.mem_id;
+        std::stable_sort(kept.begin(), kept.end(), [](const line_t & x, const line_t & y) { return x.rank < y.rank; });
+        for (size_t i = 0; i < kept.size(); i++)
+            if (kept[i].hit.mem_id == marked)
+                mark = i;
+    }
     for (size_t i = 0; i < kept.size(); i++)
     {
         hits[i] = kept[i].hit;
-        o += std::string("- ") + (i == mark ? qml_text("records.latest_mark", p->english ? QML_LANG_EN : QML_LANG_KO) : "") + kept[i].date + " user: " + kept[i].user;
+        o += "- " + kept[i].place + (i == mark ? qml_text("records.latest_mark", p->english ? QML_LANG_EN : QML_LANG_KO) : "") + kept[i].date + " user: " + kept[i].user;
         if (!kept[i].answer.empty())
             o += " / assistant: " + kept[i].answer;
         o += "\n";

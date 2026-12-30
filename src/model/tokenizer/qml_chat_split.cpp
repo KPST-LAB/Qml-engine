@@ -354,7 +354,9 @@ size_t qml_chat_split_turns(const char * text, void (*fn)(void * user, uint8_t r
 //built-in formats first (qml_chat_split_turns); otherwise the turns found by the format's role heads: a turn runs from
 //its head to its role's tail (white space trimmed) or to the next head, whichever comes first; a head two roles share
 //belongs to the first of user, assistant, system, tool (Gemma's tool turns are user turns, a system text that opens the
-//user turn stays in it, as the built-in Gemma split keeps it)
+//user turn stays in it, as the built-in Gemma split keeps it). A format whose answers have no head (Mistral: the answer
+//follows the user turn's tail) but a tail: text outside every other turn that ends with that tail is an assistant turn, and
+//so is an open one right after a user or tool turn; anything else there (a leading <s>) is none
 //  in: text; m — marks (NULL = built-in only); fn, user
 // out: turns found
 //------------------------------------------------------------
@@ -385,7 +387,26 @@ size_t qml_chat_split_turns_marks(const char * text, const qml_turn_marks_t * m,
     // an answer with reasoning opens with the generation prompt alone (the longer head wins where both match)
     if (!trim(m->gen.data(), m->gen.size()).empty())
         ms.push_back({ m->gen, trim(m->tail[2].data(), m->tail[2].size()), QML_TURN_ASSISTANT });
+    const std::string bare = trim(m->head[2].data(), m->head[2].size()).empty() ? trim(m->tail[2].data(), m->tail[2].size()) : std::string();
     size_t found = 0, at = 0;
+    bool asked = false;                                          // the turn before is a user or tool turn
+    // the headless answers in t[a, b)
+    const auto answers = [&](size_t a, size_t b)
+    {
+        while (!bare.empty() && a < b)
+        {
+            const size_t e = t.find(bare, a);
+            const bool closed = e != std::string::npos && e + bare.size() <= b;
+            const std::string body = clean_body(trim(t.data() + a, (closed ? e : b) - a), QML_TURN_ASSISTANT);
+            if (!body.empty() && (closed || asked))
+            {
+                fn(user, QML_TURN_ASSISTANT, body.data(), body.size());
+                found++;
+            }
+            asked = false;
+            a = closed ? e + bare.size() : b;
+        }
+    };
     while (!ms.empty())
     {
         size_t s = std::string::npos;
@@ -399,6 +420,7 @@ size_t qml_chat_split_turns_marks(const char * text, const qml_turn_marks_t * m,
                 cur = &x;
             }
         }
+        answers(at, cur ? s : t.size());
         if (!cur)
             break;
         const size_t cs = s + cur->head.size();
@@ -418,6 +440,7 @@ size_t qml_chat_split_turns_marks(const char * text, const qml_turn_marks_t * m,
             fn(user, cur->role, body.data(), body.size());
             found++;
         }
+        asked = cur->role == QML_TURN_USER || cur->role == QML_TURN_TOOL;
         at = ce + cl;
     }
     return found;

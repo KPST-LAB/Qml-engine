@@ -1270,13 +1270,12 @@ void engine_msgs(chat_t * c, const std::vector<smsg_t> & in, std::vector<qml_cha
     }
 }
 
-const uint32_t k_tool_rounds = 4;           // server tool rounds of one request
 const size_t   k_tool_workers = 4;          // threads that run server tool calls
 
 //------------------------------------------------------------
 //Func : round_of
 //whether the server runs this answer's calls: all of them go to server tools (MCP), one answer
-//(not n > 1), within k_tool_rounds. Server calls mixed with client calls, or over the round limit,
+//(not n > 1), within the server's tool_rounds. Server calls mixed with client calls, or over the round limit,
 //are dropped (listed in qml.tool_gate) and the rest is returned as usual.
 //  in: c — chat (mu held); res — the answer's result
 // out: true when a round starts (c->run_calls holds the calls, c->calls is empty)
@@ -1303,7 +1302,7 @@ bool round_of(chat_t * c, const qml_result_t * res)
         auto it = c->exposed.find(call.first);
         n_builtin += it != c->exposed.end() && it->second.builtin;
     }
-    const uint32_t lim = c->collab ? c->cf.max_steps : k_tool_rounds;
+    const uint32_t lim = c->collab ? c->cf.max_steps : c->io->srv->p.tool_rounds;
     const bool run = n_server == c->calls.size() && c->extra.empty() && c->rounds < lim &&
                      (c->io->srv->mcp || n_builtin == n_server);
     if (run)
@@ -1315,7 +1314,7 @@ bool round_of(chat_t * c, const qml_result_t * res)
         return true;
     }
     const char * why = n_server < c->calls.size() ? "a server tool call next to client tool calls is not run"
-                       : c->rounds >= k_tool_rounds ? "server tool rounds of this request used up" : "server tools are not run here";
+                       : c->rounds >= lim ? "server tool rounds of this request used up" : "server tools are not run here";
     std::vector<std::pair<std::string, std::string>> kept;
     std::vector<std::string> ids;
     for (size_t i = 0; i < c->calls.size(); i++)

@@ -141,6 +141,9 @@ typedef struct
     // opens; "" = none
     char     music_dir[512];
     int32_t  music_device;                                // its visible GPU; GPU 0 when there are not as many
+    // qml_serve --tool-rounds: how many times one request may call server tools and go on with their results, 1..64
+    // (default 4). A collaboration's steps have their own limit
+    uint32_t tool_rounds;
 } qml_server_params_t;
 
 QML_PACK_END

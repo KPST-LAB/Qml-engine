@@ -500,7 +500,8 @@ QML_API int32_t qml_template_user_tail(const qml_tokenizer_t * t, int32_t * out,
 
 //------------------------------------------------------------
 //Func : qml_tokenizer_effort_scope
-//reasoning effort of the system turns built next on this thread (harmony "Reasoning:" line)
+//reasoning effort of the system turns built next on this thread (harmony "Reasoning:" line; a model's own template that
+//reads reasoning_effort)
 //  in: effort — 0 the template's default (medium), 1 low, 2 medium, 3 high
 // out: the previous setting (to restore)
 //------------------------------------------------------------
@@ -608,7 +609,7 @@ QML_API void qml_chat_answer_split(const char * text, size_t n, std::string & co
 //------------------------------------------------------------
 //Type : qml_turn_marks_t — what a model's chat format writes around each role's content, for splitting a rendered
 //conversation of a format the built-in list (qml_chat_split_turns) does not know. [i] = system, user, assistant, tool;
-//an empty head = the format has no such role
+//an empty head = the format has no such role; an empty assistant head with a tail = answers follow the user turn's tail (Mistral)
 //------------------------------------------------------------
 struct qml_turn_marks_t
 {

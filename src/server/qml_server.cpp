@@ -299,7 +299,7 @@ struct chat_t
     std::string          gate_note;            // qml.tool_gate of the answer: refused / approval-needing calls
     std::vector<std::string> spent;            // result tokens checked by this request (given back if it is refused)
     // server tool loop: an answer whose calls all go to server tools is not returned; the server runs
-    // the calls (MCP) and the session continues with their results (rounds <= k_tool_rounds)
+    // the calls (MCP) and the session continues with their results (rounds <= tool_rounds)
     qml_request_t        q0 {};                // the request as submitted (follow-up rounds copy it)
     uint32_t             rounds = 0;
     std::vector<std::pair<std::string, std::string>> run_calls;   // calls of the round being run
@@ -3163,6 +3163,7 @@ void qml_server_params_default(qml_server_params_t * p)
     p->timeout_s = 300;
     p->port = 8080;
     p->n_io_threads = 2;
+    p->tool_rounds = 4;
     p->file_inline_tokens = 4096;              // a message's document text is read when the message comes (engine inlines it)
     snprintf(p->bind_addr, sizeof p->bind_addr, "127.0.0.1");
     snprintf(p->model_name, sizeof p->model_name, "qml");

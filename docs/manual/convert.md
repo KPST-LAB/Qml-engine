@@ -105,7 +105,8 @@ qml_serve --model DENSE_DIR --expert-store STORE_DIR --engram eng.bin [--expert-
 
 `--expert-store-cpu N`: N CPU threads compute the experts that are in host memory instead of copying them to the GPU.
 
-An experimental 3-bit expert store (one GPU, tested on one device only) is described in `test/ds41/README.md`.
+An experimental 3-bit expert store (221 GB, one GPU, tested on the Jetson AGX Thor only) reads less from the SSD: speeds in
+[devices.md](devices.md) section 5.
 
 ## 5. Large models that do not fit in GPU memory
 

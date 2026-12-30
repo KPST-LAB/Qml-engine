@@ -21,6 +21,7 @@
 #include "model/tokenizer/qml_chat_spec.h"
 #include "common/qml_json.h"
 
+#include <ctime>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -960,6 +961,11 @@ int main(int argc, char ** argv)
     ep.n_gpus = QML_CAST(uint32_t, gpus);
     ep.mtp_tokens = QML_CAST(uint32_t, mtp);                // the model's own MTP layer proposes this many tokens a step
     ep.date_line = date_line == "off" ? 0 : 1;
+    // the dates the model reads (system text, recalled and searched turns) are those of the host's time zone (TZ or /etc/localtime)
+    const time_t tz_now = time(nullptr);
+    struct tm tz_lt;
+    if (localtime_r(&tz_now, &tz_lt))
+        ep.tz_offset_min = QML_CAST(int16_t, tz_lt.tm_gmtoff / 60);
     ep.expert_host = QML_CAST(uint8_t, expert_host == "on" ? 1 : expert_host == "lend" ? 2 : expert_host == "hybrid" ? 3 : 0);
     ep.ple_host = QML_CAST(uint8_t, ple_host == "on" ? 1 : ple_host == "file" ? 2 : 0);
     ep.chat_template_path = chat_template_file.empty() ? nullptr : chat_template_file.c_str();

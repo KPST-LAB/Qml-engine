@@ -172,6 +172,9 @@ qml_serve: no embedding model (bge-m3-f16.gguf next to the model or --embed-mode
 
 1. Candidates: rows of the same chat (`--rig-scope chat`, default) or of all the user's chats (`--rig-scope user`).
    With `chat`, the model can still search the user's other chats with the server tool `qml__search_chats`.
+   Each row it finds starts with its place, `[chat ID turn N]`. The server tool `qml__read_chat` reads the full text of
+   the turns there and around them. A request gets it only by its own name:
+   `"server_tools": ["qml__search_chats", "qml__read_chat"]`.
 2. Rows still in the session's context are not candidates: the model has them already. One exception
    (`--rig-live-fact on`, default): when the question has an identifier (a word with a digit, such as `P-107`) and its best
    match is a turn still in the context, that turn alone goes in again in front of the question, unless it is the last

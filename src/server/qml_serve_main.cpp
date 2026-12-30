@@ -19,6 +19,7 @@
 
 #include <fcntl.h>
 #include <fstream>
+#include <ctime>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -202,6 +203,7 @@ const opt_t k_opts[] = {
     {"--cors-origin", "*|ORIGIN[,ORIGIN]", "off", OPER, "browsers of other origins", "*"},
     {"--pdf-tool", "PATH", "PDF refused", OPER, "pdftotext for knowledge file uploads of PDF", "/usr/bin/pdftotext"},
     {"--mcp-config", "F", "none", OPER, "tool servers this server runs (docs/manual/tools.md); their tools need a tenant tool policy", "mcp.json"},
+    {"--tool-rounds", "N", "4", OPER, "how many times one request may call server tools and go on with their results, 1..64", "16"},
     {"--max-body-mb", "N", "4", OPER, "request body limit, uploads included, 1..1024", "4"},
     {"--log-file", "F", "stderr", OPER, "the engine and server log (stderr) appended to F instead", "qml.log"},
     {"--backend", "cuda|cpu", "cuda", OPER, "compute backend (models run on cuda only; cpu: host memory, a model is refused)", "cuda"},
@@ -333,6 +335,7 @@ int main(int argc, char ** argv)
     bool trust_headers = false;
     std::string log_file;                                     // --log-file F
     int max_body_mb = 0;
+    int tool_rounds = 0;
     int stall_ms = 0;
     std::string backend = "cuda";
     std::set<std::string> given;
@@ -482,6 +485,7 @@ int main(int argc, char ** argv)
         else if (a == "--weight-cache-mb") { if (!whole(v, 0, 1048576, &weight_cache_mb)) return refuse(std::string("--weight-cache-mb: a whole number in 0..1048576, not ") + v); }
         else if (a == "--stall-ms") { if (!whole(v, 0, INT32_MAX, &stall_ms)) return refuse(std::string("--stall-ms: a whole number in 0..2147483647, not ") + v); }
         else if (a == "--log-file") log_file = v;
+        else if (a == "--tool-rounds") { if (!whole(v, 1, 64, &tool_rounds)) return refuse(std::string("--tool-rounds: a whole number in 1..64, not ") + v); }
         else if (a == "--max-body-mb") { if (!whole(v, 1, 1024, &max_body_mb)) return refuse(std::string("--max-body-mb: a whole number in 1..1024, not ") + v); }
         else if (a == "--backend") backend = v;
         else if (a == "--threads") setenv("QML_CPU_THREADS", v, 1);         // read by the CPU backend
@@ -711,6 +715,11 @@ int main(int argc, char ** argv)
     ep.rig_lexical = rig_select == "lexical" ? 1 : 0;
     // today's date for every model (a template without its own date line gets one in the system text)
     ep.date_line = date_line == "off" ? 0 : 1;
+    // the dates the model reads (system text, recalled and searched turns) are those of the host's time zone (TZ or /etc/localtime)
+    const time_t tz_now = time(nullptr);
+    struct tm tz_lt;
+    if (localtime_r(&tz_now, &tz_lt))
+        ep.tz_offset_min = QML_CAST(int16_t, tz_lt.tm_gmtoff / 60);
     ep.share_scope = share_scope == "tenant" ? QML_SHARE_TENANT : share_scope == "global" ? QML_SHARE_GLOBAL : QML_SHARE_NONE;
     snprintf(ep.kek_path, sizeof ep.kek_path, "%s", kek_file.c_str());
     snprintf(ep.kek_pkcs11_module, sizeof ep.kek_pkcs11_module, "%s", kek_p11_module.c_str());
@@ -817,6 +826,8 @@ int main(int argc, char ** argv)
         return usage(argv[0]);
     snprintf(sp.router_store, sizeof sp.router_store, "%s", router_store.c_str());
     snprintf(sp.router_tenant, sizeof sp.router_tenant, "%s", router_tenant.c_str());
+    if (tool_rounds > 0)
+        sp.tool_rounds = QML_CAST(uint32_t, tool_rounds);
     if (max_body_mb > 0)
         sp.max_body_bytes = QML_CAST(uint32_t, max_body_mb) << 20;
     sp.stall_ms = QML_CAST(uint32_t, stall_ms);

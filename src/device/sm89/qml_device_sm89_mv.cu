@@ -15,6 +15,11 @@
 //   sixteenth), mma.sync m16n8k32 gives a group's exact integer sums as the bits of 1.5 x 2^23 plus the sum, and gscale's
 //   terms are added with __fadd_rn. At the end the 32 sums of an output go through shared memory to one thread, which adds
 //   them as the butterfly does. The same values in the same order: the one-row kernel's bits for every input row.
+//   Q8_0 weights (mvr8_k, compute capability 8.0: its buffers pass the RTX 4090's shared memory a block): the same tiles and
+//   sums, a step 16 blocks of 34 bytes, whose codes start at 2 past a multiple of 4 in every other block, so the tensor
+//   cores' fragments are put together from 32-bit loads.
+//   A100 PCIe, 8 users, 256-token answers, the same texts: Gemma 4 31B 102 -> 166 tok/s, Llama 3.1 8B 448 -> 741, GLM-4.7-Flash
+//   370 -> 411; two rows no faster than the decode matvec there either (Llama 3.1 8B, 2 users 200 -> 196 tok/s).
 //   RTX 4090, 16 rows, Muse Glimmer's matrices: gate and up 19,968 x 6,656 170 us (879 GB/s; 418 with the decode matvec),
 //   down 6,656 x 19,968 80 (294), attention output 6,656 x 4,096 20 (60), output layer 202,048 x 6,656 851 (2,154).
 
@@ -105,6 +110,60 @@ template <int O> __device__ __forceinline__ void tree_sum(float (&v)[32])
         v[l] = __fadd_rn(v[l], v[l + O]);
     if constexpr (O > 1)
         tree_sum<O / 2>(v);
+}
+
+//------------------------------------------------------------
+//Func : mvr_store
+//the end of a tile: the 32 sums of each output to one thread, added as warp_sum does, then the op
+//  in: OP; NN — 8-row halves of the input rows; p; acc — the thread's sums; smem — k_red bytes; tl — tile; t — thread
+// out: none
+//------------------------------------------------------------
+template <int OP, int NN> __device__ __forceinline__ void mvr_store(const qml_tensor_mv_t & p, const float (&acc)[2][2][NN][4], uint8_t * smem, uint32_t tl, uint32_t t)
+{
+    constexpr bool TWO = is_gated(OP);
+    constexpr uint32_t NO = TWO ? k_rows / 2 : k_rows;
+    const uint32_t w = t >> 5, lane = t & 31, m = w >> 3, j = w & 7, ns = p.S;
+    // the 32 sums of each output through shared memory, 8 input rows at a time: a thread an output, 256 threads for each half
+    const uint32_t row = (t & 255) >> 3, s = (t & 7) + (t >> 8) * 8;
+    float * const dst = row < NO && s < ns ? p.out + QML_CAST(uint64_t, s) * p.out_rs + tl * NO + row : nullptr;
+    float old = 0.0f;
+    if (OP == QML_TENSOR_MV_ADD && dst)
+        old = *dst;                                             // on its way during the sums
+    const auto tree = [&](uint32_t o) {
+        const uint32_t sw = (o ^ (o >> 3)) & 7, a = mv_smem_addr(smem) + o * 128;
+        float v[32];
+#pragma unroll
+        for (uint32_t q = 0; q < 8; q++)
+            asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v[q * 4]), "=f"(v[q * 4 + 1]), "=f"(v[q * 4 + 2]), "=f"(v[q * 4 + 3]) : "r"(a + ((q ^ sw) << 4)));
+        tree_sum<16>(v);
+        return v[0];
+    };
+#pragma unroll
+    for (uint32_t h = 0; h < NN; h++)
+    {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+        {
+            const uint32_t o = (m * 16 + (lane >> 2) + (i & 2) * 4) * 8 + 2 * (lane & 3) + (i & 1), sw = (o ^ (o >> 3)) & 7;
+#pragma unroll
+            for (uint32_t q = 0; q < 2; q++)
+            {
+                const uint32_t l = q * 16 + 2 * j;
+                asm volatile("st.shared.v2.f32 [%0], {%1,%2};" ::"r"(mv_smem_addr(smem) + o * 128 + (((l >> 2) ^ sw) << 4) + (l & 3) * 4), "f"(acc[q][0][h][i]), "f"(acc[q][1][h][i]) : "memory");
+            }
+        }
+        __syncthreads();
+        if ((t >> 8) == h && dst)
+        {
+            float v = tree(row * 8 + (t & 7));
+            if constexpr (TWO)
+                v = mv_glu<OP>(v, tree((row + 16) * 8 + (t & 7)), p.act_beta, p.act_value_beta);
+            else if (p.bias)
+                v = __fadd_rn(v, p.bias[tl * NO + row]);
+            *dst = OP == QML_TENSOR_MV_ADD ? __fadd_rn(old, v) : v;
+        }
+    }
 }
 
 //------------------------------------------------------------
@@ -231,47 +290,150 @@ template <int OP> __global__ void __launch_bounds__(k_warps * 32, 1) mvr_k(const
             if (st + 1 < steps)
                 step(std::integral_constant<int, 1>{});
         }
-        // the 32 sums of each output through shared memory, 8 input rows at a time: a thread an output, 256 threads for each half
-        const uint32_t row = (t & 255) >> 3, s = (t & 7) + (t >> 8) * 8;
-        float * const dst = row < NO && s < ns ? p.out + QML_CAST(uint64_t, s) * p.out_rs + tl * NO + row : nullptr;
-        float old = 0.0f;
-        if (OP == QML_TENSOR_MV_ADD && dst)
-            old = *dst;                                             // on its way during the sums
-        const auto tree = [&](uint32_t o) {
-            const uint32_t sw = (o ^ (o >> 3)) & 7, a = mv_smem_addr(smem) + o * 128;
-            float v[32];
-#pragma unroll
-            for (uint32_t q = 0; q < 8; q++)
-                asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v[q * 4]), "=f"(v[q * 4 + 1]), "=f"(v[q * 4 + 2]), "=f"(v[q * 4 + 3]) : "r"(a + ((q ^ sw) << 4)));
-            tree_sum<16>(v);
-            return v[0];
-        };
-#pragma unroll
-        for (uint32_t h = 0; h < 2; h++)
+        mvr_store<OP, 2>(p, acc, smem, tl, t);
+    }
+}
+
+constexpr int k8_step_b = 544;        // bytes of a step of a Q8_0 row: 16 blocks of 34
+constexpr int k8_wp = k8_step_b + 16; // shared-memory pitch of a weight row's step
+constexpr uint32_t k8_buf = k_rows * k8_wp + k_ns * k_xp;   // bytes of a step's buffer
+constexpr size_t k8_smem = k_red + k_nbuf * k8_buf;
+
+//------------------------------------------------------------
+//Func : mv8_word
+//4 codes of a Q8_0 block in shared memory
+//  in: a — shared address of the block's codes + 4 i (even)
+// out: the word
+//------------------------------------------------------------
+__device__ __forceinline__ uint32_t mv8_word(uint32_t a)
+{
+    uint32_t lo, hi;
+    asm volatile("ld.shared.u16 %0, [%1];" : "=r"(lo) : "r"(a));
+    asm volatile("ld.shared.u16 %0, [%1];" : "=r"(hi) : "r"(a + 2));
+    return lo | (hi << 16);
+}
+
+//------------------------------------------------------------
+//Func : mvr8_k
+//mvr_k for Q8_0 weights: a warp takes 16 of the tile's weight rows and two neighbouring blocks (groups) of the step; a group's
+//exact integer sums from mma.sync, then gscale's product (scale of the block x scale of the input, x sum). K a multiple of
+//256: the last step of a row may hold 8 groups
+//  in: OP; NN — 8-row halves of the input rows (S <= 8 NN); p — the call (Q8_0, int8 inputs)
+// out: none
+//------------------------------------------------------------
+template <int OP, int NN> __global__ void __launch_bounds__(k_warps * 32, 1) mvr8_k(const qml_tensor_mv_t p)
+{
+    constexpr bool TWO = is_gated(OP);
+    constexpr uint32_t NO = TWO ? k_rows / 2 : k_rows;                 // output rows of a tile
+    extern __shared__ __align__(16) uint8_t smem[];
+    uint8_t * const ring = smem + k_red;
+    const uint32_t t = threadIdx.x, w = t >> 5, lane = t & 31, m = w >> 3, j = w & 7;   // the warp's 16 weight rows, pair of groups
+    const uint32_t G = p.K / 32, ns = p.S, steps = (p.K + k_step_v - 1) / k_step_v, tiles = p.n_out / NO;
+    const auto stage = [&](uint32_t tl, uint32_t st, uint32_t bf) {
+        if (tl < tiles)
         {
-            __syncthreads();
-#pragma unroll
-            for (int i = 0; i < 4; i++)
+            uint8_t * const d = ring + bf * k8_buf;
+            const uint32_t half = (st + 1) * k_step_v > p.K, wc = half ? 17 : 34, xc = half ? 16 : 32;   // 16-byte pieces of the step
+#pragma unroll 1
+            for (uint32_t i = t; i < k_rows * wc; i += k_warps * 32)
             {
-                const uint32_t o = (m * 16 + (lane >> 2) + (i & 2) * 4) * 8 + 2 * (lane & 3) + (i & 1), sw = (o ^ (o >> 3)) & 7;
-#pragma unroll
-                for (uint32_t q = 0; q < 2; q++)
-                {
-                    const uint32_t l = q * 16 + 2 * j;
-                    asm volatile("st.shared.v2.f32 [%0], {%1,%2};" ::"r"(mv_smem_addr(smem) + o * 128 + (((l >> 2) ^ sw) << 4) + (l & 3) * 4), "f"(acc[q][0][h][i]), "f"(acc[q][1][h][i]) : "memory");
-                }
+                const uint32_t r = i / wc, c = i % wc;
+                const uint8_t * src = TWO ? QML_PTR_CAST(const uint8_t *, r < 16 ? p.w : p.w2) + QML_CAST(uint64_t, tl * NO + (r & 15)) * p.nb1
+                                          : QML_PTR_CAST(const uint8_t *, p.w) + QML_CAST(uint64_t, tl * NO + r) * p.nb1;
+                mv_cp16(d + r * k8_wp + c * 16, src + QML_CAST(uint64_t, st) * k8_step_b + c * 16);
             }
-            __syncthreads();
-            if ((t >> 8) == h && dst)
+#pragma unroll 1
+            for (uint32_t i = t; i < ns * 36; i += k_warps * 32)
             {
-                float v = tree(row * 8 + (t & 7));
-                if constexpr (TWO)
-                    v = mv_glu<OP>(v, tree((row + 16) * 8 + (t & 7)), p.act_beta, p.act_value_beta);
-                else if (p.bias)
-                    v = __fadd_rn(v, p.bias[tl * NO + row]);
-                *dst = OP == QML_TENSOR_MV_ADD ? __fadd_rn(old, v) : v;
+                const uint32_t r = i / 36, c = i % 36;
+                if (c < 32 ? c >= xc : c - 32 >= xc / 8)
+                    continue;
+                const void * src = c < 32 ? QML_PTR_CAST(const void *, p.xq + QML_CAST(uint64_t, r) * p.K + st * k_step_v + c * 16)
+                                          : QML_PTR_CAST(const void *, p.xd + QML_CAST(uint64_t, r) * G + st * 16 + (c - 32) * 4);
+                mv_cp16(d + k_rows * k8_wp + r * k_xp + c * 16, src);
             }
         }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    qml_tensor_griddep_wait();
+    uint32_t ft = blockIdx.x, fs = 0, u = 0;                            // the next step to stage; the buffer in use
+    const auto next = [&](uint32_t bf) {
+        stage(ft, fs, bf);
+        if (++fs == steps)
+            fs = 0, ft += gridDim.x;
+    };
+#pragma unroll
+    for (uint32_t i = 0; i + 1 < k_nbuf; i++)
+        next(i);
+    for (uint32_t tl = blockIdx.x; tl < tiles; tl += gridDim.x)
+    {
+        float acc[2][2][NN][4];                                     // [step & 1][group of the pair][8 input rows][fragment]
+#pragma unroll
+        for (int q = 0; q < 2; q++)
+#pragma unroll
+            for (int g = 0; g < 2; g++)
+#pragma unroll
+                for (int n = 0; n < NN; n++)
+#pragma unroll
+                    for (int i = 0; i < 4; i++)
+                        acc[q][g][n][i] = 0.0f;
+        const auto step = [&](auto jc, bool on) {
+            constexpr int J = decltype(jc)::value;
+            asm volatile("cp.async.wait_group %0;\n" ::"n"(k_nbuf - 2) : "memory");   // this step is there
+            __syncthreads();                                        // every warp past the step before, whose buffer is filled again
+            next(u == 0 ? k_nbuf - 1 : u - 1);
+            const uint32_t d = mv_smem_addr(ring) + u * k8_buf, x = d + k_rows * k8_wp;
+            u = u + 1 == k_nbuf ? 0 : u + 1;
+            if (!on)
+                return;                                                // a last half step: no such groups
+            uint32_t f[2][4];
+            float wa[2][2];
+#pragma unroll
+            for (int r = 0; r < 2; r++)
+            {
+                const uint32_t b = d + (m * 16 + (lane >> 2) + r * 8) * k8_wp + j * 68, o = (lane & 3) * 4;   // the pair's blocks in the lane's row
+#pragma unroll
+                for (int g = 0; g < 2; g++)
+                {
+                    __half_raw h;
+                    asm volatile("ld.shared.u16 %0, [%1];" : "=h"(h.x) : "r"(b + g * 34));
+                    wa[g][r] = __half2float(__half(h));
+                }
+                f[0][r] = mv8_word(b + 2 + o), f[0][2 + r] = mv8_word(b + 18 + o);
+                asm volatile("ld.shared.b32 %0, [%1];" : "=r"(f[1][r]) : "r"(b + 36 + o));
+                asm volatile("ld.shared.b32 %0, [%1];" : "=r"(f[1][2 + r]) : "r"(b + 52 + o));
+            }
+#pragma unroll
+            for (int n = 0; n < NN; n++)
+            {
+                uint32_t b[4];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(x + (n * 8 + (lane & 7)) * k_xp + j * 64 + (lane >> 3) * 16));
+                float dx[2][2];
+#pragma unroll
+                for (int s = 0; s < 2; s++)
+                    asm volatile("ld.shared.v2.f32 {%0,%1}, [%2];" : "=f"(dx[s][0]), "=f"(dx[s][1]) : "r"(x + (n * 8 + 2 * (lane & 3) + s) * k_xp + k_step_v + j * 8));
+#pragma unroll
+                for (int g = 0; g < 2; g++)
+                {
+                    int e[4];
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                                 : "=r"(e[0]), "=r"(e[1]), "=r"(e[2]), "=r"(e[3])
+                                 : "r"(f[g][0]), "r"(f[g][1]), "r"(f[g][2]), "r"(f[g][3]), "r"(b[g * 2]), "r"(b[g * 2 + 1]), "r"(0x4B400000));
+#pragma unroll
+                    for (int i = 0; i < 4; i++)
+                        acc[J][g][n][i] = __fadd_rn(acc[J][g][n][i], __fmul_rn(__fmul_rn(wa[g][i >> 1], dx[i & 1][g]), __fsub_rn(__int_as_float(e[i]), 12582912.0f)));
+                }
+            }
+        };
+#pragma unroll 1
+        for (uint32_t st = 0; st < steps; st += 2)
+        {
+            step(std::integral_constant<int, 0>{}, j < 4 || (st + 1) * k_step_v <= p.K);
+            if (st + 1 < steps)
+                step(std::integral_constant<int, 1>{}, j < 4 || (st + 2) * k_step_v <= p.K);
+        }
+        mvr_store<OP, NN>(p, acc, smem, tl, t);
     }
 }
 
@@ -282,7 +444,11 @@ template <int OP> __global__ void __launch_bounds__(k_warps * 32, 1) mvr_k(const
 //------------------------------------------------------------
 template <int OP> qml_tensor_status_t mvr_launch(const qml_tensor_mv_t & p, cudaStream_t st)
 {
-    static const bool set = cudaFuncSetAttribute(mvr_k<OP>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k_smem)) == cudaSuccess;
+    const bool q8 = p.w_type == QML_TENSOR_T_Q8_0;
+    static const bool set4 = cudaFuncSetAttribute(mvr_k<OP>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k_smem)) == cudaSuccess;
+    static const bool set8 = cudaFuncSetAttribute(mvr8_k<OP, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k8_smem)) == cudaSuccess &&
+                             cudaFuncSetAttribute(mvr8_k<OP, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k8_smem)) == cudaSuccess;
+    const bool set = q8 ? set8 : set4;
     if (!set)
         return QML_TENSOR_E_CUDA;
     const uint32_t no = is_gated(OP) ? k_rows / 2 : k_rows;
@@ -291,7 +457,13 @@ template <int OP> qml_tensor_status_t mvr_launch(const qml_tensor_mv_t & p, cuda
         int dev = 0, n = 0;
         return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0 ? QML_CAST(uint32_t, n) : 1u;
     });
-    mvr_k<OP><<<std::min(p.n_out / no, sms), k_warps * 32, k_smem, st>>>(p);
+    const uint32_t nb = std::min(p.n_out / no, sms);
+    if (!q8)
+        mvr_k<OP><<<nb, k_warps * 32, k_smem, st>>>(p);
+    else if (p.S <= 8)
+        mvr8_k<OP, 1><<<nb, k_warps * 32, k8_smem, st>>>(p);
+    else
+        mvr8_k<OP, 2><<<nb, k_warps * 32, k8_smem, st>>>(p);
     return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
 }
 }   // namespace
@@ -299,19 +471,21 @@ template <int OP> qml_tensor_status_t mvr_launch(const qml_tensor_mv_t & p, cuda
 //------------------------------------------------------------
 //Func : sm89_mvq_rows_supported
 //  in: p — a matvec call
-// out: 1 when sm89_mvq_rows takes it: compute capability 8.9 / 8.6, Q4_K weights (16-byte aligned rows), int8 inputs
+// out: 1 when sm89_mvq_rows takes it: compute capability 8.9 / 8.6 / 8.0, Q4_K or (8.0 only) Q8_0 weights (16-byte aligned rows), int8 inputs
 //      (xq, xd, xs; no norm), 3 .. 16 input rows, op STORE / ADD / SWIGLU / GEGLU / SITUGLU, fp32 out, output rows a multiple
-//      of 32 (gated: 16), K of 256
+//      of 32 (gated: 16), K of 512 (Q8_0: 256)
 //------------------------------------------------------------
 extern "C" int sm89_mvq_rows_supported(const qml_tensor_mv_t * p)
 {
-    static const bool cc = [] {
+    static const int cc = [] {                                         // 80, 86, 89; 0: another device
         int dev = 0, major = 0, minor = 0;
-        return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-               cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && (minor == 9 || minor == 6);
+        const bool ok = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+               cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && (minor == 9 || minor == 6 || minor == 0);
+        return ok ? 80 + minor : 0;
     }();
-    if (!cc || !p || p->w_type != QML_TENSOR_T_Q4_K || !p->w || !p->xq || !p->xd || !p->xs || p->norm_w || !p->out || p->S < k_min_s || p->S > k_ns ||
-        p->out_type != QML_TENSOR_T_F32 || !p->K || p->K % k_step_v || p->nb1 % 16 || QML_PTR_CAST(uintptr_t, p->w) % 16 || QML_PTR_CAST(uintptr_t, p->xq) % 16 ||
+    const bool q8 = p && p->w_type == QML_TENSOR_T_Q8_0 && cc == 80;
+    if (!cc || !p || (p->w_type != QML_TENSOR_T_Q4_K && !q8) || !p->w || !p->xq || !p->xd || !p->xs || p->norm_w || !p->out || p->S < k_min_s || p->S > k_ns ||
+        p->out_type != QML_TENSOR_T_F32 || !p->K || p->K % (q8 ? 256u : k_step_v) || p->nb1 % 16 || QML_PTR_CAST(uintptr_t, p->w) % 16 || QML_PTR_CAST(uintptr_t, p->xq) % 16 ||
         p->out_rs < p->n_out)
         return 0;
     const bool two = is_gated(p->op);

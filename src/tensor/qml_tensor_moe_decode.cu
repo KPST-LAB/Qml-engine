@@ -1534,29 +1534,29 @@ template <int T, int R, bool W16, uint32_t KW, bool CPU> __global__ void __launc
 
 //------------------------------------------------------------
 //Func : down_pipe_k
-//token-major down for GPUs of few SMs (down_pipe_ok), F 512 and top_k 8: no more blocks than the SMs hold at once. Warp k takes
-//the selected expert k and walks the block's rows two a step (lanes 0 - 15 the first row, 16 - 31 the second, lane l the
-//group l % 16), the rows staged by cp.async k_pipe steps ahead (each row at its own offset within 16 bytes: rows of any
+//token-major down of the devices with moe_down_pipe (down_pipe_ok), top_k K: no more blocks than the SMs hold at once. Warp k
+//takes the selected expert k and walks the block's rows H a step: H 2 (F 512) lanes 0 - 15 the first row, 16 - 31 the second,
+//lane l the group l % 16; H 1 one row, lane l the group l (NG 2, F up to 2,048: l + 32 too). The rows are staged by cp.async k_pipe steps ahead (each row at its own offset within 16 bytes: rows of any
 //length, Q6_K's 420 bytes too); the pair's int8 activations stay in registers. Then
 //h += w_0 y_0 + w_1 y_1 + ... as down_k. The same bits as down_k: a group's sum a lane, the same butterfly. down_k on 20 SMs
 //ran its 512 blocks in three waves, each staging all activations and waiting for its rows before any product
-//  in: p; w
+//  in: H — rows a step; K — selected experts; NG — most groups a lane takes of a row; p; w
 // out: none
 //------------------------------------------------------------
 constexpr uint32_t k_pipe = 4;             // steps of rows in flight or in use
-constexpr uint32_t k_pipe_steps = 32;      // most steps a block takes
-constexpr uint32_t k_pipe_blocks = 5;      // most blocks an SM (shared memory 8 x 4 x 2 rows each); fewer where a block would take under k_pipe steps
-template <int T> __global__ void __launch_bounds__(256) down_pipe_k(qml_tensor_moe_dec_t p, ws_t w)
+constexpr uint32_t k_pipe_rows = 64;       // most rows a block takes
+constexpr uint32_t k_pipe_blocks = 5;      // most blocks an SM (shared memory K x 4 x H rows each); fewer where a block would take under k_pipe steps
+template <int T, uint32_t H, uint32_t K, uint32_t NG> __global__ void __launch_bounds__(32 * K) down_pipe_k(qml_tensor_moe_dec_t p, ws_t w)
 {
     constexpr uint32_t bb = fmt<T>::bb, bv = fmt<T>::bv;
     extern __shared__ __align__(16) uint8_t sm[];
-    __shared__ float y[2 * k_pipe_steps][8];
-    __shared__ float wt[8];
-    const uint32_t lane = threadIdx.x & 31, k = threadIdx.x >> 5, g = lane & 15, half = lane >> 4;
-    const uint32_t rowb = p.F / bv * bb, sb = stage_bytes(rowb), T1 = p.E / 2;       // T1: steps of a token
+    __shared__ float y[k_pipe_rows][K];
+    __shared__ float wt[K];
+    const uint32_t lane = threadIdx.x & 31, k = threadIdx.x >> 5, g = H == 2 ? lane & 15 : lane, half = H == 2 ? lane >> 4 : 0, G = p.F / 32;
+    const uint32_t rowb = p.F / bv * bb, sb = stage_bytes(rowb), T1 = p.E / H;       // T1: steps of a token
     const uint32_t per = gridDim.x / p.S, s = blockIdx.x / per, b = blockIdx.x % per;   // block b of token s
-    const uint32_t n0 = b * T1 / per, n1 = (b + 1) * T1 / per;                       // steps n: rows 2 n, 2 n + 1
-    uint8_t * ring = sm + QML_CAST(size_t, k) * k_pipe * 2 * sb;
+    const uint32_t n0 = b * T1 / per, n1 = (b + 1) * T1 / per;                       // steps n: rows H n .. H n + H - 1
+    uint8_t * ring = sm + QML_CAST(size_t, k) * k_pipe * H * sb;
     // before the wait: the routing's ids (written two or more kernels back in this stream, done before the kernel ahead let
     // this one start) and the weights; the activations and the routing weights after it
     const uint32_t pair = s * p.top_k + k, e = QML_CAST(uint32_t, __ldcg(w.ids + pair));
@@ -1565,9 +1565,9 @@ template <int T> __global__ void __launch_bounds__(256) down_pipe_k(qml_tensor_m
         return QML_CAST(uint32_t, (QML_PTR_CAST(uintptr_t, base) + QML_CAST(uint64_t, r) * p.down_nb1) & 15u);
     };
     auto fetch = [&](uint32_t n) {
-        const uint32_t a0 = ra(2 * n), a1 = ra(2 * n + 1), m0 = (a0 + rowb + 15u) / 16u, m1 = (a1 + rowb + 15u) / 16u;
-        const uint8_t * src0 = base + QML_CAST(uint64_t, 2 * n) * p.down_nb1 - a0, * src1 = src0 + a0 + p.down_nb1 - a1;
-        uint8_t * dst = ring + ((n - n0) % k_pipe) * 2 * sb;
+        const uint32_t a0 = ra(H * n), a1 = H == 2 ? ra(H * n + 1) : 0u, m0 = (a0 + rowb + 15u) / 16u, m1 = H == 2 ? (a1 + rowb + 15u) / 16u : 0u;
+        const uint8_t * src0 = base + QML_CAST(uint64_t, H * n) * p.down_nb1 - a0, * src1 = src0 + a0 + p.down_nb1 - a1;
+        uint8_t * dst = ring + ((n - n0) % k_pipe) * H * sb;
         for (uint32_t i = lane; i < m0 + m1; i += 32)
         {
             const uint32_t h = i >= m0, c = i - h * m0;
@@ -1581,10 +1581,19 @@ template <int T> __global__ void __launch_bounds__(256) down_pipe_k(qml_tensor_m
         stage_commit();
     }
     qml_tensor_griddep_wait();
-    const int4 * aq = QML_PTR_CAST(const int4 *, w.aq + QML_CAST(uint64_t, pair) * p.F + g * 32);
-    const int4 xa = aq[0], xb = aq[1];
-    const int xv[8] = { xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w };
-    const float dx = w.ad[QML_CAST(uint64_t, pair) * 16 + g], sx = w.as[QML_CAST(uint64_t, pair) * 16 + g];
+    bool on[NG];                                                       // the lane has a q-th group
+    int xv[NG][8];
+    float dx[NG], sx[NG];
+#pragma unroll
+    for (uint32_t q = 0; q < NG; q++)
+    {
+        on[q] = H == 2 || g + 32 * q < G;
+        const uint32_t gx = on[q] ? g + 32 * q : 0;
+        const int4 * aq = QML_PTR_CAST(const int4 *, w.aq + QML_CAST(uint64_t, pair) * p.F + gx * 32);
+        const int4 xa = aq[0], xb = aq[1];
+        xv[q][0] = xa.x, xv[q][1] = xa.y, xv[q][2] = xa.z, xv[q][3] = xa.w, xv[q][4] = xb.x, xv[q][5] = xb.y, xv[q][6] = xb.z, xv[q][7] = xb.w;
+        dx[q] = w.ad[QML_CAST(uint64_t, pair) * G + gx], sx[q] = w.as[QML_CAST(uint64_t, pair) * G + gx];
+    }
     if (lane == 0)
         wt[k] = __ldcg(w.wts + pair);
     for (uint32_t n = n0; n < n1; n++)
@@ -1594,24 +1603,28 @@ template <int T> __global__ void __launch_bounds__(256) down_pipe_k(qml_tensor_m
         stage_commit();
         stage_wait<k_pipe - 1>();
         __syncwarp();
-        const uint8_t * row = ring + (((n - n0) % k_pipe) * 2 + half) * sb + ra(2 * n + half);
-        float v = __fadd_rn(0.0f, gdotc<T>(gdec<T, false>(row + g * 32 / bv * bb, g * 32 % bv), xv, dx, sx));
+        const uint8_t * row = ring + (((n - n0) % k_pipe) * H + half) * sb + ra(H * n + half);
+        float v = 0.0f;
 #pragma unroll
-        for (int o = 8; o > 0; o >>= 1)                                // warp_sum of 16 groups
+        for (uint32_t q = 0; q < NG; q++)
+            if (on[q])
+                v = __fadd_rn(v, gdotc<T>(gdec<T, false>(row + (g + 32 * q) * 32 / bv * bb, (g + 32 * q) * 32 % bv), xv[q], dx[q], sx[q]));
+#pragma unroll
+        for (int o = H == 2 ? 8 : 16; o > 0; o >>= 1)                  // warp_sum (H 2: of 16 groups)
             v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
         if (g == 0)
-            y[(n - n0) * 2 + half][k] = v;
+            y[(n - n0) * H + half][k] = v;
         __syncwarp();                                                  // the step's rows read before the next copies land there
     }
     __syncthreads();
     const uint32_t r = threadIdx.x;
-    if (r < 2 * (n1 - n0))
+    if (r < H * (n1 - n0))
     {
         float o = __fmul_rn(y[r][0], wt[0]);
 #pragma unroll
-        for (uint32_t c = 1; c < 8; c++)
+        for (uint32_t c = 1; c < K; c++)
             o = __fadd_rn(o, __fmul_rn(y[r][c], wt[c]));
-        float * h = p.h + QML_CAST(uint64_t, s) * p.h_rs + n0 * 2 + r;
+        float * h = p.h + QML_CAST(uint64_t, s) * p.h_rs + n0 * H + r;
         *h = __fadd_rn(*h, o);
     }
 }
@@ -1775,6 +1788,21 @@ template <int T, bool CPU> __device__ __forceinline__ void gateup_rows_one(const
         const int4 a = QML_PTR_CAST(const int4 *, xq + k0)[0], b = QML_PTR_CAST(const int4 *, xq + k0)[1];
         const int xv[8] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
         const float dx = xd[q], sx = xs[q];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800                     // small_blocks: MXFP4 by mx4_dot (the same bits)
+        if constexpr (T == QML_TENSOR_T_MXFP4)
+        {
+            uint32_t xp[8];
+            mx4_x(xv, xp);
+#pragma unroll
+            for (uint32_t c = 0; c < RW; c++)
+            {
+                if (!ng)
+                    g[c] = __fadd_rn(g[c], mx4_dot<true>(grow[c] + go, xp, dx));
+                u[c] = __fadd_rn(u[c], mx4_dot<true>(urow[c] + go, xp, dx));
+            }
+            continue;
+        }
+#endif
 #pragma unroll
         for (uint32_t c = 0; c < RW; c++)
         {
@@ -2723,14 +2751,46 @@ template <int T, int R, uint32_t KW, bool CPU> void launch_down_k(const qml_tens
 }
 
 //------------------------------------------------------------
+//Func : is_cc80
+// out: true when the current device is of compute capability 8.0 (A100)
+//------------------------------------------------------------
+bool is_cc80()
+{
+    return qml_tensor_per_device<uint32_t>([] {
+               int dev = 0, major = 0, minor = 0;
+               if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+                   cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
+                   return cudaGetLastError(), 0u;
+               return major == 8 && minor == 0 ? 1u : 0u;
+           }) != 0;
+}
+
+//------------------------------------------------------------
 //Func : down_pipe_ok
 //  in: p; cpu — the call has CPU pairs
 // out: the device's SMs when down_pipe_k takes the call (p.down_pipe_sms, the device's value: Jetson AGX Thor, 20 SMs, expert
-//      block of Qwen4 Q8_0 156.7 -> 135.7 us), else 0
+//      block of Qwen4 Q8_0 156.7 -> 135.7 us; F past 512 on compute capability 8.0 only, where it was measured: A100 PCIe,
+//      Gemma 4 26B-A4B Q8_0, F 704, 7.46 -> 6.83 ms a decode step, 8 users 335 -> 385 tok/s; Qwen3-30B-A3B Q8_0, F 768, 5.98 -> 5.41,
+//      419 -> 476; GLM-4.7-Flash Q8_0, F 1536 and top_k 4, 9.12 -> 8.80, 338 -> 353), else 0
 //------------------------------------------------------------
 uint32_t down_pipe_ok(const qml_tensor_moe_dec_t & p, bool cpu)
 {
-    return !cpu && p.F == 512 && p.top_k == 8 && p.E % 64 == 0 && !p.down_b && !p.exp_out_norm ? p.down_pipe_sms : 0u;
+    const bool shape = (p.F == 512 && p.top_k == 8) || (is_cc80() && p.F > 512 && ((p.F <= 1024 && p.top_k == 8) || (p.F <= 2048 && p.top_k == 4)));
+    return !cpu && shape && p.E % 64 == 0 && !p.down_b && !p.exp_out_norm ? p.down_pipe_sms : 0u;
+}
+
+//------------------------------------------------------------
+//Func : small_blocks
+//whether the token-major gate / up and down of MXFP4 experts run in small blocks (gateup_rows_k, down_rows_k) on every call:
+//compute capability 8.0. gateup_k stages 64 rows before any product, one block an SM. A100 PCIe, gpt-oss-20b, the same bits:
+//one token 4.27 -> 3.76 ms a decode step, 8 users 441 -> 580 tok/s (32 pairs: gate and up 333 -> 239 us, down 198 -> 99).
+//Q8_0 (Qwen4, 512 rows) was 2-3% slower that way
+//  in: T template
+// out: true when they do
+//------------------------------------------------------------
+template <int T> bool small_blocks()
+{
+    return T == QML_TENSOR_T_MXFP4 && is_cc80();
 }
 
 //------------------------------------------------------------
@@ -2747,7 +2807,7 @@ template <int T, bool CPU> void launch_gateup(const qml_tensor_moe_dec_t & p, co
     // (gateup_k: the token's row past the staged rows, xrow_bytes)
     const size_t sm = QML_CAST(size_t, 32) * (em || p.act != 4 ? 2 : 1) * stage_bytes(rowb), xb = xrow_bytes(p.E);   // gateup_k act 4: one row a warp
     const size_t lim = qml_tensor_per_device<size_t>([] { return std::min(stage_limit(gateup_k<T, true, CPU>), stage_limit(gateup_em_k<T, true, CPU>)); });
-    if (!em && (p.act == 4 || p.exp_out_norm) && xb <= 48 * 1024)
+    if (!em && (p.act == 4 || p.exp_out_norm || small_blocks<T>()) && xb <= 48 * 1024)
     {
         // small blocks (gateup_rows_k): Amazon Ergo's shapes on B200 1 token, us: gateup_k 85 (rows staged, a block of 32
         // warps an SM at a time), the rows read straight by blocks of 8 warps far less
@@ -2813,7 +2873,8 @@ template <int T, bool CPU> void launch_down(const qml_tensor_moe_dec_t & p, cons
     {
         // exp_out_norm: a block per (pair, 32 rows) with the pair's activations staged once (down_pair_k), when it fits; so too
         // act 4 without it (Mistral 5: 1,536 output rows of 7,168 values, the per-token blocks of down_k left most SMs idle)
-        if ((p.exp_out_norm || (p.act == 4 && !p.down_b)) && p.E % 32 == 0 && xrow_bytes(p.F) <= 48 * 1024)
+        // (small_blocks: with an expert bias too, down_rows_k adds it)
+        if ((p.exp_out_norm || (p.act == 4 && !p.down_b) || small_blocks<T>()) && p.E % 32 == 0 && xrow_bytes(p.F) <= 48 * 1024)
         {
             qml_tensor_launch((down_rows_k<T, CPU, 0>), dim3(p.S * p.top_k * (p.E / 32)), dim3(256), xrow_bytes(p.F), st, p, w);
             if (p.exp_out_norm)
@@ -2835,15 +2896,21 @@ template <int T, bool CPU> void launch_down(const qml_tensor_moe_dec_t & p, cons
         }
         if (const uint32_t sms = down_pipe_ok(p, CPU))
         {
-            const size_t smp = QML_CAST(size_t, 8) * k_pipe * 2 * stage_bytes(p.F / fmt<T>::bv * fmt<T>::bb);
-            const size_t limp = qml_tensor_per_device<size_t>([] { return stage_limit(down_pipe_k<T>); });
-            // whole blocks an SM such that a block takes k_pipe steps or more, else nothing is staged ahead (A100, 108 SMs, one
+            const uint32_t H = p.F == 512 ? 2 : 1, steps = p.E / H;
+            const size_t smp = QML_CAST(size_t, p.top_k) * k_pipe * H * stage_bytes(p.F / fmt<T>::bv * fmt<T>::bb);
+            const size_t limp = qml_tensor_per_device<size_t>([] { return std::min({stage_limit(down_pipe_k<T, 1, 8, 1>), stage_limit(down_pipe_k<T, 2, 8, 1>), stage_limit(down_pipe_k<T, 1, 4, 2>)}); });
+            // whole blocks an SM such that a block takes k_pipe row pairs or more, else nothing is staged ahead (A100, 108 SMs, one
             // token, ms a decode step by blocks an SM 1 / 2 / 3 / 4 / 5: 7.18 / 7.18 / 7.22 / 7.24 / 7.29; Thor, 20 SMs: 5)
             const uint32_t bs = std::min(k_pipe_blocks, std::max(1u, p.S * (p.E / 2) / k_pipe / sms));
-            const uint32_t per = std::min(p.E / 2, std::max((sms * bs + p.S - 1) / p.S, (p.E / 2 + k_pipe_steps - 1) / k_pipe_steps));   // blocks a token
+            const uint32_t per = std::min(steps, std::max((sms * bs + p.S - 1) / p.S, (p.E + k_pipe_rows - 1) / k_pipe_rows));   // blocks a token
             if (smp <= limp)
             {
-                qml_tensor_launch(down_pipe_k<T>, dim3(p.S * per), dim3(256), smp, st, p, w);
+                if (p.top_k == 4)
+                    qml_tensor_launch((down_pipe_k<T, 1, 4, 2>), dim3(p.S * per), dim3(128), smp, st, p, w);
+                else if (H == 2)
+                    qml_tensor_launch((down_pipe_k<T, 2, 8, 1>), dim3(p.S * per), dim3(256), smp, st, p, w);
+                else
+                    qml_tensor_launch((down_pipe_k<T, 1, 8, 1>), dim3(p.S * per), dim3(256), smp, st, p, w);
                 return;
             }
         }

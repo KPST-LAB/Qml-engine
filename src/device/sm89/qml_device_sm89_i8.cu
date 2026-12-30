@@ -43,15 +43,16 @@ extern "C" qml_tensor_status_t sm89_i8_gemm(const qml_device_i8_gemm_t * g, cuda
 //------------------------------------------------------------
 //Func : sm89_i8_group_supported
 //  in: w_type; n_rows — rows of one matrix; K
-// out: 1 when sm89_i8_group_gemm takes the shape (compute capability 8.9 or 8.6; Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_XS,
+// out: 1 when sm89_i8_group_gemm takes the shape (compute capability 8.9, 8.6 or 8.0; Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_XS,
 //      MXFP4: its doubled E2M1 values are int8 codes as they are (gdec); rows a multiple of 64, K of 256)
 //------------------------------------------------------------
 extern "C" int sm89_i8_group_supported(int w_type, uint32_t n_rows, uint32_t K)
 {
+    // (8.0: A100 PCIe, Qwen4-35B-A3B Q8_0, 3,165-token prompt 722 -> 590 ms)
     static const bool cc89 = [] {
         int dev = 0, major = 0, minor = 0;
         return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-               cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && (minor == 9 || minor == 6);
+               cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && (minor == 9 || minor == 6 || minor == 0);
     }();
     return cc89 && (gemm_type(w_type) || w_type == QML_TENSOR_T_MXFP4) && n_rows && K && n_rows % k_wm == 0 && K % 256 == 0 ? 1 : 0;
 }

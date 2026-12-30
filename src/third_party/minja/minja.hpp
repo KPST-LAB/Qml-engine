@@ -2962,13 +2962,23 @@ inline std::shared_ptr<Context> Context::builtins() {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
     return Value(s);
   };
-  // QML: sort (Jinja: value, reverse, case_sensitive; stable), used by Muse Glimmer's list of recipients
-  globals.set("sort", simple_function("sort", { "items", "reverse", "case_sensitive" }, [case_key](const std::shared_ptr<Context> &, Value & args) -> Value {
+  // QML: sort (Jinja: value, reverse, case_sensitive, attribute; stable), used by Muse Glimmer's list of recipients and,
+  // with attribute, by Qwen4's order of tool results
+  globals.set("sort", simple_function("sort", { "items", "reverse", "case_sensitive", "attribute" }, [case_key](const std::shared_ptr<Context> &, Value & args) -> Value {
       auto & items = args.at("items");
       if (!items.is_array()) throw std::runtime_error("object is not iterable");
       const bool reverse = args.get<bool>("reverse", false), cs = args.get<bool>("case_sensitive", false);
+      const Value attr = args.contains("attribute") ? args.at("attribute") : Value();
+      // the value an item is ordered by: the item, or its attribute ("a.b" = b of a)
+      auto key_of = [&attr](Value item) -> Value {
+        if (attr.is_null()) return item;
+        if (!attr.is_string()) return item.at(attr);
+        std::stringstream path(attr.get<std::string>());
+        for (std::string name; std::getline(path, name, '.');) item = item.get(Value(name));
+        return item;
+      };
       std::vector<std::pair<Value, Value>> v;
-      for (size_t i = 0, n = items.size(); i < n; i++) v.emplace_back(case_key(items.at(i), cs), items.at(i));
+      for (size_t i = 0, n = items.size(); i < n; i++) v.emplace_back(case_key(key_of(items.at(i)), cs), items.at(i));
       std::stable_sort(v.begin(), v.end(), [reverse](const std::pair<Value, Value> & a, const std::pair<Value, Value> & b) {
         return reverse ? b.first < a.first : a.first < b.first;
       });

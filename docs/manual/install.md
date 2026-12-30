@@ -75,6 +75,7 @@ The main options. TAWT and RIG, the conversation memory, are on by default; the 
 | Speed | `--draft-lookup on\|off` | `off` | `on`: faster answers that repeat text of the conversation (a file or letter with changes); same answers. Qwen4: together with `--mtp-tokens 1` |
 | Speed | `--batch-invariant on\|off` | `on` | `off`: faster kernels; a request's result may then depend on the other requests of its batch |
 | Tools | `--mcp-config F` | none | tool servers (weather, news, files) the model may call |
+| Tools | `--tool-rounds N` | 4 | how many times one request may call server tools and go on with their results (1 to 64). Raise it, for example to 16, for questions that need many searches; such an answer takes longer |
 | Logging | `--log-file F` | stderr | engine and server log |
 
 `qml_serve --help` prints every option with its default.
@@ -848,6 +849,7 @@ Details: [memory.md](memory.md).
 | Option | Default | Meaning |
 |---|---|---|
 | `--mcp-config F` | none | tool servers this server runs |
+| `--tool-rounds N` | 4 | rounds of server tool calls in one request, 1 to 64 |
 | `--pdf-tool PATH` | PDF refused | the `pdftotext` program, for PDF uploads |
 | `--tool-images on\|off` | `off` | with `--vision`: images a server tool returns go to the model in the next tool round |
 | `--grammar-ms N` | `5000` | grammar processing time per request, ms; `0` = no limit |

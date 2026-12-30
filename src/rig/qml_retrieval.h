@@ -88,6 +88,11 @@ typedef struct
     uint32_t live_fact;        // 1 = with skip_live, the fact asked about still in the context (the identifier query's best
                                // row is a live turn, not the last exchange) is the one row out, as without skip_live
                                // (qml_serve --rig-live-fact, on by default there); 0 = nothing out
+    const char * const * places; // qml_rig_block: where each hit is ("[chat ID turn N] "), n texts in the order of hits as
+                               // given, shown in front of its row (the conversation search tool); NULL (default) = none:
+                               // records that go into a chat carry no mark
+    uint32_t ranked;           // qml_rig_block: 1 = the rows best first (the conversation search tool: a model reads the first
+                               // rows and searches again when they do not fit); 0 (default) = oldest first
 } qml_rig_params_t;
 
 //------------------------------------------------------------

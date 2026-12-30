@@ -1418,12 +1418,30 @@ void handle_chat(io_t * io, evhttp_request * req, const qml_principal_t & who)
     const bool has_tools = (ctools && ctools->kind == qml_json_t::ARR && !ctools->arr.empty()) || !want_server.empty();
     if (qml_engine_rig_per_chat(s->e) && own_wanted("search_chats") && !c->housekeeping && header(req, "X-QML-Shared-Session").empty() &&
         !j.get("shared_session_id") && (has_tools || !qml_engine_tools_in_user(s->e)))
-        offer_builtin("search_chats",
+        // a request that names qml__read_chat works on the stored chats: searching them is its task, not an exception
+        offer_builtin("search_chats", std::find(want_server.begin(), want_server.end(), "qml__read_chat") != want_server.end() ?
+                      "{\"type\":\"function\",\"function\":{\"name\":\"qml__search_chats\",\"description\":\"Search the stored "
+                      "records of the user's other chats by meaning and words. Returns up to 10 pieces with their chat and turn.\","
+                      "\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},"
+                      "\"required\":[\"query\"],\"additionalProperties\":false}}}" :
                       "{\"type\":\"function\",\"function\":{\"name\":\"qml__search_chats\",\"description\":\"Search the user's "
                       "OTHER, earlier chats (separate conversations) for what was said there. Only when the user refers to another "
                       "conversation. Never for something said earlier in this chat: those messages are already above, read them.\","
                       "\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":"
                       "\"what to look for, in the user's words\"}},\"required\":[\"query\"],\"additionalProperties\":false}}}");
+    // the turns a found row stands in: only when named itself ("*" and "qml" leave it out: chats that ask for every tool
+    // keep the tools they had)
+    if (qml_engine_rig_per_chat(s->e) && !c->housekeeping && header(req, "X-QML-Shared-Session").empty() && !j.get("shared_session_id") &&
+        std::find(want_server.begin(), want_server.end(), "qml__read_chat") != want_server.end())
+        offer_builtin("read_chat",
+                      "{\"type\":\"function\",\"function\":{\"name\":\"qml__read_chat\",\"description\":\"Read the full text of "
+                      "turns of one of the user's other chats. qml__search_chats shows only the beginning of a record: read the "
+                      "turns, and the ones before and after them, before relying on it.\",\"parameters\":{\"type\":\"object\","
+                      "\"properties\":{\"chat\":{\"type\":\"string\",\"description\":\"ID of a found row's [chat ID turn N]\"},"
+                      "\"turn\":{\"type\":\"integer\",\"description\":\"first turn to read (N, or an earlier or later one)\"},"
+                      "\"last_turn\":{\"type\":\"integer\",\"description\":\"only to read further than the text turn "
+                      "stands in, which is always shown whole\"},\"offset\":{\"type\":\"integer\",\"description\":\"where to continue in a long text (from the "
+                      "previous result), 0 = the start\"}},\"required\":[\"chat\",\"turn\"],\"additionalProperties\":false}}}");
     if (c->gate)
     {
         {

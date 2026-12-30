@@ -390,8 +390,8 @@ __device__ __forceinline__ void mla_pair(const float * x, uint32_t k, int neox, 
 
 //------------------------------------------------------------
 //Func : mla_post_k
-//one block per token: the RoPE table, the latent's RMS norm (block sum), the K row latent | rope part to the pool, each head's
-//absorbed Q | rope part to qh
+//block (token, part of the heads): the RoPE table; part 0 the latent's RMS norm (block sum) and the K row latent | rope part
+//to the pool; each head of the part its absorbed Q | rope part to qh
 //  in: a
 // out: qh, pool
 //------------------------------------------------------------
@@ -400,6 +400,7 @@ __global__ void mla_post_k(const qml_tensor_mla_post_t a)
     qml_tensor_griddep_wait();
     const uint32_t t = blockIdx.x, tid = threadIdx.x, nh = a.n_rot / 2, lat = a.lat, w = lat + a.n_rot;
     const int32_t slot = a.tok[3 * t], prow = a.tok[3 * t + 1], ppos = a.tok[3 * t + 2];
+    const uint32_t h0 = a.hq * blockIdx.y / gridDim.y, h1 = a.hq * (blockIdx.y + 1) / gridDim.y;
     __shared__ float cs[128], sn[128], red[32];
     if (tid < nh)
     {
@@ -412,40 +413,45 @@ __global__ void mla_post_k(const qml_tensor_mla_post_t a)
             c *= a.mscale, sv *= a.mscale;
         cs[tid] = c, sn[tid] = sv;
     }
-    const float * kv = a.kv + QML_CAST(size_t, t) * a.kv_rs;
-    float s = 0.f;
-    for (uint32_t j = tid; j < lat; j += blockDim.x)
-        s = __fmaf_rn(kv[j], kv[j], s);
-    for (int o = 16; o > 0; o >>= 1)
-        s += __shfl_xor_sync(0xffffffff, s, o);
-    if ((tid & 31) == 0)
-        red[tid >> 5] = s;
-    __syncthreads();
-    if (tid < 32)
+    if (blockIdx.y == 0)
     {
-        float r = tid < blockDim.x / 32 ? red[tid] : 0.f;
+        const float * kv = a.kv + QML_CAST(size_t, t) * a.kv_rs;
+        float s = 0.f;
+        for (uint32_t j = tid; j < lat; j += blockDim.x)
+            s = __fmaf_rn(kv[j], kv[j], s);
         for (int o = 16; o > 0; o >>= 1)
-            r += __shfl_xor_sync(0xffffffff, r, o);
-        if (tid == 0)
-            red[0] = r;
+            s += __shfl_xor_sync(0xffffffff, s, o);
+        if ((tid & 31) == 0)
+            red[tid >> 5] = s;
+        __syncthreads();
+        if (tid < 32)
+        {
+            float r = tid < blockDim.x / 32 ? red[tid] : 0.f;
+            for (int o = 16; o > 0; o >>= 1)
+                r += __shfl_xor_sync(0xffffffff, r, o);
+            if (tid == 0)
+                red[0] = r;
+        }
+        __syncthreads();
+        const float scale = rsqrtf(red[0] / QML_CAST(float, lat) + a.eps);
+        const uint64_t r = QML_CAST(uint64_t, QML_CAST(uint32_t, prow));
+        const uint64_t at = a.blk ? (QML_CAST(uint64_t, a.blk[QML_CAST(uint64_t, slot) * a.blk_per_slot + r / 256]) + r % 256) * a.bpt : QML_CAST(uint64_t, slot) * a.span + r * a.bpt;
+        __half * kr = QML_PTR_CAST(__half *, QML_PTR_CAST(uint8_t *, a.pool) + at + a.k_off);
+        for (uint32_t j = tid; j < lat; j += blockDim.x)
+            kr[j] = __float2half_rn(__fmul_rn(__fmul_rn(kv[j], scale), a.kv_norm[j]));
+        if (tid < nh)
+        {
+            uint32_t p0, p1;
+            float r0, r1;
+            mla_pair(kv + lat, tid, a.neox, a.n_rot, cs, sn, p0, p1, r0, r1);
+            kr[lat + p0] = __float2half_rn(r0);
+            kr[lat + p1] = __float2half_rn(r1);
+        }
     }
-    __syncthreads();
-    const float scale = rsqrtf(red[0] / QML_CAST(float, lat) + a.eps);
-    const uint64_t r = QML_CAST(uint64_t, QML_CAST(uint32_t, prow));
-    const uint64_t at = a.blk ? (QML_CAST(uint64_t, a.blk[QML_CAST(uint64_t, slot) * a.blk_per_slot + r / 256]) + r % 256) * a.bpt : QML_CAST(uint64_t, slot) * a.span + r * a.bpt;
-    __half * kr = QML_PTR_CAST(__half *, QML_PTR_CAST(uint8_t *, a.pool) + at + a.k_off);
-    for (uint32_t j = tid; j < lat; j += blockDim.x)
-        kr[j] = __float2half_rn(__fmul_rn(__fmul_rn(kv[j], scale), a.kv_norm[j]));
-    if (tid < nh)
-    {
-        uint32_t p0, p1;
-        float r0, r1;
-        mla_pair(kv + lat, tid, a.neox, a.n_rot, cs, sn, p0, p1, r0, r1);
-        kr[lat + p0] = __float2half_rn(r0);
-        kr[lat + p1] = __float2half_rn(r1);
-    }
+    else
+        __syncthreads();                                       // cs, sn
     const uint32_t per = lat + nh;                             // per head: lat copies, then nh pairs
-    for (uint32_t e = tid; e < a.hq * per; e += blockDim.x)
+    for (uint32_t e = h0 * per + tid; e < h1 * per; e += blockDim.x)
     {
         const uint32_t h = e / per, j = e % per;
         __half * dst = QML_PTR_CAST(__half *, a.qh) + (QML_CAST(size_t, t) * a.hq + h) * w;
@@ -460,6 +466,21 @@ __global__ void mla_post_k(const qml_tensor_mla_post_t a)
             dst[lat + p1] = __float2half_rn(r1);
         }
     }
+}
+
+//------------------------------------------------------------
+//Func : is_cc80
+// out: true when the current device is of compute capability 8.0 (A100)
+//------------------------------------------------------------
+bool is_cc80()
+{
+    return qml_tensor_per_device<uint32_t>([] {
+               int dev = 0, major = 0, minor = 0;
+               if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+                   cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
+                   return cudaGetLastError(), 0u;
+               return major == 8 && minor == 0 ? 1u : 0u;
+           }) != 0;
 }
 
 } // namespace
@@ -537,7 +558,10 @@ qml_tensor_status_t qml_tensor_mla_post(const qml_tensor_mla_post_t * p, cudaStr
     if (!p || !p->q || !p->qa || !p->kv || !p->kv_norm || !p->tok || !p->qh || !p->pool || !p->T || !p->hq || !p->lat || p->lat % 8 || !p->n_rot ||
         p->n_rot % 2 || p->n_rot > 256 || p->q_pe + p->n_rot > p->q_hs || (p->blk && !p->blk_per_slot))
         return QML_TENSOR_E_ARG;
-    qml_tensor_launch(mla_post_k, dim3(p->T), dim3(256), 0, st, *p);
+    // compute capability 8.0: short passes spread a token's heads over blocks, one each (A100 PCIe, GLM-4.7-Flash, 20 heads,
+    // one token: 19.4 -> 5.7 us a layer, the same bits)
+    const uint32_t parts = is_cc80() && p->T < k_rope_all_heads_rows ? p->hq : 1;
+    qml_tensor_launch(mla_post_k, dim3(p->T, parts), dim3(256), 0, st, *p);
     return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
 }
 

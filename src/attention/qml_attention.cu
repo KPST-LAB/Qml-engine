@@ -1655,6 +1655,57 @@ qml_tensor_status_t qml_attention_run(const qml_attention_t * p, const qml_tenso
          : rw == 32 ? launch<128, 32>(!split, p, tab, ls2, n_split, w, st) : launch<128, ROWS>(!split, p, tab, ls2, n_split, w, st);
 }
 
+namespace
+{
+//------------------------------------------------------------
+//Func : mla_chunks
+//whether a decode call of MLA rows (D 576) takes a block a chunk of 64 keys, the bits of a block a split: compute capability
+//8.0 with few chunks to cover. A split of 256 keys is one block, so a short context left most SMs idle (A100 PCIe,
+//GLM-4.7-Flash, one token 8.79 -> 7.80 ms a decode step,
+//8 users 353 -> 369 tok/s, the same bits)
+//  in: p; n_seqs — one-token sequences; max_rows — KV rows the launch covers
+// out: true when it does
+//------------------------------------------------------------
+bool mla_chunks(const qml_attention_t * p, uint32_t n_seqs, uint32_t max_rows)
+{
+    if (p->D != 576 || p->window || p->ring || p->sinks || p->out_q || max_rows > k_sel_max ||
+        QML_CAST(uint64_t, n_seqs) * p->HKV * ((max_rows - 1) / CK + 1) > 512)
+        return false;
+    int dev = 0, major = 0, minor = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
+        return cudaGetLastError(), false;
+    return major == 8 && minor == 0;
+}
+
+//------------------------------------------------------------
+//Func : dev_ws_need
+//  in: p; n_seqs; max_rows; unit — keys of a block (CK or SPLIT)
+// out: bytes of the blocks' records
+//------------------------------------------------------------
+size_t dev_ws_need(const qml_attention_t * p, uint32_t n_seqs, uint32_t max_rows, uint32_t unit)
+{
+    return QML_CAST(size_t, n_seqs) * p->HKV * ((max_rows - 1) / unit + 1) * dec_rows(p) * ((p->Dv ? p->Dv : p->D) + 2) * 4;
+}
+
+//------------------------------------------------------------
+//Func : launch_mla_chunks
+//  in: RW — rows a tile; p; tab; ls2; n_chunk — chunks a token; recs — workspace; st
+// out: status
+//------------------------------------------------------------
+template <int RW> qml_tensor_status_t launch_mla_chunks(const qml_attention_t * p, const atab_t & tab, float ls2, uint32_t n_chunk, float * recs, cudaStream_t st)
+{
+    constexpr int NW = RW == 32 ? 8 : 4;
+    const size_t sm = smem_of(576, 512, RW, false);
+    if (cudaFuncSetAttribute(fattn_k<576, false, RW, NW, 512, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, sm)) != cudaSuccess)
+        return QML_TENSOR_E_CUDA;
+    qml_tensor_launch(fattn_k<576, false, RW, NW, 512, 2, true>, dim3(dim3(tab.n, p->HKV, n_chunk)), dim3(NW * 32), sm, st, *p, tab, ls2, n_chunk, recs);
+    qml_tensor_launch(combine_sel_k<512, RW>, dim3(tab.n * RW * p->HKV), dim3(512), 0, st, *p, tab.dev, n_chunk, recs);
+    return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
+}
+
+} // namespace
+
 //------------------------------------------------------------
 //Func : qml_attention_dev_ws_bytes
 //  in: p — call (dims); n_seqs — one-token sequences; max_rows — KV rows a slot can hold
@@ -1664,8 +1715,7 @@ size_t qml_attention_dev_ws_bytes(const qml_attention_t * p, uint32_t n_seqs, ui
 {
     if (!p || !n_seqs || !max_rows || !shape_ok(p))
         return 0;
-    const uint64_t n_split = (max_rows - 1) / (p->n_sel ? CK : SPLIT) + 1;   // chosen rows: a block a chunk
-    return QML_CAST(size_t, QML_CAST(uint64_t, n_seqs) * p->HKV * n_split * dec_rows(p) * ((p->Dv ? p->Dv : p->D) + 2) * 4);
+    return dev_ws_need(p, n_seqs, max_rows, p->n_sel || mla_chunks(p, n_seqs, max_rows) ? CK : SPLIT);   // a block a chunk
 }
 
 //------------------------------------------------------------
@@ -1696,7 +1746,7 @@ qml_tensor_status_t qml_attention_run_dev(const qml_attention_t * p, uint32_t n_
         (p->ring ? p->ring > p->span / p->bpt : max_rows > p->span / p->bpt))
         return QML_TENSOR_E_ARG;
     const uint32_t n_split = (max_rows - 1) / SPLIT + 1;
-    if (!ws || ws_bytes < qml_attention_dev_ws_bytes(p, n_seqs, max_rows))
+    if (!ws || ws_bytes < dev_ws_need(p, n_seqs, max_rows, p->n_sel ? CK : SPLIT))
         return QML_TENSOR_E_SPACE;
     atab_t tab{};
     tab.n = n_seqs;
@@ -1723,6 +1773,9 @@ qml_tensor_status_t qml_attention_run_dev(const qml_attention_t * p, uint32_t n_
         qml_tensor_launch(combine_sel_k<256, 16>, dim3(n_seqs * 16 * p->HKV), dim3(256), 0, st, *p, dev, n_chunk, recs);
         return cudaGetLastError() == cudaSuccess ? QML_TENSOR_OK : QML_TENSOR_E_CUDA;
     }
+    if (mla_chunks(p, n_seqs, max_rows) && ws_bytes >= dev_ws_need(p, n_seqs, max_rows, CK))
+        return dec_rows(p) == 32 ? launch_mla_chunks<32>(p, tab, ls2, (max_rows - 1) / CK + 1, recs, st)
+                                 : launch_mla_chunks<16>(p, tab, ls2, (max_rows - 1) / CK + 1, recs, st);
     if (p->D == 576 || p->D == 512)
     {
         // one K / V tile stage where two do not fit the device's shared memory per block (RTX 4090), as qml_attention_run

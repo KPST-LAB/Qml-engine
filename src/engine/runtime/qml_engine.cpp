@@ -9378,12 +9378,31 @@ qml_status_t qml_engine_recall(qml_engine_t * e, const qml_identity_t * id, cons
     p.english = QML_CAST(uint8_t, qml_rig_english(query));
     p.top_k = top_k ? std::min<uint32_t>(top_k, 20) : p.top_k;
     p.question = query;
+    // the model asked for these rows: all top_k of them fit, best first. The limits of the injected block (3000 characters in
+    // all, 300 of an answer) left 5-6 of 10 rows, without the best one first, and the model searched again and again
+    p.ranked = 1;
+    p.answer_chars = std::max<uint32_t>(p.answer_chars, 700);
+    p.max_chars = std::max<uint32_t>(p.max_chars, p.top_k * 1000);
     std::vector<qml_rig_hit_t> hits(p.top_k);
     int n = 0;
     // live_min_turn 0: every row of the asking session is left out (it has them in its context)
     qml_status_t r = qml_rig_select(e->store, e->emb, e->rig_cache, id, query, 0, nullptr, 0, &p, hits.data(), &n);
     if (r != QML_OK)
         return r;
+    // where each row was said: its session and turn, for reading the turns around it
+    std::vector<std::string> at(QML_CAST(size_t, n));
+    std::vector<const char *> places;
+    for (int i = 0; i < n; i++)
+    {
+        qml_identity_t k = *id;
+        qml_session_meta_t m;
+        k.hash = hits[QML_CAST(size_t, i)].owner_hash;
+        if (e->store->ops->session_get(e->store, &k, &m) == QML_OK)
+            at[QML_CAST(size_t, i)] = "[chat " + std::string(m.id.session_id) + " turn " +
+                                      std::to_string(hits[QML_CAST(size_t, i)].turn_no) + "] ";
+        places.push_back(at[QML_CAST(size_t, i)].c_str());
+    }
+    p.places = places.data();
     char * block = nullptr;
     if (n > 0 && (r = qml_rig_block(e->store, hits.data(), &n, &p, &block)) != QML_OK)
         return r;

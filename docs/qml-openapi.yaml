@@ -3304,7 +3304,9 @@ components:
             OpenAI / vLLM / SGLang (llama.cpp: chat_template_kwargs.reasoning_effort). gpt-oss (harmony): the "Reasoning:" line of
             the system message; absent = medium, the template's default. A running session asked with another level writes its
             system part again and computes its KV from the start, as llama.cpp / vLLM render the whole list on every request
-            (2026-10-11; before, every session said medium). Other templates: ignored
+            (2026-10-11; before, every session said medium). A model's own template that reads reasoning_effort (Qwen4: low, high)
+            gets it when the session's system part is first written; a level the template refuses (Qwen4: medium) gives the
+            template's default (2026-12-30). Templates that do not read it: ignored
         qml:
           type: object
           x-qml-status: implemented
@@ -3387,8 +3389,10 @@ components:
             policy). [] = no server tool at all, qml__read_attachment included (2026-10-11: before, the engine's
             own tools were added whatever this said, and qml__search_chats was in every chat with memory on,
             which made answers shorter). qml__read_attachment is otherwise shown in a chat that has files.
+            qml__read_chat (the full text of turns that qml__search_chats found: chat, turn, last_turn, offset) is
+            shown only when named itself, not by "qml" or "*".
             When every call of an answer goes to server tools the server runs them and the session continues
-            with their results (up to 4 rounds); the client gets the final answer, with qml.tool_runs (stream: a
+            with their results (up to 4 rounds, qml_serve --tool-rounds); the client gets the final answer, with qml.tool_runs (stream: a
             chunk carrying qml.tool_runs per round).
     QmlExt:
       type: object
@@ -3711,7 +3715,7 @@ components:
               provider: {type: string}
               description: {type: string}
               default: {type: boolean}
-              kind: {type: string, enum: [builtin, mcp], description: "builtin = run by qml_serve itself (qml__search_chats, qml__read_attachment); mcp = run by the MCP server named in provider. Both are server tools: the server runs them and the client sees only the answer. Client tools (the request's tools) are not listed: their calls come back in tool_calls"}
+              kind: {type: string, enum: [builtin, mcp], description: "builtin = run by qml_serve itself (qml__search_chats, qml__read_chat, qml__read_attachment); mcp = run by the MCP server named in provider. Both are server tools: the server runs them and the client sees only the answer. Client tools (the request's tools) are not listed: their calls come back in tool_calls"}
               inputSchema: {type: object, nullable: true, description: "with ?schema=1: the tool's arguments (MCP inputSchema)"}
     Props:
       type: object

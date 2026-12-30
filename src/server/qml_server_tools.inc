@@ -35,10 +35,251 @@ qml_status_t search_chats(qml_server * s, chat_t * c, const std::string & args, 
     else
     {
         *is_error = false;
-        *text = n ? "Records from the user's other chats (newest first):\n" + std::string(out)
+        *text = n ? "Records from the user's other chats (most relevant first):\n" + std::string(out)
                   : "nothing about \"" + qv->str + "\" in the user's other chats";
     }
     free(out);
+    return QML_OK;
+}
+
+//------------------------------------------------------------
+//Type : chat_turns_t — messages collected by read_chat
+//------------------------------------------------------------
+struct chat_turns_t
+{
+    struct msg_t
+    {
+        int64_t     turn;
+        uint8_t     role;
+        std::string text;
+    };
+    std::vector<msg_t> v;
+};
+
+//------------------------------------------------------------
+//Func : chat_turn
+//qml_engine_messages callback of read_chat
+//  in: user — chat_turns_t; m — message
+// out: none
+//------------------------------------------------------------
+void chat_turn(void * user, const qml_message_t * m)
+{
+    QML_PTR_CAST(chat_turns_t *, user)->v.push_back({ m->turn, m->role, m->text });
+}
+
+// a stored message without its call markup, reasoning and image marks (server/qml_server_control.inc)
+std::string content_json(const qml_server * s, const qml_principal_t & who, const std::string & text, std::string * plain);
+std::vector<std::pair<std::string, std::string>> calls_of(const qml_server * s, const std::string & text, std::string * content);
+void stored_reasoning(const qml_server * s, std::string & text, std::string & reasoning);
+
+const int64_t k_chat_pages = 20;            // pages of messages read on each side for one user message's whole run
+const int64_t k_chat_turns = 100;           // turns of one qml__read_chat call at most (its text in parts of k_att_text_model)
+
+//------------------------------------------------------------
+//Func : read_chat
+//the server's tool qml__read_chat (RIG per chat): the stored text of turns of one of the user's chats, at the place a
+//row of qml__search_chats names. The same rows as the search reaches: the asking session's tenant, user and agent; not
+//with retrieval off for the tenant, not a session with the encryption option
+//  in: s; c — chat (res.id is the asking session, q0.who the caller); args — {"chat", "turn", "last_turn", "offset"}
+//  in: text (out); is_error (out)
+// out: QML_OK (text / is_error set)
+//------------------------------------------------------------
+qml_status_t read_chat(qml_server * s, chat_t * c, const std::string & args, std::string * text, bool * is_error)
+{
+    *is_error = true;
+    qml_json_t j;
+    const bool ok = qml_json_parse(args.data(), args.size(), &j, nullptr);
+    const auto num = [&](const char * key, int64_t dflt) {
+        const qml_json_t * v = j.get(key);
+        // a number, or its digits as a string (some models quote every argument)
+        if (v && v->kind == qml_json_t::STR && !v->str.empty() && v->str.size() < 16 && v->str.find_first_not_of("0123456789") == std::string::npos)
+            return QML_CAST(int64_t, atoll(v->str.c_str()));
+        return v && v->kind == qml_json_t::NUM && v->num >= 0 && v->num < 1e15 ? QML_CAST(int64_t, v->num) : dflt;
+    };
+    const qml_json_t * cv = ok ? j.get("chat") : nullptr;
+    const int64_t first = ok ? num("turn", 0) : 0;
+    if (!cv || cv->kind != qml_json_t::STR || cv->str.empty() || first < 1)
+    {
+        *text = "chat and turn required, as a row of qml__search_chats shows them: [chat ID turn N]";
+        return QML_OK;
+    }
+    const int64_t asked_last = num("last_turn", 0);
+    const int64_t last = std::min(asked_last ? std::max(asked_last, first) : first + k_chat_turns - 1, first + k_chat_turns - 1);
+    const qml_principal_t & who = c->q0.who;
+    qml_identity_t own, id;
+    {
+        std::lock_guard<std::mutex> lk(c->mu);
+        own = c->res.id;
+    }
+    qml_session_meta_t meta;
+    qml_tenant_policy_t pol;
+    qml_store_t * st = qml_engine_store(s->e);
+    if (qml_identity_set(&id, own.tenant_id, own.user_id, own.agent_id, cv->str.c_str()) != QML_OK ||
+        qml_engine_session_info(s->e, &who, &id, &meta) != QML_OK || meta.encrypted ||
+        (st->ops->tenant_get(st, own.tenant_id, &pol) == QML_OK && !pol.retrieval_enabled))
+    {
+        *text = "no chat " + cv->str + " to read";
+        return QML_OK;
+    }
+    // the page after the last message a turn below the first can have; a session imported with its archive numbered apart
+    // has ids "at" / "lt"
+    chat_turns_t got;
+    qml_message_page_t pg;
+    qml_status_t r = QML_OK;
+    int64_t repeats = 0, run_next = 0;
+    bool run = false;                           // got holds one user message's whole run
+    for (const char * part : { "", "a", "l" })
+    {
+        const std::string after = part + ("t" + std::to_string(first - 1)) + ".1000000";
+        got.v.clear();
+        r = qml_engine_messages(s->e, &who, &id, nullptr, after.c_str(), 2 * QML_CAST(uint32_t, k_chat_turns), chat_turn, &got, &pg);
+        if (r != QML_OK || got.v.empty())
+            continue;
+        // one message sent again and again (a long text stored in pieces) is read as a whole: the messages around the
+        // asked turn that follow the same user message; a range (last_turn) reaches to both ends of the texts it cuts.
+        // An exchange of its own stays as it is
+        std::string same;
+        bool named = false;
+        std::vector<chat_turns_t::msg_t> front;
+        const auto is_user = [](const chat_turns_t::msg_t & m) { return m.role == QML_TURN_USER; };
+        if (is_user(got.v.front()))
+        {
+            same = got.v.front().text;
+            named = true;
+        }
+        bool more = true;
+        for (int64_t b = got.v.front().turn, n = 0; more && b > 1 && n < k_chat_pages; n++)
+        {
+            chat_turns_t old;
+            qml_message_page_t op;
+            const int64_t lo = std::max<int64_t>(b - k_chat_turns, 1);
+            const std::string at = part + ("t" + std::to_string(lo - 1)) + ".1000000";
+            if (qml_engine_messages(s->e, &who, &id, nullptr, at.c_str(), 2 * QML_CAST(uint32_t, k_chat_turns), chat_turn, &old, &op) != QML_OK)
+                break;
+            if (old.v.empty() || old.v.back().turn < b - 1)      // more messages than one page holds: not read across a gap
+                break;
+            while (!old.v.empty() && old.v.back().turn >= b)
+                old.v.pop_back();
+            size_t keep = old.v.size();
+            for (size_t i = old.v.size(); more && i-- > 0;)
+            {
+                if (!is_user(old.v[i]))
+                    continue;
+                if (named && old.v[i].text != same)
+                    more = false;
+                else
+                {
+                    same = old.v[i].text;
+                    named = true;
+                    keep = i;
+                    repeats++;
+                }
+            }
+            front.insert(front.begin(), old.v.begin() + QML_CAST(ptrdiff_t, keep), old.v.end());
+            more = more && keep < old.v.size();
+            b = keep < old.v.size() ? old.v[keep].turn : lo;
+        }
+        const size_t shown = got.v.size();
+        std::string tail = same;                // the user message the last asked turn follows
+        for (const chat_turns_t::msg_t & m : got.v)
+            if (asked_last && m.turn <= last && is_user(m))
+                tail = m.text;
+        for (int64_t n = 0; named && n < k_chat_pages; n++)
+        {
+            size_t i = 0;
+            while (i < got.v.size() && (!is_user(got.v[i]) || got.v[i].text == tail || (asked_last && got.v[i].turn <= last)))
+                i++;
+            if (i < got.v.size())
+            {
+                run_next = got.v[i].turn;
+                got.v.resize(i);
+                break;
+            }
+            chat_turns_t on;
+            const std::string at = part + ("t" + std::to_string(got.v.back().turn)) + ".1000000";
+            if (qml_engine_messages(s->e, &who, &id, nullptr, at.c_str(), 2 * QML_CAST(uint32_t, k_chat_turns), chat_turn, &on, &pg) != QML_OK || on.v.empty())
+                break;
+            got.v.insert(got.v.end(), on.v.begin(), on.v.end());
+        }
+        const std::string * before = &same;
+        for (size_t i = 0; i < got.v.size(); i++)
+            if (is_user(got.v[i]))
+            {
+                repeats += i && got.v[i].text == *before;
+                before = &got.v[i].text;
+            }
+        // the question of an asked answer is no repetition
+        run = repeats > (is_user(got.v.front()) ? 0 : 1);
+        if (run)
+            got.v.insert(got.v.begin(), front.begin(), front.end());
+        else
+            run_next = 0;
+        if (!run && got.v.size() < shown)       // cut at the next question above: read on as far as one result holds
+        {
+            got.v.clear();
+            r = qml_engine_messages(s->e, &who, &id, nullptr, after.c_str(), 2 * QML_CAST(uint32_t, k_chat_turns), chat_turn, &got, &pg);
+        }
+        break;
+    }
+    static const char * const names[] = { "", "system", "user", "assistant", "tool", "user" };
+    std::string t;
+    int64_t from = 0, to = 0, next = 0;
+    const std::string * asked = nullptr;        // the last user message shown
+    size_t asked_at = 0;                        // where the asked turn stands in t
+    for (const chat_turns_t::msg_t & m : got.v)
+    {
+        if (m.turn > last && !run)
+            break;
+        std::string body = m.text, reasoning, plain;
+        std::vector<std::pair<std::string, std::string>> calls;
+        if (m.role == QML_TURN_ASSISTANT)
+        {
+            calls = calls_of(s, m.text, &body);
+            stored_reasoning(s, body, reasoning);
+        }
+        content_json(s, who, body, &plain);
+        const bool again = m.role == QML_TURN_USER && asked && *asked == m.text;      // the same message again: shown once
+        if (m.role == QML_TURN_USER)
+            asked = &m.text;
+        std::string row = again ? std::string() : "[turn " + std::to_string(m.turn) + "] " + (m.role < 6 ? names[m.role] : "") + ": " + plain + "\n";
+        for (const auto & call : calls)
+            row += "called " + call.first + " " + call.second + "\n";
+        // without last_turn: as many whole turns as one result holds (fewer calls to read on)
+        if (!asked_last && !run && from && t.size() + row.size() > k_att_text_model)
+        {
+            next = m.turn;
+            break;
+        }
+        if (m.turn <= first)
+            asked_at = t.size();
+        t += row;
+        from = from ? from : m.turn;
+        to = m.turn;
+    }
+    if (r != QML_OK || t.empty())
+    {
+        *text = "no turn " + std::to_string(first) + " in chat " + cv->str +
+                (r == QML_OK ? " (its last turn is " + std::to_string(pg.last_turn) + ")" : std::string());
+        return QML_OK;
+    }
+    // long texts in parts, as qml__read_attachment
+    // a run without an offset: the part that holds the asked turn
+    size_t off = std::min(t.size(), QML_CAST(size_t, num("offset", run ? QML_CAST(int64_t, asked_at / k_att_text_model * k_att_text_model) : 0)));
+    while (off < t.size() && (QML_CAST(unsigned char, t[off]) & 0xC0) == 0x80)
+        off++;
+    const std::string piece = qml_utf8_cut(t.substr(off), k_att_text_model);   // a chat is read in several calls: small parts
+    *is_error = false;
+    *text = "[chat " + cv->str + ", turns " + std::to_string(from) + " to " + std::to_string(to) + "; its last turn is " +
+            std::to_string(pg.last_turn) +
+            (run ? asked_last ? "; whole texts, from the start of the first to the end of the last" : "; one user message and all that follows it" : "") +
+            "]\n" + piece;
+    if (off + piece.size() < t.size())
+        *text += "\n[bytes " + std::to_string(off) + " to " + std::to_string(off + piece.size()) + " of " + std::to_string(t.size()) +
+                 "; the rest: call qml__read_chat again with offset " + std::to_string(off + piece.size()) + "]";
+    else if (off && run)
+        *text += "\n[bytes " + std::to_string(off) + " to " + std::to_string(t.size()) + " of " + std::to_string(t.size()) + "; offset 0 is the start]";
+    if (off + piece.size() >= t.size() && (next || run_next))
+        *text += "\n[goes on at turn " + std::to_string(next ? next : run_next) + "]";
     return QML_OK;
 }
 
@@ -178,6 +419,8 @@ qml_status_t run_builtin(qml_server * s, chat_t * c, const std::string & name, c
 {
     if (name == "qml__search_chats")
         return search_chats(s, c, args, text, is_error, err);
+    if (name == "qml__read_chat")
+        return read_chat(s, c, args, text, is_error);
     return read_attachment(s, c, args, text, is_error, err);
 }
 
@@ -570,7 +813,7 @@ void run_round(qml_server * s, chat_t * c)
             }
             c->ran_calls.push_back(key);
         }
-        if (!c->collab && c->rounds >= k_tool_rounds)
+        if (!c->collab && c->rounds >= s->p.tool_rounds)
             text += "\n\n(note from the server: this was the last tool round of this request; no more tool calls are possible. "
                     "Answer the user now with the results you have.)";
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -670,12 +913,14 @@ void run_round(qml_server * s, chat_t * c)
                     q.grammar_trigger = c->trigger.empty() ? nullptr : c->trigger.c_str();
                 }
             }
-            else if (c->rounds >= k_tool_rounds)
+            else if (c->rounds >= s->p.tool_rounds)
             {
                 // the last round's results are in: the reply must be an answer, not another call (Llama-3.3-70B and
                 // Llama-3.1-8B called web__search for a greeting round after round and the request ended with an empty
-                // answer). A JSON call opens with "{", a tagged one with "<": the reply may not start with either
-                c->grammar = "root ::= [^{<] .*\n";
+                // answer). A JSON call opens with "{", a tagged one with "<": the reply may not start with either.
+                // A model that writes its calls in tags may start with "{": the user may have asked for a JSON answer
+                const bool tagged = c->tkind == QML_TMPL_CHATML || c->tkind == QML_TMPL_JINJA;
+                c->grammar = tagged ? "root ::= [^<] .*\n" : "root ::= [^{<] .*\n";
                 q.grammar = c->grammar.c_str();
                 // a reasoning model's reply opens its reasoning block first ("<think>", which the grammar refused: the
                 // answer came as reasoning without the block, "Quel est le ton de la réponse? ...", until the context

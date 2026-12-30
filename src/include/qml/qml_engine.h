@@ -437,7 +437,8 @@ typedef struct
     uint8_t               priority;
     // reasoning_effort (OpenAI / vLLM / SGLang; llama.cpp chat_template_kwargs): gpt-oss (harmony) "Reasoning:" line of
     // the system message. 0 = the template's default (medium), 1 low, 2 medium, 3 high. A running session asked with
-    // another level writes the line again and computes its KV from there
+    // another level writes the line again and computes its KV from there. A model's own template that reads
+    // reasoning_effort (Qwen4) gets it when the session's system turn is written; a running session keeps its level
     uint8_t               reasoning_effort;
     // 1 = new_tokens are appended to the session id.session_id as they are (no chat template, no RIG, no alignment of
     // earlier answers) and the answer's tokens follow without the template's end-of-turn rows; the session is created
@@ -989,7 +990,8 @@ QML_API qml_status_t qml_engine_embed(qml_engine_t * e, const char * const * tex
 //session are left out; sessions with the encryption option are not in RIG
 //  in: e — engine; id — the asking session (tenant, user, agent: the RIG scope; hash: left out)
 //  in: query — text; top_k — rows at most (0 = the engine's rig_top_k, at most 20)
-//  in: out (out) — malloc'd lines "- date user: ... / assistant: ...", newest first ("" = none); out_n (out) — rows
+//  in: out (out) — malloc'd lines "- [chat ID turn N] date user: ... / assistant: ...", oldest first ("" = none): the
+//      session's id and the stored turn number of the question (qml_message_t.turn); out_n (out) — rows
 // out: QML_OK, QML_ERR_UNSUPPORTED (no embedding model, or retrieval off for the tenant), QML_ERR_INVALID_ARG, store errors
 //------------------------------------------------------------
 QML_API qml_status_t qml_engine_recall(qml_engine_t * e, const qml_identity_t * id, const char * query, uint32_t top_k, char ** out,

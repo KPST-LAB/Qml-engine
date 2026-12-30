@@ -1995,6 +1995,21 @@ void jinja_attach(qml_tokenizer * t, const char * tmpl, int32_t bos_id, int32_t 
         }
         drop_bos(p.get());
         t->jinja = std::move(p);
+        // reasoning_effort: what each level writes; a level the template refuses keeps the default pieces
+        static const char * const k_level[4] = { "", "low", "medium", "high" };
+        for (int v = 1; strstr(tmpl, "reasoning_effort") && v < 4; v++)
+        {
+            std::string kw = base_kwargs(tmpl, strstr(tmpl, "enable_thinking") ? 1 : -1);
+            kw = (kw.empty() ? std::string("{") : kw.substr(0, kw.size() - 1) + ",") + "\"reasoning_effort\":\"" + k_level[v] + "\"}";
+            auto q = std::make_unique<qml_jinja_pieces_t>();
+            if (!qml_jinja_derive(tmpl, bos, eos, q.get(), &why, kw))
+            {
+                qml_log(QML_LOG_INFO, "tokenizer", "reasoning_effort %s: the template's default is used: %s", k_level[v], why.c_str());
+                continue;
+            }
+            drop_bos(q.get());
+            t->jinja_effort[v] = std::move(q);
+        }
     }
     if (cs->tools_probe && strstr(tmpl, "tools"))
         chatml_tools_check(t, cs, tmpl, bos, eos);
@@ -2100,10 +2115,12 @@ const char * const k_ergo_system = "You are Ergo, a model built by Amazon. You a
 //------------------------------------------------------------
 //Func : jp
 //  in: t — tokenizer with turn pieces
-// out: the pieces of this thread's enable_thinking setting (the default pieces without one)
+// out: the pieces of this thread's enable_thinking and reasoning_effort settings (the default pieces without one)
 //------------------------------------------------------------
 const qml_jinja_pieces_t & jp(const qml_tokenizer * t)
 {
+    if (t_think != 0 && t_effort > 0 && t_effort < 4 && t->jinja_effort[t_effort])
+        return *t->jinja_effort[t_effort];
     return t_think >= 0 && t_think < 2 && t->jinja_think[t_think] ? *t->jinja_think[t_think] : *t->jinja;
 }
 
@@ -3175,7 +3192,7 @@ extern "C" const qml_chat_spec_t * qml_tokenizer_chat(const qml_tokenizer_t * t)
 //------------------------------------------------------------
 //Func : qml_tokenizer_turn_marks
 //  in: t — tokenizer; out (out) — role heads and tails of its chat format
-// out: true when the format has user and assistant heads
+// out: true when the format has user and assistant heads, or answers without a head between the user tail and their own
 //------------------------------------------------------------
 bool qml_tokenizer_turn_marks(const qml_tokenizer_t * t, qml_turn_marks_t * out)
 {
@@ -3210,7 +3227,7 @@ bool qml_tokenizer_turn_marks(const qml_tokenizer_t * t, qml_turn_marks_t * out)
     }
     if (gen.size() < out->head[2].size() && out->head[2].compare(0, gen.size(), gen) == 0)
         out->gen = gen;
-    return !out->head[1].empty() && !out->head[2].empty();
+    return !out->head[1].empty() && (!out->head[2].empty() || (!out->tail[1].empty() && !out->tail[2].empty()));
 }
 
 //------------------------------------------------------------
