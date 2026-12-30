@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.8 — Faster repeated text, Qwen4 over several GPUs, songs corrected
 
-In the source on `main`, not yet in the pip package.
+`pip install -U qml-engine`; stored conversations are used as they are. In the pip package 0.1.8 also brings everything of 0.1.7.
 
 **Faster**
 
