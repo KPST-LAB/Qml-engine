@@ -909,6 +909,8 @@ size_t answer_key_cb(void * user, const char * answer, size_t n, char * out, siz
     std::vector<std::pair<std::string, std::string>> calls;
     parse_answer(c->tkind, std::string(answer, n), c->tools_parse, content, reasoning, calls, c->tools, c->r_open, c->r_close,
                  c->io->srv->syntax, nullptr, c->io->srv->call_open, c->io->srv->call_close);
+    if (calls.empty() && thinks_to_end(c, std::string(answer, n)))
+        content.clear();                                      // the client got it as reasoning (answer_done)
     if (c->gate)
     {
         // the calls the gateway returns (the client sends those back); the budget is not judged here

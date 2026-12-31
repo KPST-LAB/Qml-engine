@@ -1122,6 +1122,8 @@ void parse_answer(int kind, const std::string & raw, bool tools, std::string & c
                   const std::string & r_open = "<think>", const std::string & r_close = "</think>",
                   const qml_call_syntax_t * syn = nullptr, bad_calls_t * bad = nullptr,
                   const std::string & call_open = "<tool_call>", const std::string & call_close = "</tool_call>");
+bool think_starts_open(const chat_t * c);
+bool thinks_to_end(const chat_t * c, const std::string & raw);
 std::string calls_json(const chat_t * c, const std::vector<std::pair<std::string, std::string>> & calls,
                        const std::vector<std::string> & ids, bool stream);
 void gate_calls(chat_t * c, uint64_t session, uint32_t choice, std::vector<std::pair<std::string, std::string>> & calls,
@@ -2308,6 +2310,13 @@ void answer_done(chat_t * c, const qml_result_t * res)
                     bad.names.insert(e.first);
             parse_answer(c->tkind, c->raw_all, c->tools_parse, content, r2, c->calls, c->tools, c->r_open, c->r_close, c->io->srv->syntax,
                          &bad, c->io->srv->call_open, c->io->srv->call_close);
+            // cut inside the reasoning the prompt opened: the parser saw no marker and took the text for the answer
+            const bool cut = c->calls.empty() && thinks_to_end(c, c->raw_all);
+            if (cut)
+            {
+                r2.swap(content);
+                content.clear();
+            }
             for (const auto & b : bad.why)
                 c->call_errors[b.first] = b.second;
             if (!c->call_sent.empty())
@@ -2329,7 +2338,7 @@ void answer_done(chat_t * c, const qml_result_t * res)
             round_text(c, content);
             if (!c->stream)
                 reasoning = r2, c->reasoning_all.clear();
-            else
+            else if (!cut)                                    // cut: the held end of the reasoning still goes out
                 reasoning.clear();
         }
         if (c->completion && c->stream)
@@ -2457,6 +2466,33 @@ void on_choice_done(void * user, uint32_t choice, const qml_result_t * res)
 }
 
 //------------------------------------------------------------
+//Func : think_starts_open
+//whether the model's answer starts inside the reasoning: the generation prompt ends with the opening marker (Qwen3.5,
+//Qwen4) and the request did not turn the reasoning off
+//  in: c — chat (fam, think, no_think)
+// out: true = the answer starts in the reasoning
+//------------------------------------------------------------
+bool think_starts_open(const chat_t * c)
+{
+    const qml_server * s = c->io->srv;
+    return c->fam == FAM_THINK &&
+           (c->think >= 0 && qml_engine_think_vars(s->e) ? qml_engine_think_open(s->e, c->think) != 0 : s->gen_think && !c->no_think);
+}
+
+//------------------------------------------------------------
+//Func : thinks_to_end
+//an answer that ended (max_tokens, stop) inside the reasoning its prompt opened: it holds no marker at all, so the
+//parsers of a whole answer cannot tell it from an answer without reasoning
+//  in: c — chat; raw — the answer as generated
+// out: true = the whole text is unfinished reasoning
+//------------------------------------------------------------
+bool thinks_to_end(const chat_t * c, const std::string & raw)
+{
+    return think_starts_open(c) && !qml_chat_by_recipient(c->r_open.c_str()) && raw.find(c->r_open) == std::string::npos &&
+           raw.find(c->r_close) == std::string::npos;
+}
+
+//------------------------------------------------------------
 //Func : extra_parts
 //a forked answer as content, reasoning and tool calls (the rules of answer 0)
 //  in: c — chat; x — answer; content (out), reasoning (out), calls (out)
@@ -2474,6 +2510,11 @@ void extra_parts(const chat_t * c, const chat_t::extra_t & x, std::string & cont
     }
     parse_answer(c->tkind, x.raw, c->tools_parse, content, reasoning, calls, c->tools, c->r_open, c->r_close, c->io->srv->syntax, nullptr,
                  c->io->srv->call_open, c->io->srv->call_close);
+    if (calls.empty() && thinks_to_end(c, x.raw))
+    {
+        reasoning.swap(content);
+        content.clear();
+    }
 }
 
 //------------------------------------------------------------

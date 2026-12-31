@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased (source build)
+## 0.1.9 — Muse Glimmer SubFP4, Qwen4 chats, A100 with several users
+
+`pip install -U qml-engine`; stored conversations are used as they are. The A100 (`QML_SM=80`) is a source build.
 
 **Faster**
 
@@ -38,6 +40,8 @@
 
 **Fixed**
 
+- **Reasoning cut by `max_tokens`** comes only as `reasoning_content`, also in requests with tools or with `n` of 2 or more (models whose
+  prompt ends with `<think>`: Qwen3.5, Qwen4); before, the unfinished reasoning was given as the answer (`content`).
 - **INT4 GGUF models (Q4_K) with several users** on GPUs of compute capability 8.6 and 8.9 (RTX 30 / 40 series, RTX A6000): the first
   requests that ran 3 or more at once got HTTP 500. Only source builds made after 0.1.8 had this; 0.1.8 and the pip package do not.
 
