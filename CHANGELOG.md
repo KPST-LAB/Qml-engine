@@ -28,8 +28,8 @@
 
 **Measured**
 
-- **Long-term memory test, our own run:** 359 of 451 questions right (79.6 %), 47 s a question on average to find the evidence
-  (Qwen4-35B-A3B, B200); not an official score (`docs/manual/memory.md` section 9).
+- **Long-term memory test, our own run:** 365 of 451 questions right (80.9 %, judged by GPT-5.2), 20 s a question on average to find the
+  evidence (Qwen4-35B-A3B, B200); not on the benchmark's leaderboard (`docs/manual/memory.md` section 9).
 
 **Changed**
 
