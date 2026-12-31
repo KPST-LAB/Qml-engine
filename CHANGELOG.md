@@ -30,6 +30,11 @@
 - **Stored chats of Mistral 5** show in the message list and the export.
 - **Dates** that a model reads follow the time zone of the server (`TZ` or `/etc/localtime`).
 
+**Fixed**
+
+- **INT4 GGUF models (Q4_K) with several users** on GPUs of compute capability 8.6 and 8.9 (RTX 30 / 40 series, RTX A6000): the first
+  requests that ran 3 or more at once got HTTP 500. Only source builds made after 0.1.8 had this; 0.1.8 and the pip package do not.
+
 ## 0.1.8 — Faster repeated text, Qwen4 over several GPUs, songs corrected
 
 `pip install -U qml-engine`; stored conversations are used as they are. In the pip package 0.1.8 also brings everything of 0.1.7.

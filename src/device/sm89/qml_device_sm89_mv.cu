@@ -445,10 +445,16 @@ template <int OP, int NN> __global__ void __launch_bounds__(k_warps * 32, 1) mvr
 template <int OP> qml_tensor_status_t mvr_launch(const qml_tensor_mv_t & p, cudaStream_t st)
 {
     const bool q8 = p.w_type == QML_TENSOR_T_Q8_0;
-    static const bool set4 = cudaFuncSetAttribute(mvr_k<OP>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k_smem)) == cudaSuccess;
-    static const bool set8 = cudaFuncSetAttribute(mvr8_k<OP, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k8_smem)) == cudaSuccess &&
-                             cudaFuncSetAttribute(mvr8_k<OP, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k8_smem)) == cudaSuccess;
-    const bool set = q8 ? set8 : set4;
+    // each kernel's attribute only when it is launched: k8_smem is over the limit of the devices that do not run mvr8_k, and the
+    // error of the refused call would be taken for the launch's
+    const auto set4 = [] { static const bool ok = cudaFuncSetAttribute(mvr_k<OP>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k_smem)) == cudaSuccess; return ok; };
+    const auto set8 = []
+    {
+        static const bool ok = cudaFuncSetAttribute(mvr8_k<OP, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k8_smem)) == cudaSuccess &&
+                               cudaFuncSetAttribute(mvr8_k<OP, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, QML_CAST(int, k8_smem)) == cudaSuccess;
+        return ok;
+    };
+    const bool set = q8 ? set8() : set4();
     if (!set)
         return QML_TENSOR_E_CUDA;
     const uint32_t no = is_gated(OP) ? k_rows / 2 : k_rows;
