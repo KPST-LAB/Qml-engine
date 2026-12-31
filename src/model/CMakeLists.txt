@@ -13,6 +13,7 @@ add_library(qml_model_obj OBJECT
     qml_model_desc.cpp
     yarn/qml_rope_yarn.cpp
     common/qml_mxfp4.cpp
+    common/qml_e8fp4.cpp
     backend/qml_backend.cpp
     tokenizer/qml_pretok.cpp
     tokenizer/qml_tokenizer.cpp

@@ -8,6 +8,7 @@
 
 #include "qml/qml_platform.h"
 #include "tensor/qml_tensor.h"
+#include "tensor/qml_tensor_e8fp4.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -211,6 +212,8 @@ qml_tensor_status_t launch(int type, const void * src, size_t nb1, uint64_t rows
     const uint8_t * s = QML_PTR_CAST(const uint8_t *, src), * pl = QML_PTR_CAST(const uint8_t *, pool), * sg = QML_PTR_CAST(const uint8_t *, stage);
     const uint64_t pnb2 = pool_nb2 ? pool_nb2 : QML_CAST(uint64_t, per) * nb1;
     __nv_bfloat16 * d = QML_PTR_CAST(__nv_bfloat16 *, dst);
+    if (type == QML_TENSOR_T_E8FP4)
+        return order || slot || pool || stage || drow0 ? QML_TENSOR_E_ARG : e8fp4_bf16(src, nb1, rows, k, dst, st);
     if (type == QML_TENSOR_T_MXFP8)
     {
         const uint64_t groups = rows * k / 8;
@@ -300,6 +303,8 @@ int qml_tensor_dequant_block(int type, uint32_t * bytes, uint32_t * values)
     case QML_TENSOR_T_MXFP4: b = 17, v = 32; break;
     case QML_TENSOR_T_NVFP4: b = 18, v = 32; break;        // without the matrix's global scale (the callers apply it)
     case QML_TENSOR_T_MXFP8: b = 33, v = 32; break;        // 33 bytes per 32 values on average (rows: scales, then values)
+    case QML_TENSOR_T_NVFP4_LR: b = 72, v = 128; break;     // without the 140 bytes a row of scale and low-rank part
+    case QML_TENSOR_T_E8FP4: b = 34, v = 128; break;       // without the 16 bytes a row of scales and sums (all rows of a matrix at once)
     case QML_TENSOR_T_Q8_0R: b = 34, v = 32; break;        // 34 bytes per 32 values (rows: the int8 values, then the f16 scales)
     case QML_TENSOR_T_Q3_K: b = 110, v = QK_K; break;
     case QML_TENSOR_T_Q4_K: b = 144, v = QK_K; break;

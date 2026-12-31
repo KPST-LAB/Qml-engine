@@ -398,6 +398,9 @@ struct qml_runner
     // of tap_layers[k]
     std::vector<uint32_t>        tap_layers;
     float *                      tap_out = nullptr;
+    std::vector<qml_tensor_e8fp4_step_t> e8_wait;                // SubFP4 products of the step not launched yet (e8_flush)
+    void *                       e8_work = nullptr;              // their work memory for several input rows (qml_tensor_e8fp4_step_t.work)
+    uint32_t                     e8_work_rs = 0;
     uint32_t                     tap_rows = 0;
 };
 
@@ -808,7 +811,8 @@ uint32_t rs_mid(const qml_runner_model_t & m, uint32_t r)
 //------------------------------------------------------------
 bool quantized(const qml_runner_w_t & w)
 {
-    return w.type != QML_TENSOR_T_F32 && w.type != QML_TENSOR_T_F16 && w.type != QML_TENSOR_T_BF16 && w.type != QML_TENSOR_T_Q8_0R;
+    return w.type != QML_TENSOR_T_F32 && w.type != QML_TENSOR_T_F16 && w.type != QML_TENSOR_T_BF16 && w.type != QML_TENSOR_T_Q8_0R &&
+           w.type != QML_TENSOR_T_E8FP4 && w.type != QML_TENSOR_T_NVFP4_LR;
 }
 
 //------------------------------------------------------------
@@ -3654,6 +3658,44 @@ qml_tensor_status_t idx_attn(qml_runner * d, const qml_runner_layer_t & y, const
 }
 
 //------------------------------------------------------------
+//Func : e8_step_ok
+//  in: m — model; y — layer
+// out: true when qml_tensor_e8fp4_step takes the layer: every matrix SubFP4 but K and V in Q8_0, both post norms, no biases
+//------------------------------------------------------------
+bool e8_step_ok(const qml_runner_model_t & m, const qml_runner_layer_t & y)
+{
+    for (const qml_runner_w_t * w : { &y.wq, &y.wo, &y.w_gate, &y.w_up, &y.w_down })
+        if (w->type != QML_TENSOR_T_E8FP4)
+            return false;
+    return y.wk.type == QML_TENSOR_T_Q8_0 && y.wv.type == QML_TENSOR_T_Q8_0 && y.wk.ne1 == y.wv.ne1 && y.wk.nb1 == y.wv.nb1 && has(y.attn_norm) &&
+           has(y.attn_post_norm) && has(y.ffn_norm) && has(y.ffn_post_norm) && !has(y.bq) && !has(y.bk) && !has(y.bv) && !has(y.bo) &&
+           !m.ffn_act && !has(y.res_attn) && !has(y.steer) && !has(y.ple_inp_gate);
+}
+
+//------------------------------------------------------------
+//Func : e8_push
+//  in: d; p — a SubFP4 product; S — the step's rows
+// out: none (e8_wait)
+//------------------------------------------------------------
+void e8_push(qml_runner * d, qml_tensor_e8fp4_step_t p, uint32_t S)
+{
+    p.S = S, p.work = d->e8_work, p.work_rs = d->e8_work_rs;
+    d->e8_wait.push_back(p);
+}
+
+//------------------------------------------------------------
+//Func : e8_flush
+//  in: d
+// out: status; the SubFP4 products waiting (e8_wait) launched
+//------------------------------------------------------------
+qml_tensor_status_t e8_flush(qml_runner * d)
+{
+    const qml_tensor_status_t r = d->e8_wait.empty() ? QML_TENSOR_OK : qml_tensor_e8fp4_step(d->e8_wait.data(), QML_CAST(uint32_t, d->e8_wait.size()), d->st);
+    d->e8_wait.clear();
+    return r;
+}
+
+//------------------------------------------------------------
 //Func : attn_std_step
 //the decode step's attention of layer l (qml_runner_attn_ops; the body of layer_at as it was)
 //  in: c — the step's state (step_t); l — layer
@@ -3701,10 +3743,29 @@ qml_tensor_status_t attn_std_step(step_t & c, uint32_t l)
         const bool xn_o = post_y && att_dense && HQD >= E;
         if (post_y && (r = post_flush(xn_o ? QML_PTR_CAST(const float *, y.attn_norm.data) : nullptr, xn_o ? d->o : nullptr)) != QML_TENSOR_OK)
             return d->rec_line = __LINE__, r;
+        // SubFP4 weights (e8_step_ok): the norm, Q | gate, K and V, in one launch (one row) with the products since the last layer's
+        // attention
+        const bool e8 = kv && has(y.wv) && !pend && e8_step_ok(m, y);
+        if (e8)
+        {
+            qml_tensor_e8fp4_step_t p{};
+            p.w = y.wq.data, p.n_out = y.wq.ne1, p.K = y.wq.ne0, p.nb1 = y.wq.nb1, p.x = d->h, p.eps = m.eps;
+            p.norm_w = QML_PTR_CAST(const float *, y.attn_norm.data), p.out = d->c;
+            if (l > m.layer_first && e8_step_ok(m, d->layers[l - 1]))
+                p.ms_w = d->layers[l - 1].w_down.data, p.ms_K = d->layers[l - 1].w_down.ne0;
+            p.q8[0] = y.wk.data, p.q8[1] = y.wv.data, p.q8_nb1 = y.wk.nb1, p.q8_rows = y.wk.ne1, p.q8_out[0] = d->c + QD, p.q8_out[1] = d->c + QD + KVD;
+            p.x_rs = E, p.out_rs = C;
+            e8_push(d, p, S);
+            if ((r = e8_flush(d)) != QML_TENSOR_OK)
+                return d->rec_line = __LINE__, r;
+        }
         // int8 codes of the normed rows for the quantized projections (none of them: the fp32 rows alone)
+        else
         if ((quantized(y.wq) || (kv && quantized(y.wk)) || (has(y.wv) && quantized(y.wv))) && (r = quant(d, d->h, E, S, E, &y.attn_norm)) != QML_TENSOR_OK)
             return d->rec_line = __LINE__, r;
-        if (quantized(y.wq) && (!kv || quantized(y.wk)) && (!has(y.wv) || quantized(y.wv)))
+        if (e8)
+            ;
+        else if (quantized(y.wq) && (!kv || quantized(y.wk)) && (!has(y.wv) || quantized(y.wv)))
         {
             // Q, K and V in one launch (qml_tensor_matvec3: the same bits as three calls)
             const qml_runner_w_t * ws[3] = { &y.wq, &y.wk, &y.wv }, * bs[3] = { &y.bq, &y.bk, &y.bv };
@@ -3880,6 +3941,14 @@ qml_tensor_status_t attn_std_step(step_t & c, uint32_t l)
                      (r = qml_tensor_rmsnorm(d->x, E, S, E, QML_PTR_CAST(const float *, y.attn_post_norm.data), m.eps, d->x, E, QML_TENSOR_T_F32, d->st)) == QML_TENSOR_OK)
                 r = ew_add(d->h, E, d->x, E, S, E, d->st);
             ffn_in_o = r == QML_TENSOR_OK && ffn_xo;
+        }
+        else if (e8)
+        {
+            // the output projection, its post norm and the add to h
+            qml_tensor_e8fp4_step_t p{};
+            p.w = y.wo.data, p.n_out = y.wo.ne1, p.K = y.wo.ne0, p.nb1 = y.wo.nb1, p.x = d->o, p.eps = m.eps;
+            p.h = d->h, p.post_w = QML_PTR_CAST(const float *, y.attn_post_norm.data), p.x_rs = HQD, p.h_rs = E;
+            e8_push(d, p, S);
         }
         else if (!has(y.attn_post_norm))
             r = mvq(d, y.wo, d->o, HQD, S, d->h, E, QML_TENSOR_MV_ADD, nullptr, &y.bo);
@@ -4113,6 +4182,18 @@ qml_tensor_status_t ffn_dense_step(step_t & c, uint32_t l)
     [[maybe_unused]] const void * lg_bf = c.lg_bf;
     [[maybe_unused]] const bool fold = c.fold, shx = c.shx, fmix = c.fmix;
     [[maybe_unused]] bool & shb = *c.shb;
+            if (!ffn_in_o && e8_step_ok(m, y))
+            {
+                // SubFP4 weights: gate and up on the normed h, down from their sums, its post norm and the add to h
+                qml_tensor_e8fp4_step_t p{}, q{};
+                p.w = y.w_gate.data, p.w2 = y.w_up.data, p.n_out = y.w_gate.ne1, p.K = E, p.nb1 = y.w_gate.nb1, p.x = d->h, p.x_rs = E;
+                p.eps = q.eps = m.eps, p.norm_w = QML_PTR_CAST(const float *, y.ffn_norm.data);
+                p.ms_w = y.wo.data, p.ms_K = y.wo.ne0;                   // (attn_std_step's post norm wrote h)
+                q.w = y.w_down.data, q.n_out = E, q.K = y.w_down.ne0, q.nb1 = y.w_down.nb1, q.glu_w = p.w, q.glu_w2 = p.w2, q.glu_K = E;
+                q.h = d->h, q.h_rs = E, q.post_w = QML_PTR_CAST(const float *, y.ffn_post_norm.data);
+                e8_push(d, p, S), e8_push(d, q, S);
+                return QML_TENSOR_OK;
+            }
             // dense FFN (dense_ffn): h += down, or h += norm(down) with a post norm (Gemma 3 / 4); after the FFN norm's launch
             // (ffn_in_o) the post norm, the add and the output scale are left to the next layer's attention norm (post_y) when
             // nothing reads h before it
@@ -5036,9 +5117,17 @@ qml_tensor_status_t record(qml_runner * d, uint32_t S, uint32_t rows, const std:
             return d->rec_line = __LINE__, r;
         return QML_TENSOR_OK;
     };
+    d->e8_wait.clear();
     for (uint32_t l = m.layer_first; l < end_of(m); l++)
+    {
+        // SubFP4 products wait for the next layer's (attn_std_step): not when something else reads h between
+        if (!d->e8_wait.empty() && (d->tap_out || !e8_step_ok(m, d->layers[l])) && (r = e8_flush(d)) != QML_TENSOR_OK)
+            return d->rec_line = __LINE__, r;
         if ((r = layer_at(l)) != QML_TENSOR_OK)
             return r;
+    }
+    if ((r = e8_flush(d)) != QML_TENSOR_OK)
+        return d->rec_line = __LINE__, r;
     if (post_y && (r = post_flush(nullptr, nullptr)) != QML_TENSOR_OK)
         return d->rec_line = __LINE__, r;
     if (end_of(m) < m.n_layer)                                  // a GPU before the last: h whole for the next one
@@ -5711,7 +5800,11 @@ qml_status_t qml_runner_create(const qml_runner_model_t * m, uint32_t max_seqs, 
     // boundaries, 29.5 us 1.5 KB past them)
     {
         // the buffers in this order (sz below has the size of each)
-        void * part[44] = {};
+        void * part[45] = {};
+        // SubFP4 weights: the products' work memory, in 16s of rows
+        for (const qml_runner_layer_t & y : d->layers)
+            if (S > 1 && e8_step_ok(*m, y))
+                d->e8_work_rs = 24 * ((std::max({ y.w_gate.ne1, y.wq.ne1, y.wo.ne0, m->n_embd }) + 127) / 128 * 128);
         const uint32_t MG = mla_groups_of(*m), MHG = MG > 1 ? m->HQ / MG : 0;   // latent attention head groups (mla_gq / mla_go)
         size_t msz[8];                                          // multi-stream residual and decay per key channel (mb)
         mhc_sizes(*m, S, msz);
@@ -5726,7 +5819,8 @@ qml_status_t qml_runner_create(const qml_runner_model_t * m, uint32_t max_seqs, 
                               QML_CAST(size_t, S) * m->n_embd_per_layer * 4, NP ? QML_CAST(size_t, 8) : 0, d->g4m ? QML_CAST(size_t, S) * E * 4 : 0,
                               d->g4m ? QML_CAST(size_t, S) * E * 4 : 0, d->g4m ? QML_CAST(size_t, S) * m->n_expert * 4 : 0,
                               QML_CAST(size_t, S) * MHG * HQD / (MHG ? m->HQ : 1) * 2, QML_CAST(size_t, S) * MHG * m->mla_lat * 4,
-                              msz[0] * 4, msz[1] * 4, msz[2] * 4, msz[3] * 4, msz[4] * 4, msz[5] * 4, msz[6] * 4, msz[7] * 4 };
+                              msz[0] * 4, msz[1] * 4, msz[2] * 4, msz[3] * 4, msz[4] * 4, msz[5] * 4, msz[6] * 4, msz[7] * 4,
+                              QML_CAST(size_t, (S + 15) / 16 * 16) * d->e8_work_rs };
         constexpr size_t AL = 4096;
         size_t total = 0;
         for (size_t sb : sz)
@@ -5750,9 +5844,10 @@ qml_status_t qml_runner_create(const qml_runner_model_t * m, uint32_t max_seqs, 
             put(d->sh_s, 25), put(d->act2, 26), put(d->ple_x, 27), put(d->ple_e, 28), put(d->ple_g, 29), put(d->ple_c, 30),
             put(d->g4_x, 31), put(d->g4_y, 32), put(d->g4_lg, 33), put(d->mla_gq, 34), put(d->mla_go, 35);
             put(d->mb.x, 36), put(d->mb.coef, 37), put(d->mb.a, 38), put(d->mb.dec, 39), put(d->mb.gch, 40), put(d->mb.vs, 41);
-            put(d->mb.ws, 42), put(d->mb.ple, 43);
+            put(d->mb.ws, 42), put(d->mb.ple, 43), put(d->e8_work, 44);
         }
     }
+    ok = ok && (!d->e8_work || cudaMemset(d->e8_work, 0, QML_CAST(size_t, (S + 15) / 16 * 16) * d->e8_work_rs) == cudaSuccess);
     ok = ok && (!d->moe_ws_bytes || cudaMemset(d->moe_ws, 0, d->moe_ws_bytes) == cudaSuccess);
     if (ok && m->wide_n)
         ok = wide_alloc(d, S, d->wd);                           // Mistral 5: the decode step's wide block rows

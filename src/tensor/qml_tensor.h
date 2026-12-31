@@ -840,8 +840,13 @@ enum
 //------------------------------------------------------------
 enum
 {
-    QML_TENSOR_T_MXFP8 = 210     // OCP MX FP8, a row of K values (K multiple of 32): the K / 32 E8M0 scales (zero bytes up to a multiple of
+    QML_TENSOR_T_MXFP8 = 210,    // OCP MX FP8, a row of K values (K multiple of 32): the K / 32 E8M0 scales (zero bytes up to a multiple of
                                  // 16), then the K E4M3 (fn) values; value i = e4m3[i] x 2^(scale[i / 32] - 127); rows 16-byte aligned
+    QML_TENSOR_T_NVFP4_LR = 212,  // NVFP4 values, an fp32 scale per row, plus a rank-64 bf16 product: qml_tensor_matvec with fp32 rows
+                                 // (op STORE; layout: qml_tensor_e8fp4.h)
+    QML_TENSOR_T_E8FP4 = 211     // SubFP4: 16-bit E8 lattice codes of 8 values, 2-bit scales per 16, a scale per row, the input rotated by
+                                 // signs and a Hadamard transform per 128 (tensor/qml_tensor_e8fp4.h); the whole matrix is one block layout
+                                 // (rows are not addressable at nb1): qml_tensor_matvec and qml_tensor_dequant_bf16 of all rows
 };
 
 //------------------------------------------------------------
@@ -1484,6 +1489,41 @@ QML_API qml_tensor_status_t qml_tensor_quant_rows(const qml_tensor_quant_t * p, 
 // out: QML_TENSOR_OK, QML_TENSOR_E_ARG (refused before any launch, nothing written), QML_TENSOR_E_CUDA
 //------------------------------------------------------------
 QML_API qml_tensor_status_t qml_tensor_matvec(const qml_tensor_mv_t * p, cudaStream_t st);
+
+//------------------------------------------------------------
+//Type : qml_tensor_e8fp4_step_t — a product of a decode step's input rows with QML_TENSOR_T_E8FP4 weights and what follows it
+//------------------------------------------------------------
+typedef struct
+{
+    const void *  w, * w2;               // weights [n_out][K] of the same input signs (w2 NULL: one)
+    uint32_t      n_out, K;
+    uint64_t      nb1;
+    const float * x;                     // [K], RMS-normed with norm_w when given; NULL: silu(glu_w's results) x glu_w2's, left in
+    const float * norm_w;                // their sums by a call without out and h
+    const void *  ms_w;  uint32_t ms_K;  // the weight [K][ms_K] whose call wrote x last as its h (it left x's sums of squares), or NULL
+    const void *  glu_w, * glu_w2;       // [K][glu_K]
+    uint32_t      glu_K;
+    float         eps;
+    float *       out;                   // [n_out] w's results (with w2: not given, the sums stay for the next call's glu_w)
+    float *       h;                     // instead of out: h += the results RMS-normed with post_w
+    const float * post_w;
+    const void *  q8[2];                 // two Q8_0 weights [q8_rows][K] times the same normed x, results to q8_out
+    uint64_t      q8_nb1;
+    uint32_t      q8_rows;
+    float *       q8_out[2];
+    uint32_t      S;                     // input rows (0: 1), the same in all products of a call; row s of x, h, out / q8_out at s x its rs
+    uint32_t      x_rs, h_rs, out_rs;
+    void *        work;                  // S > 1: [S up to a multiple of 16][work_rs] bytes, 0 before the first call, kept between calls;
+    uint32_t      work_rs;               // work_rs: 24 x the largest n_out or K, that a multiple of 128. ms_w then says that the last
+} qml_tensor_e8fp4_step_t;               // call with an h left the sums of squares of these x
+
+//------------------------------------------------------------
+//Func : qml_tensor_e8fp4_step
+//products of a decode step one after another, in as few launches as they fit (a cooperative launch of one block a core)
+//  in: p [n]; st
+// out: QML_TENSOR_OK, QML_TENSOR_E_ARG (nothing launched), QML_TENSOR_E_CUDA
+//------------------------------------------------------------
+QML_API qml_tensor_status_t qml_tensor_e8fp4_step(const qml_tensor_e8fp4_step_t * p, uint32_t n, cudaStream_t st);
 
 //------------------------------------------------------------
 //Func : qml_tensor_matvec3

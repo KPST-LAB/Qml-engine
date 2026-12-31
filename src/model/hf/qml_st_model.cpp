@@ -7,6 +7,7 @@
 
 #include "model/hf/qml_st_model.h"
 #include "model/common/qml_mxfp4.h"
+#include "model/common/qml_e8fp4.h"
 #include "common/qml_env.h"
 #include "model/qml_model_load.h"
 #include "model/qml_tensor_map.h"
@@ -77,6 +78,16 @@ struct src_t
     // applied to every row), then every value x mul (the output matrix: output_multiplier, applied before the softcap)
     float              rms_eps = 0.0f;
     float              mul = 1.0f;
+    // SubFP4 (quant_method subfp4_muse_v5); shape: rows, logical cols; aux: the matrix's other tensors in the files
+    enum sub_t : uint8_t
+    {
+        SUB_NONE,
+        SUB_E8,                         // e8_codes; aux e8_scales_idx4, e8_alpha_row, e8_rht_signs: QML_TENSOR_T_E8FP4
+        SUB_Q8,                         // q8_weight I8; aux q8_scales F16 per 32 values: Q8_0 blocks
+        SUB_NVFP4_LR                    // nvfp4_q_packed; aux nvfp4_scales, nvfp4_alpha (F32 per row), nvfp4_lr_A x nvfp4_lr_B (BF16, rank 64)
+    };
+    sub_t              sub = SUB_NONE;
+    const uint8_t *    aux[4] = { nullptr, nullptr, nullptr, nullptr };
 };
 
 //------------------------------------------------------------
@@ -415,6 +426,7 @@ size_t dtype_size(qml_dtype_t d)
     case QML_DTYPE_Q5_K: case QML_DTYPE_Q6_K: case QML_DTYPE_IQ4_NL: case QML_DTYPE_MXFP4: case QML_DTYPE_IQ2_XXS:
     case QML_DTYPE_IQ2_XS: case QML_DTYPE_IQ3_XXS: case QML_DTYPE_IQ1_S: case QML_DTYPE_IQ3_S: case QML_DTYPE_IQ2_S:
     case QML_DTYPE_IQ4_XS: case QML_DTYPE_IQ1_M: case QML_DTYPE_TQ1_0: case QML_DTYPE_TQ2_0: case QML_DTYPE_MXFP8: case QML_DTYPE_NVFP4:
+    case QML_DTYPE_E8FP4: case QML_DTYPE_NVFP4_LR:
     default: return 0;
     }
 }
@@ -435,6 +447,10 @@ uint64_t row_bytes(qml_dtype_t d, int64_t cols)
         return QML_CAST(uint64_t, cols / 32) * 17;
     if (d == QML_DTYPE_NVFP4)
         return QML_CAST(uint64_t, cols / 32) * 18;
+    if (d == QML_DTYPE_E8FP4)
+        return QML_CAST(uint64_t, cols / 4 + cols / 64 + 16);
+    if (d == QML_DTYPE_NVFP4_LR)
+        return QML_CAST(uint64_t, cols / 2 + cols / 16 + 140);
     return QML_CAST(uint64_t, cols) * dtype_size(d);
 }
 
@@ -673,6 +689,54 @@ qml_status_t read_nvfp4(priv_t * p, const src_t & s, uint8_t * dst)
 }
 
 //------------------------------------------------------------
+//Func : read_sub
+//a SubFP4 matrix (src_t.sub) into the target: E8 codes packed for the kernels (the rows of the parts one after another), Q8_0
+//blocks, or the output matrix's NVFP4 and low-rank part packed (times mul)
+//  in: p — loader; s — source, or its parts; d — target descriptor; dst (out)
+// out: QML_OK
+//------------------------------------------------------------
+qml_status_t read_sub(priv_t * p, const src_t & s, const qml_tensor_desc_t & d, uint8_t * dst)
+{
+    const uint64_t n = QML_CAST(uint64_t, d.ne[1]);
+    const uint32_t k = QML_CAST(uint32_t, d.ne[0]);
+    const src_t & s0 = s.parts.empty() ? s : s.parts[0];
+    const size_t np = s.parts.empty() ? 1 : s.parts.size();
+    if (s0.sub == src_t::SUB_E8)
+    {
+        memset(dst, 0, d.n_bytes);
+        uint64_t r = 0;
+        for (size_t j = 0; j < np; j++)
+        {
+            const src_t & x = s.parts.empty() ? s : s.parts[j];
+            const uint16_t * c = QML_PTR_CAST(const uint16_t *, QML_PTR_CAST(const uint8_t *, p->shard_map[x.shard]) + x.offset);
+            for (int64_t i = 0; i < x.shape[0]; i++, r++)
+            {
+                const uint64_t from = QML_CAST(uint64_t, x.perm_rows.empty() ? i : x.perm_rows[QML_CAST(size_t, i)]);
+                float a;
+                memcpy(&a, x.aux[1] + from * 4, 4);
+                qml_e8fp4_pack(c + from * (k / 8), QML_PTR_CAST(const uint16_t *, x.aux[0]) + from * (k / 128), a, QML_PTR_CAST(const int8_t *, x.aux[2]), r, n, k, dst);
+            }
+        }
+        return QML_OK;
+    }
+    const uint8_t * w = QML_PTR_CAST(const uint8_t *, p->shard_map[s.shard]) + s.offset;
+    if (s.sub == src_t::SUB_Q8)
+    {
+        for (uint64_t b = 0; b < n * (k / 32); b++)
+            memcpy(dst + b * 34, s.aux[0] + b * 2, 2), memcpy(dst + b * 34 + 2, w + b * 32, 32);
+        return QML_OK;
+    }
+    memset(dst, 0, d.n_bytes);
+    for (uint64_t r = 0; r < n; r++)
+    {
+        float a;
+        memcpy(&a, s.aux[1] + r * 4, 4);
+        qml_nvfp4_lr_pack(w + r * (k / 2), s.aux[0] + r * (k / 16), a, s.aux[2] + r * 128, s.aux[3], s.mul, r, n, k, dst);
+    }
+    return QML_OK;
+}
+
+//------------------------------------------------------------
 //Func : read_rows
 //one source tensor converted (permute, FP8 scale, Gemma +1, dtype) into the target rows
 //  in: p — loader; s — source; d — target descriptor (dtype, role, xform); dst (out)
@@ -816,6 +880,8 @@ qml_status_t st_read_tensor(qml_model_base_t * m, uint32_t idx, void * dst, uint
     }
     if (s.mxfp4)
         return read_mxfp4(p, s, QML_PTR_CAST(uint8_t *, dst));
+    if (s.sub || (!s.parts.empty() && s.parts[0].sub))
+        return read_sub(p, s, d, QML_PTR_CAST(uint8_t *, dst));
     if (s.parts.empty())
         return read_rows(p, s, d, QML_PTR_CAST(uint8_t *, dst));
     uint8_t * at = QML_PTR_CAST(uint8_t *, dst);
@@ -1889,6 +1955,12 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
         nvfp4 = nvfp4 || h.find(".weight_scale_2\"") != std::string::npos;
     if (nvfp4)
         qml_sha256_update(hs, "nvfp4 blocks kept", 17);
+    // SubFP4 matrices kept as QML_TENSOR_T_E8FP4: only checkpoints with e8_codes, so other models keep their images
+    bool e8fp4 = false;
+    for (const std::string & h : headers)
+        e8fp4 = e8fp4 || h.find(".e8_codes\"") != std::string::npos;
+    if (e8fp4)
+        qml_sha256_update(hs, "e8fp4 matrices kept, nvfp4lr", 28);
     uint8_t fp[32];
     qml_sha256_final(hs, fp);
     char hex[17];
@@ -2018,6 +2090,37 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
         p->shard_size.push_back(sizes[i]);
         if (!p->shard_map.back())
             return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_IO), "%s: mmap", shards[i].c_str()));
+    }
+    // SubFP4: the data and bytes of any tensor of the files by name (a matrix's parts may sit in several shards)
+    const auto sub_data = [&](const std::string & key, uint64_t bytes) -> const uint8_t * {
+        for (size_t i = 0; i < hjs.size(); i++)
+        {
+            const qml_json_t * t = hjs[i].get(key.c_str());
+            const qml_json_t * off = t ? t->get("data_offsets") : nullptr;
+            if (off && off->arr.size() == 2 && QML_CAST(uint64_t, off->arr[1].num) - QML_CAST(uint64_t, off->arr[0].num) == bytes)
+                return QML_PTR_CAST(const uint8_t *, p->shard_map[i]) + 8 + headers[i].size() + QML_CAST(uint64_t, off->arr[0].num);
+        }
+        return nullptr;
+    };
+    // the src_t of a SubFP4 matrix from its first tensor's shape (codes, int8 values or packed nibbles); false: parts missing
+    const auto sub_src = [&](src_t & y, src_t::sub_t kind, const std::string & key) {
+        const uint64_t n = QML_CAST(uint64_t, y.shape[0]), k = QML_CAST(uint64_t, y.shape[1]) * (kind == src_t::SUB_E8 ? 8 : kind == src_t::SUB_Q8 ? 1 : 2);
+        const std::string b = key.substr(0, key.rfind('.') + 1);
+        y.shape[1] = QML_CAST(int64_t, k), y.sub = kind;
+        y.dtype = kind == src_t::SUB_E8 ? QML_DTYPE_E8FP4 : kind == src_t::SUB_Q8 ? QML_DTYPE_Q8_0 : QML_DTYPE_NVFP4_LR;
+        if (kind == src_t::SUB_E8)
+        {
+            y.aux[0] = sub_data(b + "e8_scales_idx4", n * (k / 64)), y.aux[1] = sub_data(b + "e8_alpha_row", n * 4), y.aux[2] = sub_data(b + "e8_rht_signs", k);
+            return n % 32 == 0 && k % 128 == 0 && (k / 8 + 63) / 64 * 64 + n / 4 + 64 <= 4 * n && y.aux[0] && y.aux[1] && y.aux[2];
+        }
+        if (kind == src_t::SUB_Q8)
+            return k % 32 == 0 && (y.aux[0] = sub_data(b + "q8_scales", n * (k / 16))) != nullptr;
+        y.aux[0] = sub_data(b + "nvfp4_scales", n * (k / 16)), y.aux[1] = sub_data(b + "nvfp4_alpha", n * 4);
+        y.aux[2] = sub_data(b + "nvfp4_lr_A", n * 128), y.aux[3] = sub_data(b + "nvfp4_lr_B", 128 * k);
+        return n % 32 == 0 && k % 256 == 0 && 128 * k + 272 + k / 32 + k <= 8 * n && y.aux[0] && y.aux[1] && y.aux[2] && y.aux[3];
+    };
+    for (size_t i = 0; i < shards.size(); i++)
+    {
         const qml_json_t & hj = hjs[i];
         const uint64_t data0 = 8 + headers[i].size();
         for (const auto & kv : hj.obj)
@@ -2032,6 +2135,16 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                 name = "model." + name.substr(21);
             else if (name.compare(0, 15, "language_model.") == 0)
                 name = name.substr(15);
+            // SubFP4: a matrix's first tensor stands for "<matrix>.weight"
+            src_t::sub_t sub = src_t::SUB_NONE;
+            if (e8fp4)
+                for (const auto & e : { std::make_pair(".e8_codes", src_t::SUB_E8), std::make_pair(".q8_weight", src_t::SUB_Q8),
+                                        std::make_pair(".nvfp4_q_packed", src_t::SUB_NVFP4_LR) })
+                {
+                    const size_t en = strlen(e.first);
+                    if (name.size() > en && !name.compare(name.size() - en, en, e.first))
+                        sub = e.second, name = name.substr(0, name.size() - en) + ".weight";
+                }
             // Amazon Ergo (spec transform ergo): its own names without "model." (layers.N.*, tok_embeddings, norm, output)
             const bool ergo = qml_spec_has_xform(s->base.spec, "ergo") != 0;
             if (ergo)
@@ -2529,13 +2642,15 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                     src_t y;
                     y.shard = QML_CAST(uint16_t, i);
                     y.dtype = dt ? qml_st_dtype_from_str(dt->str.c_str()) : QML_DTYPE_UNKNOWN;
-                    if (!y.dtype || !sh || sh->arr.size() != 2 || !off || off->arr.size() != 2)
+                    if ((!y.dtype && !sub) || !sh || sh->arr.size() != 2 || !off || off->arr.size() != 2)
                         return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "%s: dtype / shape", kv.first.c_str()));
                     y.n_dims = 2;
                     y.shape[0] = QML_CAST(int64_t, sh->arr[0].num);
                     y.shape[1] = QML_CAST(int64_t, sh->arr[1].num);
                     y.offset = data0 + QML_CAST(uint64_t, off->arr[0].num);
                     y.bytes = QML_CAST(uint64_t, off->arr[1].num) - QML_CAST(uint64_t, off->arr[0].num);
+                    if (sub && !sub_src(y, sub, kv.first))
+                        return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "%s: a part of the matrix is missing", kv.first.c_str()));
                     std::vector<src_t> & qg = muse_qg[ln];
                     qg.resize(2);
                     qg[!strcmp(which, "q") ? 0 : 1] = y;
@@ -2602,13 +2717,15 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
             src_t x;
             x.shard = QML_CAST(uint16_t, i);
             x.dtype = dt ? qml_st_dtype_from_str(dt->str.c_str()) : QML_DTYPE_UNKNOWN;
-            if (!x.dtype || !sh || !off || off->arr.size() != 2 || sh->arr.size() > QML_MAX_DIMS || (sh->arr.empty() && !raon))
+            if ((!x.dtype && !(sub && sh && sh->arr.size() == 2)) || !sh || !off || off->arr.size() != 2 || sh->arr.size() > QML_MAX_DIMS || (sh->arr.empty() && !raon))
                 return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "%s: dtype / shape", kv.first.c_str()));
             x.n_dims = QML_CAST(uint8_t, sh->arr.size());
             for (size_t k = 0; k < sh->arr.size(); k++)
                 x.shape[k] = QML_CAST(int64_t, sh->arr[k].num);
             if (!x.n_dims)
                 x.n_dims = 1, x.shape[0] = 1;                      // a scalar (Raon-mHC scales): one value
+            if (sub && !sub_src(x, sub, kv.first))
+                return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_FORMAT), "%s: a part of the matrix is missing", kv.first.c_str()));
             if ((raon || m5) && role == QML_ROLE_SSM_A)
                 x.neg_exp = true;                                  // A_log kept as the role defines it: -exp(A_log)
             if (role == QML_ROLE_TOKEN_EMBD && x.n_dims == 2 && x.shape[0] > QML_CAST(int64_t, s->base.hparams.n_vocab))
@@ -2751,7 +2868,7 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
             // MXFP8 rows of other matrices as Q8_0 (the same 32-value blocks; no matvec reads MXFP8)
             // NVFP4 experts kept as QML_TENSOR_T_NVFP4 blocks (whatever the wanted type); FP8 with one tensor scale as F16: the
             // n-gram tables' e4m3 x scale values are exact in F16 when the scale has at most 8 significant bits (checked at load)
-            qml_dtype_t td = x.nvfp4 ? QML_DTYPE_NVFP4 : x.tensor_scale ? QML_DTYPE_F16 : f32 ? QML_DTYPE_F32 : want != QML_DTYPE_UNKNOWN ? want
+            qml_dtype_t td = x.sub ? x.dtype : x.nvfp4 ? QML_DTYPE_NVFP4 : x.tensor_scale ? QML_DTYPE_F16 : f32 ? QML_DTYPE_F32 : want != QML_DTYPE_UNKNOWN ? want
                            : x.dtype == QML_DTYPE_F8_E4M3 ? (!x.scale_block ? QML_DTYPE_BF16 : expert >= 0 ? QML_DTYPE_MXFP8 : QML_DTYPE_Q8_0)
                            : x.dtype;
             if (td == QML_DTYPE_Q8_0 && (x.shape[x.n_dims - 1] % 32 || (m5 && (role == QML_ROLE_IDX_Q_B || role == QML_ROLE_IDX_K || role == QML_ROLE_IDX_WEIGHTS))))
@@ -2834,7 +2951,11 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
                                           QML_CAST(long long, HQ * D)));
             const int64_t cols = it->second[0].shape[1];
             const qml_dtype_t sd = it->second[0].dtype;
-            const qml_dtype_t td = want != QML_DTYPE_UNKNOWN && !(want == QML_DTYPE_Q8_0 && cols % 32) ? want : sd;
+            const bool e8 = it->second[0].sub == src_t::SUB_E8;
+            // the matvec signs and rotates the input once for both matrices (and for the FFN's gate and up, checked below)
+            if (e8 && (it->second[1].sub != src_t::SUB_E8 || memcmp(it->second[0].aux[2], it->second[1].aux[2], QML_CAST(size_t, cols))))
+                return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "layer %u: q_proj and gate_proj of other input signs", l));
+            const qml_dtype_t td = !e8 && want != QML_DTYPE_UNKNOWN && !(want == QML_DTYPE_Q8_0 && cols % 32) ? want : sd;
             qml_tensor_desc_t d;
             memset(&d, 0, sizeof d);
             d.n_dims = 2;
@@ -2866,6 +2987,12 @@ qml_status_t qml_st_open(const char * path, const qml_model_params_t * params, q
             m5_gen(QML_ROLE_ATTN_K_NORM, QML_CAST(int, l), D, 1, std::vector<float>(QML_CAST(size_t, D), 1.0f));
         }
     }
+    if (e8fp4)
+        for (size_t a = 0; a < descs.size(); a++)
+            for (size_t b = 0; b < descs.size() && descs[a].role == QML_ROLE_FFN_GATE && p->src[a].sub == src_t::SUB_E8; b++)
+                if (descs[b].role == QML_ROLE_FFN_UP && descs[b].layer == descs[a].layer &&
+                    (p->src[b].sub != src_t::SUB_E8 || memcmp(p->src[a].aux[2], p->src[b].aux[2], QML_CAST(size_t, descs[a].ne[0]))))
+                    return fail(qml_error_set(QML_ERR_MAKE(QML_MOD_MODEL, QML_E_UNSUPPORTED), "layer %d: the FFN's gate and up of other input signs", descs[a].layer));
     if (m5)
     {
         if (m5_final.size() != m5_streams || m5_blocks.size() != s->base.hparams.n_layer)

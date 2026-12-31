@@ -2268,6 +2268,8 @@ bool runner_open(qml_exec * x, char * reason, size_t reason_len)
         // the GGUF type number (QML_TENSOR_T_*); MXFP8 and the engine's NVFP4 blocks have none: QML_TENSOR_T_MXFP8, QML_TENSOR_T_NVFP4
         const int gt = d.dtype == QML_DTYPE_MXFP8   ? QML_TENSOR_T_MXFP8
                        : d.dtype == QML_DTYPE_NVFP4 ? QML_TENSOR_T_NVFP4
+                       : d.dtype == QML_DTYPE_E8FP4 ? QML_TENSOR_T_E8FP4
+                       : d.dtype == QML_DTYPE_NVFP4_LR ? QML_TENSOR_T_NVFP4_LR
                                                     : qml_gguf_dtype_to_ggml(QML_CAST(qml_dtype_t, d.dtype));
         uint64_t ne[4] = { 1, 1, 1, 1 };
         for (int k = 0; k < d.n_dims && k < 4; k++)

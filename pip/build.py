@@ -47,7 +47,7 @@ def licenses(kind):
         return next(p for p in (os.path.join(ROOT, *q.split("/")) for q in paths) if os.path.isfile(p))
     out = {"LICENSE": pick("release/overlay/LICENSE", "LICENSE"), "NOTICE": pick("release/overlay/NOTICE", "NOTICE"),
            "LICENSE-COMMERCIAL.md": pick("release/overlay/LICENSE-COMMERCIAL.md", "LICENSE-COMMERCIAL.md")}
-    third = {"base": ("OpenSSL", "LMDB", "libevent", "SQLite", "OpenH264-Cisco"), "part": ("cudnn-frontend", "nvenc-header", "stb_image")}[kind]
+    third = {"base": ("OpenSSL", "LMDB", "libevent", "SQLite", "OpenH264-Cisco"), "part": ("cudnn-frontend", "nvenc-header", "stb_image", "SubFP4")}[kind]
     out.update({"third_party/%s.txt" % n: pick("pip/licenses/%s.txt" % n) for n in third})
     if kind == "part":
         out.update({"third_party/minja.txt": pick("src/third_party/minja/LICENSE"),

@@ -181,6 +181,10 @@ typedef enum
     QML_DTYPE_NVFP4   = 63,   // NVIDIA NVFP4 (ModelOpt): E2M1 values, one E4M3 scale per 16 values, a float global scale per matrix
                               // (the model's ffn_gscale_exps); kept as QML_TENSOR_T_NVFP4 blocks (32 values in 18 bytes); the GGUF
                               // NVFP4 blocks (64 values in 36 bytes) are another order of the same bytes and not read yet
+    QML_DTYPE_NVFP4_LR = 65,   // NVFP4 values, an fp32 scale per row, plus a rank-64 bf16 product (SubFP4 checkpoints' output matrix);
+                              // one block layout per matrix (QML_TENSOR_T_NVFP4_LR); no GGUF type
+    QML_DTYPE_E8FP4   = 64    // SubFP4: 16-bit E8 lattice codes of 8 values, 2-bit scales per 16, an fp32 scale per row; one block layout
+                              // per matrix (QML_TENSOR_T_E8FP4); no GGUF type
 } qml_dtype_t;
 
 //------------------------------------------------------------

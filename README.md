@@ -14,6 +14,7 @@ multi-tenant workloads** — LLM, VLM, VLA and generation models behind an OpenA
 
 | Date | Update |
 |---|---|
+| 2026-12-31 | **Muse Glimmer 1.5 30B SubFP4** (`ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4`, 2-bit E8 lattice codes) runs from its Hugging Face folder on the engine's own kernels: 10.4 GB of weights; one user RTX A6000 72 tok/s, H200 117 tok/s; 16 users 550 and 1,129 tok/s ([devices.md](docs/manual/devices.md)) (source build) |
 | 2026-12-31 | **Long-term memory test, our own run (in progress):** 451 questions about long records of earlier work, 359 right (79.6 %); finding the evidence takes 47 s a question on average, median 30 s (Qwen4-35B-A3B, B200). Not an official score ([memory.md](docs/manual/memory.md) section 9) |
 | 2026-12-31 | **NVIDIA A100, ten models:** Qwen3.5-35B-A3B, Qwen3-30B-A3B, gpt-oss-20b, Nemotron-Labs Cascade-3 30B-A3B, GLM-4.7-Flash, Gemma 4 26B and 31B, Muse Glimmer 1.5 30B and Llama 3.1 8B beside Qwen4-35B-A3B; more tokens with 8 users: Llama 3.1 8B 448 -> 738 tok/s, Qwen4 482 -> 520-540 tok/s ([devices.md](docs/manual/devices.md)) (source build) |
 | 2026-12-31 | **Jetson AGX Thor:** DeepSeek-V4.1-Flash with its experts on the SSD, and Qwen4-35B-A3B UD-Q4_K_XL at 60 tok/s (8 users 142-144 tok/s), in the speed table |
@@ -98,7 +99,8 @@ when a question needs it is the next step.
 
 **Model formats.** Models run in the format their publishers released (BF16, FP8, the MXFP4 experts of gpt-oss,
 DeepSeek-V4.1-Flash and Amazon Ergo); the engine never re-quantizes weights on its own. For small devices quantized
-files run too: GGUF Q8_0, Q6_K, Q5_K, Q4_K, Q4_0, Q3_K, IQ4_XS, IQ3_XXS, and the NVFP4 experts of NVIDIA ModelOpt checkpoints.
+files run too: GGUF Q8_0, Q6_K, Q5_K, Q4_K, Q4_0, Q3_K, IQ4_XS, IQ3_XXS, the NVFP4 experts of NVIDIA ModelOpt checkpoints,
+and SubFP4 folders (2-bit E8 lattice codes) of Muse Glimmer 1.5.
 
 ## 2. Design
 
@@ -130,13 +132,13 @@ One build per GPU generation (`QML_SM`). Hardware details and options per device
 | Device | `QML_SM` | GPU memory | Models tested |
 |---|---|---|---|
 | 2 x B200 | 100 | 180 GB each | Amazon Ergo 1.1T, Mistral 5 Flash Preview 422B, Qwen4-35B-A3B, DeepSeek-V4.1-Flash, Qwen3-30B-A3B, Llama 3.1 70B |
-| H200 (1 or 2) | 90 | 141 GB each | Qwen4-35B-A3B, DeepSeek-V4.1-Flash, Gemma 4 31B, Qwen3-VL-30B-A3B, gpt-oss-20b and 120b, Qwen3-30B-A3B, Qwen3.5-35B-A3B, GLM-4.7-Flash, Gemma 4 26B, Qwen3-32B, Llama-3.1-8B, Muse Glimmer 1.5 30B, Mistral 5 Nano Preview 95B; 2 GPUs: Amazon Ergo 1.1T, Mistral 5 Flash Preview 422B; generation models (section 4.3) |
+| H200 (1 or 2) | 90 | 141 GB each | Qwen4-35B-A3B, DeepSeek-V4.1-Flash, Gemma 4 31B, Qwen3-VL-30B-A3B, gpt-oss-20b and 120b, Qwen3-30B-A3B, Qwen3.5-35B-A3B, GLM-4.7-Flash, Gemma 4 26B, Qwen3-32B, Llama-3.1-8B, Muse Glimmer 1.5 30B (BF16, INT4, SubFP4), Mistral 5 Nano Preview 95B; 2 GPUs: Amazon Ergo 1.1T, Mistral 5 Flash Preview 422B; generation models (section 4.3) |
 | A100 PCIe 40 GB | 80 | 40 GB | Qwen4-35B-A3B, Qwen3.5-35B-A3B, Qwen3-30B-A3B, gpt-oss-20b, Nemotron-Labs Cascade-3 30B-A3B, GLM-4.7-Flash, Gemma 4 26B and 31B, Muse Glimmer 1.5 30B, Llama 3.1 8B, Llama 3.2 3B, Qwen3.5 0.8B (source build) |
-| RTX A6000 | 86 | 48 GB | Qwen4-35B-A3B, Mistral 5 Nano Preview 95B; MiniMax-H3, Wan2.2 T2V-A14B |
+| RTX A6000 | 86 | 48 GB | Qwen4-35B-A3B, Mistral 5 Nano Preview 95B, Muse Glimmer 1.5 30B SubFP4 and INT4; MiniMax-H3, Wan2.2 T2V-A14B |
 | RTX 4090 | 89 | 24 GB | Qwen4-35B-A3B, Mistral 5 Nano Preview 95B, Muse Glimmer 1.5 30B (Meta INT4 GGUF), Nemotron-Labs Cascade-3 30B-A3B, Qwen3.5-35B-A3B, Gemma 4 E2B, GLM-4.7-Flash, gpt-oss-20b, Llama, Mistral and smaller Qwen models |
 | RTX 4070 Laptop | 89 | 8 GB | Qwen4-35B-A3B, Qwen3-30B-A3B, Nemotron-Labs Cascade-3 30B-A3B |
 | Jetson AGX Orin 32 GB | 87 | 32 GB shared | Qwen4-35B-A3B |
-| Jetson AGX Thor | 110 | 128 GB shared | Qwen4-35B-A3B Q8_0 and UD-Q4_K_XL, DeepSeek-V4.1-Flash, Mistral 5 Nano Preview 95B, Nemotron-Labs Cascade-3 30B-A3B |
+| Jetson AGX Thor | 110 | 128 GB shared | Qwen4-35B-A3B Q8_0 and UD-Q4_K_XL, DeepSeek-V4.1-Flash, Mistral 5 Nano Preview 95B, Nemotron-Labs Cascade-3 30B-A3B, Muse Glimmer 1.5 30B SubFP4 |
 | RTX 3080 | 86 | 10 GB | Qwen4-35B-A3B Q8_0, UD-Q4_K_XL and UD-Q2_K_XL, Qwen3-30B-A3B Q4_K_M, Nemotron-Labs Cascade-3 30B-A3B, Muse Glimmer 1.5 30B IQ2_XXS (16 GB host: the experts that fit neither the GPU nor the host are read from the model file) |
 
 In progress: V100, TITAN Xp. Inputs: text, images and video into the same session.
@@ -163,6 +165,7 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | H200 | Gemma 4 31B BF16 | 16.91 ms (59.1 tok/s) | | | 2026-12-15 |
 | H200 | Muse Glimmer 1.5 30B, Meta INT4 GGUF, DFlash-2 drafter (`--draft-model`, `--mtp-tokens 15`) | 4.26 ms (235 tok/s), mean of 4 prompts, the same tokens as without the drafter (9.72 ms) | 2: 424 tok/s; 4: 418 tok/s; 8: 508 tok/s | | 2026-12-26 |
 | H200 | the same with the model's own sampling (temperature 1.0) and `--block-char-china auto --block-char-other auto` | 6.8 ms (148 tok/s; by the question 104-226), chat questions; 10.6 ms (94 tok/s) without the drafter; the same answers | 2: 221 tok/s; 4: 298 tok/s; 8: 547 tok/s | | 2026-12-29 |
+| H200 | Muse Glimmer 1.5 30B SubFP4 (2-bit E8 codes, HF folder) | 8.58 ms (117 tok/s) | 4: 360 tok/s; 8: 683 tok/s; 16: 1,129 tok/s | | 2026-12-31 |
 | H200 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 | 5.4 ms (185 tok/s) | | | 2026-12-28 |
 | H200 | gpt-oss-120b MXFP4, experts in host memory (`--expert-host on`) | 7.0 ms (144 tok/s) | | | 2026-12-11 |
 | A100 PCIe 40 GB | Qwen4-35B-A3B Q8_0, `--ple-host on` | 7.17-7.25 ms (138-139 tok/s); 5.37-5.60 ms (179-186 tok/s) with `--mtp-tokens 1`, the same answers | 8: 520-540 tok/s; 4 with `--mtp-tokens 1`: 406 tok/s | | 2026-12-30 |
@@ -180,6 +183,7 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | RTX A6000 | Qwen4-35B-A3B Q8_0 | 8.41 ms (119 tok/s) | 8: 313-316 tok/s | | 2026-12-16 |
 | RTX A6000 | Qwen4-35B-A3B Q8_0 with its DFlash-2 drafter (`--mtp-tokens 7`), code | 5.0-5.3 ms (187-200 tok/s); 8.3 ms (120 tok/s) without the drafter; the same answers | | | 2026-12-29 |
 | RTX A6000 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 (53 GB on 48 GB, `--expert-host lend`) | 11.1 ms (90 tok/s) | | | 2026-12-28 |
+| RTX A6000 | Muse Glimmer 1.5 30B SubFP4 (2-bit E8 codes, HF folder) | 13.9 ms (72 tok/s); Meta INT4 GGUF 28.0 ms | 4: 219 tok/s; 8: 372 tok/s; 16: 550 tok/s | | 2026-12-31 |
 | RTX 4090 | Qwen4-35B-A3B Q8_0 (38 GB on 24 GB) | 9.00 ms (111 tok/s) | 8: 140.6 tok/s | | 2026-12-16 |
 | RTX 4090 | Qwen4-35B-A3B UD-IQ4_XS, the whole model on the GPU (`--expert-host off`) | 5.4 ms (185 tok/s); 3.7 ms (272 tok/s) with `--mtp-tokens 1` | | | 2026-12-26 |
 | RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF (the same text as llama.cpp, 18.24 ms) | 17.84 ms (56 tok/s) | | | 2026-12-21 |
@@ -196,6 +200,7 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | Jetson AGX Thor | Qwen4-35B-A3B UD-Q4_K_XL | 16.6 ms (60 tok/s) | 8: 142-144 tok/s | | 2026-12-18 |
 | Jetson AGX Thor | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](docs/manual/convert.md)) | 14.4-14.6 ms (69 tok/s) | 8: 122-129 tok/s | | 2026-12-22 |
 | Jetson AGX Thor | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 | 33.1 ms (30 tok/s) | | | 2026-12-28 |
+| Jetson AGX Thor | Muse Glimmer 1.5 30B SubFP4 (2-bit E8 codes, HF folder) | 51.9 ms (19 tok/s) | 4: 52 tok/s; 8: 99 tok/s; 16: 168 tok/s | | 2026-12-31 |
 | Jetson AGX Thor | DeepSeek-V4.1-Flash (GPU cache of the shared memory, experts on the NVMe SSD) | 120.6 ms English, 110-112 ms Korean (8-9 tok/s); 63-64 ms and 90-91 ms (11-16 tok/s) with an experimental 3-bit expert store | | | 2026-12-23 |
 | RTX 3080 (16 GB host, SATA SSD) | Qwen4-35B-A3B UD-Q4_K_XL (experts read from the model file) | 60.8 ms English, 39.4 ms Korean (16-25 tok/s) | | | 2026-12-28 |
 | RTX 3080 (16 GB host, SATA SSD) | Qwen3-30B-A3B Q4_K_M (experts read from the model file) | 27.3 ms English, 19.7 ms Korean (37-51 tok/s) | | | 2026-12-28 |

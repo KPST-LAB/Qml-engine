@@ -24,6 +24,7 @@ its own GPU kernels.
 
 | Date | Update |
 |---|---|
+| 2026-12-31 | **Muse Glimmer 1.5 30B SubFP4** (`ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4`, 2-bit E8 lattice codes) runs from its Hugging Face folder on the engine's own kernels: 10.4 GB of weights; one user RTX A6000 72 tok/s, H200 117 tok/s; 16 users 550 and 1,129 tok/s ([devices.md](manual/devices.md)) (source build) |
 | 2026-12-31 | **Long-term memory test, our own run (in progress):** 451 questions about long records of earlier work, 359 right (79.6 %); finding the evidence takes 47 s a question on average, median 30 s (Qwen4-35B-A3B, B200). Not an official score ([memory.md](manual/memory.md) section 9) |
 | 2026-12-31 | **NVIDIA A100, ten models:** Qwen3.5-35B-A3B, Qwen3-30B-A3B, gpt-oss-20b, Nemotron-Labs Cascade-3 30B-A3B, GLM-4.7-Flash, Gemma 4 26B and 31B, Muse Glimmer 1.5 30B and Llama 3.1 8B beside Qwen4-35B-A3B; more tokens with 8 users: Llama 3.1 8B 448 -> 738 tok/s, Qwen4 482 -> 520-540 tok/s ([devices.md](manual/devices.md)) (source build) |
 | 2026-12-31 | **Jetson AGX Thor:** DeepSeek-V4.1-Flash with its experts on the SSD, and Qwen4-35B-A3B UD-Q4_K_XL at 60 tok/s (8 users 142-144 tok/s), in the speed table |
@@ -101,6 +102,7 @@ conditions of every row are in [devices.md](manual/devices.md) section 5.
 | H200 | Qwen4-35B-A3B Q8_0, `--draft-lookup on --mtp-tokens 1`, answers that repeat a file or letter of the conversation | 1.87-2.23 ms (450-535 tok/s); 4.71-4.86 ms without both options; the same answers. Other answers: 2.84-3.44 ms | 4 file edits: 509 tok/s | 2026-12-29 |
 | H200 | DeepSeek-V4.1-Flash (GPU, host memory, SSD) | 12.74 ms; 11.1 ms with CPU expert threads | | 2026-12-14 |
 | H200 | Muse Glimmer 1.5 30B, Meta INT4 GGUF; without and with the DFlash-2 drafter | 9.72 ms (103 tok/s); 4.26 ms (235 tok/s) | with the drafter, 4: 418 tok/s | 2026-12-26 |
+| H200 | Muse Glimmer 1.5 30B SubFP4 (2-bit E8 codes, HF folder) | 8.58 ms (117 tok/s) | 4: 360 tok/s; 8: 683 tok/s; 16: 1,129 tok/s | 2026-12-31 |
 | H200 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 | 5.4 ms (185 tok/s) | | 2026-12-28 |
 | H200 | gpt-oss-120b MXFP4, experts in host memory (`--expert-host on`) | 7.0 ms (144 tok/s) | | 2026-12-11 |
 | A100 PCIe 40 GB | Qwen4-35B-A3B Q8_0, `--ple-host on` | 7.17-7.25 ms (138-139 tok/s); 5.37-5.60 ms (179-186 tok/s) with `--mtp-tokens 1`, the same answers | 8: 520-540 tok/s; 4 with `--mtp-tokens 1`: 406 tok/s | 2026-12-30 |
@@ -118,6 +120,7 @@ conditions of every row are in [devices.md](manual/devices.md) section 5.
 | RTX A6000 | Qwen4-35B-A3B Q8_0 | 8.41 ms (119 tok/s) | 8: 313-316 tok/s | 2026-12-16 |
 | RTX A6000 | Qwen4-35B-A3B Q8_0 with its DFlash-2 drafter (`--mtp-tokens 7`), code | 5.0-5.3 ms (187-200 tok/s); 8.3 ms (120 tok/s) without the drafter; the same answers | | 2026-12-29 |
 | RTX A6000 | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 (53 GB on 48 GB, `--expert-host lend`) | 11.1 ms (90 tok/s) | | 2026-12-28 |
+| RTX A6000 | Muse Glimmer 1.5 30B SubFP4 (2-bit E8 codes, HF folder) | 13.9 ms (72 tok/s); Meta INT4 GGUF 28.0 ms | 4: 219 tok/s; 8: 372 tok/s; 16: 550 tok/s | 2026-12-31 |
 | RTX 4090 | Qwen4-35B-A3B Q8_0 (38 GB on 24 GB) | 9.00 ms (111 tok/s) | 8: 140.6 tok/s | 2026-12-16 |
 | RTX 4090 | Qwen4-35B-A3B UD-IQ4_XS, the whole model on the GPU (`--expert-host off`) | 5.4 ms (185 tok/s); 3.7 ms (272 tok/s) with `--mtp-tokens 1` | | 2026-12-26 |
 | RTX 4090 | Muse Glimmer 1.5 30B, Meta INT4 GGUF; with the DFlash-2 drafter | 17.84 ms (56 tok/s); 5.34 ms (187 tok/s) | with the drafter, 4: 323 tok/s | 2026-12-21; drafter 2026-12-26 |
@@ -137,6 +140,7 @@ conditions of every row are in [devices.md](manual/devices.md) section 5.
 | Jetson AGX Thor | Qwen4-35B-A3B UD-Q4_K_XL | 16.6 ms (60 tok/s) | 8: 142-144 tok/s | 2026-12-18 |
 | Jetson AGX Thor | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 | 14.4-14.6 ms (69 tok/s) | 8: 122-129 tok/s | 2026-12-22 |
 | Jetson AGX Thor | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 | 33.1 ms (30 tok/s) | | 2026-12-28 |
+| Jetson AGX Thor | Muse Glimmer 1.5 30B SubFP4 (2-bit E8 codes, HF folder) | 51.9 ms (19 tok/s) | 4: 52 tok/s; 8: 99 tok/s; 16: 168 tok/s | 2026-12-31 |
 | Jetson AGX Thor | DeepSeek-V4.1-Flash (GPU cache of the shared memory, experts on the NVMe SSD) | 120.6 ms English, 110-112 ms Korean (8-9 tok/s); 63-64 ms and 90-91 ms (11-16 tok/s) with an experimental 3-bit expert store | | 2026-12-23 |
 
 The full table, with more models and the vLLM numbers on the same devices, is in

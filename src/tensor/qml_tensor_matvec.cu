@@ -12,6 +12,7 @@
 
 #include "qml/qml_platform.h"
 #include "tensor/qml_tensor.h"
+#include "tensor/qml_tensor_e8fp4.h"
 #include "tensor/qml_tensor_launch.cuh"
 #include "tensor/qml_tensor_act.cuh"
 #include "tensor/qml_tensor_decode.cuh"
@@ -3159,6 +3160,10 @@ qml_tensor_status_t qml_tensor_matvec(const qml_tensor_mv_t * p, cudaStream_t st
         (p->out_type != QML_TENSOR_T_F32 && (p->out_type != QML_TENSOR_T_BF16 || p->op == QML_TENSOR_MV_ADD || p->xq || p->w_type != QML_TENSOR_T_BF16 ||
                                           !p->mma_min_s || p->S < p->mma_min_s)))
         return QML_TENSOR_E_ARG;
+    if (p->w_type == QML_TENSOR_T_E8FP4)
+        return e8fp4_matvec(p, st);
+    if (p->w_type == QML_TENSOR_T_NVFP4_LR)
+        return nvfp4_lr_matvec(p, st);
     if (p->op == QML_TENSOR_MV_RELU2)
     {
         // ReLU^2 on the one-row kernel only (matvec_xr_k's store) and on matvec_q8r_k; refused before any launch elsewhere

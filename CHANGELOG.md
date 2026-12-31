@@ -13,6 +13,12 @@
 
 - **NVIDIA A100, ten models measured**, and more rows for the Jetson AGX Thor, RTX A6000, RTX 4090, RTX 4070 Laptop and H200, with
   the options of every row: `docs/manual/devices.md` section 5.
+- **Muse Glimmer 1.5 30B SubFP4** (`ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4`: 16-bit E8 lattice codes of 8 values, about 2 bits a
+  value): `--model` takes the Hugging Face folder as released, 10.4 GB of weights, no new option. One user / 16 users: H200 8.6 ms a
+  token / 1,129 tokens/s, RTX A6000 13.9 ms / 550 (Meta's INT4 GGUF there 28.0 ms / 394), Jetson AGX Thor 51.9 ms / 168. Fewer
+  questions right than with INT4 (MMLU-Pro 158 against 174 of 200) and a later first token. Run on these three devices; on the
+  RTX 4070 Laptop and Jetson AGX Orin only its kernels were checked, not the model;
+  compiled but not run for the A100, RTX 4090 and B200.
 - **Server tool `qml__read_chat`:** a model reads the full text of a turn that `qml__search_chats` found in another chat of the same
   user. A request gets it only by its own name in `server_tools` (`docs/manual/memory.md`).
 - **`qml_serve --tool-rounds N`** (default 4, 1 to 64): how many times one request may call server tools and go on.

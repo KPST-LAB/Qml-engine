@@ -10,7 +10,7 @@
 add_library(qml_tensor_obj OBJECT qml_tensor_gdn.cu qml_tensor_conv.cu qml_tensor_mhc.cu qml_tensor_ple.cu qml_tensor_qkv_post.cu
             qml_tensor_qkv_gemm.cu qml_tensor_gemm.cpp qml_tensor_dequant.cu
             qml_tensor_moe.cu qml_tensor_moe_small.cu qml_tensor_dense.cu
-            qml_tensor_matvec.cu qml_tensor_moe_decode.cu qml_tensor_moe_f16.cu
+            qml_tensor_matvec.cu qml_tensor_e8fp4.cu qml_tensor_moe_decode.cu qml_tensor_moe_f16.cu
             qml_tensor_moe_mma.cu qml_tensor_repack.cu qml_tensor_rope.cu
             qml_tensor_pass.cu qml_tensor_encoder.cu qml_tensor_sample.cu qml_tensor_wide.cu qml_tensor_idx.cu qml_tensor_ssm.cu
             qml_gpu.cpp qml_gpu_sm89.cpp qml_gpu_sm90.cpp qml_gpu_sm100.cpp)
