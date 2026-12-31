@@ -280,3 +280,24 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -H 'Authorization: Bearer <key>' -H 'X-QML-User: user-1' -H 'Content-Type: application/json' \
   -d '{"model": "qwen3-30b-a3b", "chat_id": "c-17", "messages": [{"role": "user", "content": "What was the room code I gave you?"}]}'
 ```
+
+## 9. Long-term memory test (our own run, in progress)
+
+Questions about long records of earlier web and enterprise work, from the public benchmark LongMemEval-V2 (small tier, all 451
+questions). Measured on 2026-12-31 with a development build.
+
+| Step | How |
+|---|---|
+| Records | stored on the engine as chats |
+| Find the evidence | Qwen4-35B-A3B on QML Engine searches and reads the stored chats |
+| Answer | Qwen3.5-9B on QML Engine answers from that evidence and up to 10 of the stored screenshots, with the benchmark's prompts and settings |
+| Judge | the benchmark's rules for 295 questions; gpt-oss-120b for 156, three times, the majority counts |
+| Hardware | 2 x B200, one of the two question sets on each, 4 questions at once on a GPU |
+
+| Result | |
+|---|---|
+| Accuracy | **359 of 451 (79.6 %)** |
+| Time to find the evidence, a question | mean **47.1 s**, median 30.4 s, longest 306 s |
+
+This is not an official score: the benchmark asks for GPT-5.2 as the judge, and nothing has been submitted. The time does not
+include the answer and the judge. A run judged by GPT-5.2 is planned.

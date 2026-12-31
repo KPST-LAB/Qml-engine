@@ -18,6 +18,11 @@
 - **`qml_serve --tool-rounds N`** (default 4, 1 to 64): how many times one request may call server tools and go on.
 - **`reasoning_effort`** also works with models whose own chat template reads it (Qwen4: `low`, `high`).
 
+**Measured**
+
+- **Long-term memory test, our own run:** 359 of 451 questions right (79.6 %), 47 s a question on average to find the evidence
+  (Qwen4-35B-A3B, B200); not an official score (`docs/manual/memory.md` section 9).
+
 **Changed**
 
 - **Qwen4-35B-A3B** runs with its own chat template: its effort line, tool definitions and tool call format.

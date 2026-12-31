@@ -24,6 +24,7 @@ its own GPU kernels.
 
 | Date | Update |
 |---|---|
+| 2026-12-31 | **Long-term memory test, our own run (in progress):** 451 questions about long records of earlier work, 359 right (79.6 %); finding the evidence takes 47 s a question on average, median 30 s (Qwen4-35B-A3B, B200). Not an official score ([memory.md](manual/memory.md) section 9) |
 | 2026-12-31 | **NVIDIA A100, ten models:** Qwen3.5-35B-A3B, Qwen3-30B-A3B, gpt-oss-20b, Nemotron-Labs Cascade-3 30B-A3B, GLM-4.7-Flash, Gemma 4 26B and 31B, Muse Glimmer 1.5 30B and Llama 3.1 8B beside Qwen4-35B-A3B; more tokens with 8 users: Llama 3.1 8B 448 -> 738 tok/s, Qwen4 482 -> 520-540 tok/s ([devices.md](manual/devices.md)) (source build) |
 | 2026-12-31 | **Jetson AGX Thor:** DeepSeek-V4.1-Flash with its experts on the SSD, and Qwen4-35B-A3B UD-Q4_K_XL at 60 tok/s (8 users 142-144 tok/s), in the speed table |
 | 2026-12-31 | **Chats:** Qwen4-35B-A3B runs with its own chat template (`reasoning_effort` low and high, its tool call format); the server tool `qml__read_chat` reads the full text of an earlier chat ([memory.md](manual/memory.md)); `--tool-rounds N`; dates follow the time zone of the server (source build) |
