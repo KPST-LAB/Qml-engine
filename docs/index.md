@@ -24,6 +24,7 @@ its own GPU kernels.
 
 | Date | Update |
 |---|---|
+| 2027-01-02 | **Agnes 3.1 Flash** (42B mixture of experts, the layer structure of Qwen4) runs from its GGUF Q4_K_M file: Jetson AGX Thor 53 tok/s, 62 tok/s with `--mtp-tokens 1`; image input with its mmproj file. Source build; not in the pip package 0.1.9 ([devices.md](manual/devices.md)) |
 | 2026-12-31 | **Release 0.1.9:** the updates since release 0.1.8 in one version: Muse Glimmer 1.5 30B SubFP4 (2-bit) on the engine's own kernels, the chat template of Qwen4-35B-A3B, the server tool `qml__read_chat`, `--tool-rounds`; in the source build more tokens for several users on the NVIDIA A100 ([release notes](https://github.com/KPST-LAB/Qml-engine/blob/main/CHANGELOG.md)) |
 | 2026-12-31 | **Muse Glimmer 1.5 30B SubFP4** (`ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4`, 2-bit E8 lattice codes) runs from its Hugging Face folder on the engine's own kernels: 10.4 GB of weights; one user RTX A6000 72 tok/s, H200 117 tok/s; 16 users 550 and 1,129 tok/s ([devices.md](manual/devices.md)) |
 | 2026-12-31 | **Long-term memory test, our own run:** 451 questions about long records of earlier work, 365 right (80.9 %), run with the benchmark's own program and judged by GPT-5.2; finding the evidence takes 20 s a question on average, median 14 s (Qwen4-35B-A3B, B200). Not on the benchmark's leaderboard ([memory.md](manual/memory.md) section 9) |
@@ -139,6 +140,7 @@ conditions of every row are in [devices.md](manual/devices.md) section 5.
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | 27.0 ms (37 tok/s) | | 2026-12-16 |
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s | 2026-12-17 |
 | Jetson AGX Thor | Qwen4-35B-A3B UD-Q4_K_XL | 16.6 ms (60 tok/s) | 8: 142-144 tok/s | 2026-12-18 |
+| Jetson AGX Thor | Agnes 3.1 Flash GGUF Q4_K_M | 18.8-19.1 ms (52-53 tok/s); 16.0-16.1 ms (62 tok/s) with `--mtp-tokens 1`, the same answer | 8: 110 tok/s | 2027-01-01 |
 | Jetson AGX Thor | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 | 14.4-14.6 ms (69 tok/s) | 8: 122-129 tok/s | 2026-12-22 |
 | Jetson AGX Thor | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 | 33.1 ms (30 tok/s) | | 2026-12-28 |
 | Jetson AGX Thor | Muse Glimmer 1.5 30B SubFP4 (2-bit E8 codes, HF folder) | 51.9 ms (19 tok/s) | 4: 52 tok/s; 8: 99 tok/s; 16: 168 tok/s | 2026-12-31 |

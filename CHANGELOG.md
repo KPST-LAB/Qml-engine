@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+Source build; not in the pip package.
+
+**New**
+
+- **Agnes 3.1 Flash** (`Agnes-AI/Agnes-3.1-Flash`) from its GGUF Q4_K_M file: the per-layer n-gram table is read in Q4_0 too. No
+  new option. Jetson AGX Thor: 18.8-19.1 ms a token, 16.0-16.1 ms with `--mtp-tokens 1`; images with `--vision` and its mmproj file.
+
 ## 0.1.9 — Muse Glimmer SubFP4, Qwen4 chats, A100 with several users
 
 `pip install -U qml-engine`; stored conversations are used as they are. The A100 (`QML_SM=80`) is a source build.

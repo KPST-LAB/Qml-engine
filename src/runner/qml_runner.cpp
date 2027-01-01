@@ -5478,7 +5478,7 @@ int qml_runner_supported(const qml_runner_model_t * m, char * why, size_t why_le
                     return why_set(why, why_len, "gated multi-stream residual weight type or shape");
             const uint32_t PW = QML_CAST(uint32_t, ple_width(*m));
             if (has(y.ple_table) && ((y.ple_table.type != QML_TENSOR_T_BF16 && y.ple_table.type != QML_TENSOR_T_F16 && y.ple_table.type != QML_TENSOR_T_F32 && y.ple_table.type != QML_TENSOR_T_Q8_0 &&
-                                      y.ple_table.type != QML_TENSOR_T_IQ4_NL) || !bf_ok(y.ple_key, PW, NE) ||
+                                      y.ple_table.type != QML_TENSOR_T_IQ4_NL && y.ple_table.type != QML_TENSOR_T_Q4_0) || !bf_ok(y.ple_key, PW, NE) ||
                                      !bf_ok(y.ple_value, PW, E) || !f32_ok(y.ple_key_norm, NE) || !f32_ok(y.ple_query_norm, NE) ||
                                      !f32_ok(y.ple_conv_norm, NE) || y.ple_conv.type != QML_TENSOR_T_F32 || y.ple_conv.ne1 * y.ple_conv.ne2 != NE ||
                                      y.ple_conv.ne0 < 2 || y.ple_conv.ne0 > 8 || !y.ple_hist || !y.ple_conv_state || !y.ple_mult))

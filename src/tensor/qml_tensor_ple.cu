@@ -119,6 +119,8 @@ __device__ __forceinline__ float row_value(const uint8_t * tr, int type, uint32_
     }
     if (type == QML_TENSOR_T_IQ4_NL)                                 // blocks of 32 in 18 bytes (unsloth Qwen4 UD-Q4_K_XL)
         return value_at<QML_TENSOR_T_IQ4_NL>(tr + (k / 32) * 18, k % 32);
+    if (type == QML_TENSOR_T_Q4_0)                                   // blocks of 32 in 18 bytes
+        return value_at<QML_TENSOR_T_Q4_0>(tr + (k / 32) * 18, k % 32);
     if (type == QML_TENSOR_T_F16)                                    // ModelOpt FP8 tables times their scale (exact in F16)
         return __half2float(QML_PTR_CAST(const __half *, tr)[k]);
     return type == QML_TENSOR_T_F32 ? QML_PTR_CAST(const float *, tr)[k] : __bfloat162float(QML_PTR_CAST(const __nv_bfloat16 *, tr)[k]);
@@ -476,10 +478,10 @@ qml_tensor_status_t qml_tensor_ple_lookup(const qml_tensor_ple_t * p, const qml_
                      (p->host->thread && p->host->table_nb1 % 4) ||
                      p->host->table_nb1 != p->table_nb1)) ||
         (p->table_type != QML_TENSOR_T_BF16 && p->table_type != QML_TENSOR_T_F16 && p->table_type != QML_TENSOR_T_F32 && p->table_type != QML_TENSOR_T_Q8_0 &&
-         p->table_type != QML_TENSOR_T_IQ4_NL) ||
-        ((p->table_type == QML_TENSOR_T_Q8_0 || p->table_type == QML_TENSOR_T_IQ4_NL) && p->head_dim % 32) ||
+         p->table_type != QML_TENSOR_T_IQ4_NL && p->table_type != QML_TENSOR_T_Q4_0) ||
+        ((p->table_type == QML_TENSOR_T_Q8_0 || p->table_type == QML_TENSOR_T_IQ4_NL || p->table_type == QML_TENSOR_T_Q4_0) && p->head_dim % 32) ||
         p->table_nb1 < (p->table_type == QML_TENSOR_T_Q8_0 ? QML_CAST(uint64_t, p->head_dim) / 32 * 34 :
-                        p->table_type == QML_TENSOR_T_IQ4_NL ? QML_CAST(uint64_t, p->head_dim) / 32 * 18 :
+                        p->table_type == QML_TENSOR_T_IQ4_NL || p->table_type == QML_TENSOR_T_Q4_0 ? QML_CAST(uint64_t, p->head_dim) / 32 * 18 :
                         QML_CAST(uint64_t, p->head_dim) * (p->table_type == QML_TENSOR_T_F32 ? 4 : 2)) ||
         !seqs || !n_seqs || n_seqs > p->n_slots || (p->chain && (!p->slot_dev || !p->slot_out_dev)))
         return QML_TENSOR_E_ARG;

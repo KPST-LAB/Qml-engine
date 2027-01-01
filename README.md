@@ -14,6 +14,7 @@ multi-tenant workloads** — LLM, VLM, VLA and generation models behind an OpenA
 
 | Date | Update |
 |---|---|
+| 2027-01-02 | **Agnes 3.1 Flash** (42B mixture of experts, the layer structure of Qwen4) runs from its GGUF Q4_K_M file: Jetson AGX Thor 53 tok/s, 62 tok/s with `--mtp-tokens 1`; image input with its mmproj file. Source build; not in the pip package 0.1.9 ([devices.md](docs/manual/devices.md)) |
 | 2026-12-31 | **Release 0.1.9:** the updates since release 0.1.8 in one version: Muse Glimmer 1.5 30B SubFP4 (2-bit) on the engine's own kernels, the chat template of Qwen4-35B-A3B, the server tool `qml__read_chat`, `--tool-rounds`; in the source build more tokens for several users on the NVIDIA A100 ([release notes](CHANGELOG.md)) |
 | 2026-12-31 | **Muse Glimmer 1.5 30B SubFP4** (`ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4`, 2-bit E8 lattice codes) runs from its Hugging Face folder on the engine's own kernels: 10.4 GB of weights; one user RTX A6000 72 tok/s, H200 117 tok/s; 16 users 550 and 1,129 tok/s ([devices.md](docs/manual/devices.md)) |
 | 2026-12-31 | **Long-term memory test, our own run:** 451 questions about long records of earlier work, 365 right (80.9 %), run with the benchmark's own program and judged by GPT-5.2; finding the evidence takes 20 s a question on average, median 14 s (Qwen4-35B-A3B, B200). Not on the benchmark's leaderboard ([memory.md](docs/manual/memory.md) section 9) |
@@ -139,7 +140,7 @@ One build per GPU generation (`QML_SM`). Hardware details and options per device
 | RTX 4090 | 89 | 24 GB | Qwen4-35B-A3B, Mistral 5 Nano Preview 95B, Muse Glimmer 1.5 30B (Meta INT4 GGUF), Nemotron-Labs Cascade-3 30B-A3B, Qwen3.5-35B-A3B, Gemma 4 E2B, GLM-4.7-Flash, gpt-oss-20b, Llama, Mistral and smaller Qwen models |
 | RTX 4070 Laptop | 89 | 8 GB | Qwen4-35B-A3B, Qwen3-30B-A3B, Nemotron-Labs Cascade-3 30B-A3B |
 | Jetson AGX Orin 32 GB | 87 | 32 GB shared | Qwen4-35B-A3B |
-| Jetson AGX Thor | 110 | 128 GB shared | Qwen4-35B-A3B Q8_0 and UD-Q4_K_XL, DeepSeek-V4.1-Flash, Mistral 5 Nano Preview 95B, Nemotron-Labs Cascade-3 30B-A3B, Muse Glimmer 1.5 30B SubFP4 |
+| Jetson AGX Thor | 110 | 128 GB shared | Qwen4-35B-A3B Q8_0 and UD-Q4_K_XL, Agnes 3.1 Flash, DeepSeek-V4.1-Flash, Mistral 5 Nano Preview 95B, Nemotron-Labs Cascade-3 30B-A3B, Muse Glimmer 1.5 30B SubFP4 |
 | RTX 3080 | 86 | 10 GB | Qwen4-35B-A3B Q8_0, UD-Q4_K_XL and UD-Q2_K_XL, Qwen3-30B-A3B Q4_K_M, Nemotron-Labs Cascade-3 30B-A3B, Muse Glimmer 1.5 30B IQ2_XXS (16 GB host: the experts that fit neither the GPU nor the host are read from the model file) |
 
 In progress: V100, TITAN Xp. Inputs: text, images and video into the same session.
@@ -199,6 +200,7 @@ Speed (one user = time per generated token; concurrent = tokens per second of al
 | Jetson AGX Orin 32 GB | Qwen4-35B-A3B UD-Q4_K_XL | 27.0 ms (37 tok/s) | | | 2026-12-16 |
 | Jetson AGX Thor | Qwen4-35B-A3B Q8_0 | 17.7-18.1 ms (55-57 tok/s) | 8: 124.5 tok/s | | 2026-12-17 |
 | Jetson AGX Thor | Qwen4-35B-A3B UD-Q4_K_XL | 16.6 ms (60 tok/s) | 8: 142-144 tok/s | | 2026-12-18 |
+| Jetson AGX Thor | Agnes 3.1 Flash GGUF Q4_K_M | 18.8-19.1 ms (52-53 tok/s); 16.0-16.1 ms (62 tok/s) with `--mtp-tokens 1`, the same answer | 8: 110 tok/s | | 2027-01-01 |
 | Jetson AGX Thor | Nemotron-Labs Cascade-3 30B-A3B, GGUF Q4_0 ([26 tensors converted](docs/manual/convert.md)) | 14.4-14.6 ms (69 tok/s) | 8: 122-129 tok/s | | 2026-12-22 |
 | Jetson AGX Thor | Mistral 5 Nano Preview 95B, dense matrices as Q8_0 | 33.1 ms (30 tok/s) | | | 2026-12-28 |
 | Jetson AGX Thor | Muse Glimmer 1.5 30B SubFP4 (2-bit E8 codes, HF folder) | 51.9 ms (19 tok/s) | 4: 52 tok/s; 8: 99 tok/s; 16: 168 tok/s | | 2026-12-31 |
